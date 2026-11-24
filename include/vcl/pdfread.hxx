@@ -13,6 +13,7 @@
 #include <vector>
 #include <memory>
 #include <optional>
+#include <config_features.h>
 #include <tools/gen.hxx>
 #include <tools/stream.hxx>
 #include <tools/color.hxx>
@@ -111,6 +112,8 @@ public:
 
 // Owns the frozen PDF and its opened parser. ReadPage creates annotation marker
 // bitmaps and must be called on the UI thread, including deferred idle work.
+// ReadPageWorkerSafe parses without creating VCL objects, so it may run on a
+// background thread; it declines pages whose stamp markers carry images.
 class PDFMetadataReader;
 VCL_DLLPUBLIC size_t ImportPDFUnloaded(SvStream&, std::vector<PDFGraphicResult>&,
                                        std::unique_ptr<PDFMetadataReader>*);
@@ -125,6 +128,13 @@ class VCL_DLLPUBLIC PDFMetadataReader final
 public:
     ~PDFMetadataReader();
     std::optional<PDFGraphicResult> ReadPage(int index);
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+    // Parses one page without creating a VCL Bitmap. PDFium calls stay
+    // serialized by the process-wide guard. Returns nullopt for unreadable
+    // pages and for pages that need a stamp marker bitmap; those must be read
+    // with ReadPage on the UI thread.
+    std::optional<PDFGraphicResult> ReadPageWorkerSafe(int index);
+#endif
 };
 
 /// Import PDF as Graphic images (1 per page), but not loaded yet.

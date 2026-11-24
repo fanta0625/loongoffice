@@ -47,28 +47,49 @@ namespace pdfi
 {
 namespace
 {
-// Thrown by the replay emitter and caught before any UNO frame is crossed:
-// the SAX calls it guards are C++ calls made from PDFIProcessor::emit.
-struct ReplayInterrupted
+// Thrown by the replay emitter at a clean checkpoint; caught in
+// PDFIRawAdaptor::importer() before any UNO frame is crossed. The SAX calls
+// it guards are C++ calls made from PDFIProcessor::resumeEmit().
+struct ReplayPaused
 {
 };
 
 // Private pdf-fast replay only. The staged page is rebuilt as thousands of
 // SAX callbacks on the UI thread; polling for pending input lets a page flip
-// abandon the replay within a frame instead of waiting for it. Undelivered
-// input cannot be peeked on every backend (Qt/KF6 reads xcb in its own
-// thread), so the emitter pumps the event loop and watches VCL's last-input
-// timestamp. Pumping may re-enter document code; pdffast guards its own
-// scheduling against that (processEdits defers while staging is in flight).
+// capture the intent to leave while the replay is running. Undelivered input
+// cannot be peeked on every backend (Qt/KF6 reads xcb in its own thread), so
+// the emitter pumps the event loop and watches VCL's last-input timestamp.
+// Pumping may re-enter document code; pdffast guards its own scheduling
+// against that (processEdits defers while staging is in flight).
+//
+// Input is only recorded here. The actual abandon happens at the next
+// checkpoint, where the SAX stream is between two page children and the walk
+// can continue later without re-emitting anything (see
+// PDFIProcessor::beginEmit). That turns an input interrupt into a pause plus
+// resume instead of a full re-parse and re-emit.
 class InterruptibleEmitter final : public XmlEmitter
 {
     XmlEmitterSharedPtr m_wrapped;
     std::chrono::steady_clock::time_point m_polled;
     std::chrono::steady_clock::time_point m_yielded;
+    std::chrono::steady_clock::time_point m_pauseDetected{};
     unsigned m_polls = 0;
+    unsigned m_checkpoints = 0;
+    bool m_pauseRequested = false;
+
+    void pause(const char* reason)
+    {
+        if (m_pauseRequested)
+            return;
+        m_pauseRequested = true;
+        m_pauseDetected = std::chrono::steady_clock::now();
+        SAL_INFO("pdffast", "native-edit-emit-pause reason=" << reason << " polls=" << m_polls);
+    }
 
     void poll()
     {
+        if (m_pauseRequested)
+            return;
         const auto now = std::chrono::steady_clock::now();
         if (now - m_polled < std::chrono::milliseconds(8))
             return;
@@ -78,14 +99,15 @@ class InterruptibleEmitter final : public XmlEmitter
         // false on the Qt/KF6 backend, which only tracks dispatched events.
         if (inputPending())
         {
-            SAL_INFO("pdffast", "native-edit-emit-abort reason=queued polls=" << m_polls);
-            throw ReplayInterrupted();
+            pause("queued");
+            return;
         }
         // A blocked UI thread never runs the event loop, so a page flip
         // requested by the user cannot be seen by AnyInput on the Qt
         // backend. Pump the loop every few milliseconds; input dispatched
         // while pumping makes the "time since last input" counter go
-        // backwards (or stay tiny), which abandons this replay.
+        // backwards (or stay tiny). Stop pumping once input was seen: the
+        // next checkpoint ends the emit and the UI gets its event loop back.
         if (now - m_yielded < std::chrono::milliseconds(24))
             return;
         m_yielded = now;
@@ -93,11 +115,7 @@ class InterruptibleEmitter final : public XmlEmitter
         Application::Reschedule(false);
         const sal_uInt64 after = Application::GetLastInputInterval();
         if (after < before || after < 50)
-        {
-            SAL_INFO("pdffast", "native-edit-emit-abort reason=pump before="
-                                    << before << " after=" << after << " polls=" << m_polls);
-            throw ReplayInterrupted();
-        }
+            pause("pump");
     }
 
 public:
@@ -109,7 +127,19 @@ public:
     }
     ~InterruptibleEmitter() override
     {
-        SAL_INFO("pdffast", "native-edit-emitter polls=" << m_polls);
+        SAL_INFO("pdffast", "native-edit-emitter polls="
+                                << m_polls << " checkpoints=" << m_checkpoints
+                                << " paused=" << m_pauseRequested);
+    }
+    // Called when a paused replay continues: the instance is retained across
+    // filter() calls, so the flag that ended the previous emit must be
+    // cleared before the walk resumes, or the first checkpoint aborts at once.
+    void restart()
+    {
+        m_pauseRequested = false;
+        m_pauseDetected = {};
+        m_polled = std::chrono::steady_clock::now();
+        m_yielded = m_polled;
     }
     void beginTag(const char* tag, const PropertyMap& properties) override
     {
@@ -126,8 +156,30 @@ public:
         poll();
         m_wrapped->endTag(tag);
     }
+    void checkpoint(std::size_t nProgress) override
+    {
+        ++m_checkpoints;
+        if (!m_pauseRequested)
+            return;
+        const auto delay = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - m_pauseDetected);
+        SAL_INFO("pdffast", "native-edit-emit-abort reason=input progress="
+                                << nProgress << " delay_ms=" << delay.count()
+                                << " polls=" << m_polls << " checkpoints=" << m_checkpoints);
+        throw ReplayPaused();
+    }
 };
 }
+
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+// Retained state of a paused private replay. The interrupter concrete type is
+// needed to restart it, so this lives after the anonymous namespace.
+struct Replay
+{
+    std::shared_ptr<PDFIProcessor> sink;
+    std::shared_ptr<InterruptibleEmitter> emitter;
+};
+#endif
 
 PDFIHybridAdaptor::PDFIHybridAdaptor( const uno::Reference< uno::XComponentContext >& xContext ) :
     m_xContext( xContext )
@@ -304,6 +356,78 @@ void PDFIRawAdaptor::setTreeVisitorFactory(const TreeVisitorFactorySharedPtr& rV
     m_pVisitorFactory = rVisitorFactory;
 }
 
+PDFIRawAdaptor::~PDFIRawAdaptor()
+{
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+    // Dropping a paused replay closes the SAX stream (endDocument) while the
+    // caller still holds the importer and the target document reference.
+    m_pReplay.reset();
+#endif
+}
+
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+bool PDFIRawAdaptor::replayRecorded(
+    const OUString& rCommands, const OUString& rBinary,
+    const uno::Reference<task::XStatusIndicator>& xStatus,
+    const uno::Reference<xml::sax::XDocumentHandler>& rHdl)
+{
+    if (m_pReplay)
+    {
+        // Continue the paused replay: the tree, the open SAX stream and the
+        // walk position all survived, so nothing already emitted is redone.
+        // The emitter retained the pause flag that ended the last emit.
+        m_pReplay->emitter->restart();
+        try
+        {
+            m_pReplay->sink->resumeEmit();
+        }
+        catch (const ReplayPaused&)
+        {
+            SAL_INFO("sdext.pdfimport", "staged PDF replay paused again");
+            return false;
+        }
+        m_pReplay->sink->endEmit();
+        m_pReplay.reset();
+        return true;
+    }
+    if (m_bSaxStreamOpened)
+    {
+        // The previous attempt already opened the SAX stream and did not
+        // pause, so it failed hard. That stream and its target document are
+        // spent; report failure instead of feeding a second document into
+        // them. The caller drops this session on a non-input failure.
+        SAL_INFO("sdext.pdfimport", "staged PDF replay not resumable");
+        return false;
+    }
+
+    auto sink = std::make_shared<PDFIProcessor>(xStatus, m_xContext);
+    if (!xpdf_ImportFromRecorded(rCommands, rBinary, sink, m_xContext, /*interruptible*/ true))
+        return false;
+
+    auto emitter = std::make_shared<InterruptibleEmitter>(createSaxEmitter(rHdl));
+    // The SaxEmitter constructor already started the document.
+    m_bSaxStreamOpened = true;
+    sink->beginEmit(*emitter, *m_pVisitorFactory);
+    // Retain the session before walking, so a pause keeps both the parsed
+    // tree and the open stream alive for the next call.
+    m_pReplay = std::make_unique<Replay>();
+    m_pReplay->sink = sink;
+    m_pReplay->emitter = emitter;
+    try
+    {
+        sink->resumeEmit();
+    }
+    catch (const ReplayPaused&)
+    {
+        SAL_INFO("sdext.pdfimport", "staged PDF replay paused on input");
+        return false;
+    }
+    sink->endEmit();
+    m_pReplay.reset();
+    return true;
+}
+#endif
+
 bool PDFIRawAdaptor::parse( const uno::Reference<io::XInputStream>&       xInput,
                             const uno::Reference<task::XInteractionHandler>& xIHdl,
                             const OUString&                          rPwd,
@@ -387,32 +511,28 @@ sal_Bool SAL_CALL PDFIRawAdaptor::importer( const uno::Sequence< beans::Property
     if (!xInput.is() && aCommands.isEmpty())
         return false;
 
-    XmlEmitterSharedPtr pEmitter = createSaxEmitter(rHdl);
-    // Only the private recorded replay may be abandoned on user input; the
-    // ordinary import paths keep their existing atomic emission.
-    if (bInterruptible && !aCommands.isEmpty())
-        pEmitter = std::make_shared<InterruptibleEmitter>(pEmitter);
     bool bSuccess;
-    if (!aCommands.isEmpty())
-    {
-        auto sink = std::make_shared<PDFIProcessor>(xStatus, m_xContext);
-        bSuccess = xpdf_ImportFromRecorded(aCommands, aBinary, sink, m_xContext, bInterruptible);
-        if (bSuccess)
-        {
-            try
-            {
-                sink->emit(*pEmitter, *m_pVisitorFactory);
-            }
-            catch (const ReplayInterrupted&)
-            {
-                SAL_INFO("sdext.pdfimport", "staged PDF replay interrupted by user input");
-                bSuccess = false;
-            }
-        }
-    }
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+    // Only the private recorded replay may pause on user input; the ordinary
+    // import paths keep their existing atomic emission.
+    if (bInterruptible && !aCommands.isEmpty() && m_pVisitorFactory)
+        bSuccess = replayRecorded(aCommands, aBinary, xStatus, rHdl);
     else
-        bSuccess = parse(xInput, xInteractionHandler,
-                         aPwd, xStatus, pEmitter, aURL, aFilterOptions);
+#endif
+    {
+        XmlEmitterSharedPtr pEmitter = createSaxEmitter(rHdl);
+        if (!aCommands.isEmpty())
+        {
+            auto sink = std::make_shared<PDFIProcessor>(xStatus, m_xContext);
+            bSuccess = xpdf_ImportFromRecorded(aCommands, aBinary, sink, m_xContext,
+                                               bInterruptible);
+            if (bSuccess)
+                sink->emit(*pEmitter, *m_pVisitorFactory);
+        }
+        else
+            bSuccess = parse(xInput, xInteractionHandler,
+                             aPwd, xStatus, pEmitter, aURL, aFilterOptions);
+    }
 
     // tell input stream that it is no longer needed
     if (xInput.is())

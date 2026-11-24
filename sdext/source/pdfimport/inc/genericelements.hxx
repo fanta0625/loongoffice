@@ -30,6 +30,7 @@
 #include <rtl/ustring.hxx>
 #include <rtl/ustrbuf.hxx>
 
+#include <cstddef>
 #include <list>
 
 namespace pdfi
@@ -40,6 +41,20 @@ namespace pdfi
     class PDFIProcessor;
 
 
+    /// Progress of the emitting walk
+
+    /// A resumable emit (private pdf-fast replay) may stop after a top-level
+    /// page child and continues from the saved position; an ordinary emit
+    /// runs to completion in a single pass.
+    struct EmitWalkState
+    {
+        bool documentBodyBegun = false;
+        bool pageOpen = false;
+        bool documentDone = false;
+        std::size_t nextDocumentChild = 0;
+        std::size_t nextPageChild = 0;
+    };
+
     struct EmitContext
     {
         EmitContext(
@@ -49,14 +64,16 @@ namespace pdfi
             PDFIProcessor&                           _rProcessor,
             const css::uno::Reference<
             css::task::XStatusIndicator>& _xStatusIndicator,
-            css::uno::Reference< css::uno::XComponentContext > const & xContext)
+            css::uno::Reference< css::uno::XComponentContext > const & xContext,
+            EmitWalkState&                           _rWalk)
         :
             rEmitter(_rEmitter),
             rStyles(_rStyles),
             rImages(_rImages),
             rProcessor(_rProcessor),
             xStatusIndicator(_xStatusIndicator),
-        m_xContext(xContext)
+        m_xContext(xContext),
+            walk(_rWalk)
         {}
 
         XmlEmitter&     rEmitter;
@@ -67,6 +84,7 @@ namespace pdfi
             css::task::XStatusIndicator> xStatusIndicator;
         css::uno::Reference<
             css::uno::XComponentContext >  m_xContext;
+        EmitWalkState&  walk;
     };
 
     struct Element

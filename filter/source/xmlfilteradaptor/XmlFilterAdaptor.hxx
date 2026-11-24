@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <config_features.h>
 
 #include <com/sun/star/document/XFilter.hpp>
 #include <com/sun/star/document/XExporter.hpp>
@@ -26,6 +27,8 @@
 #include <com/sun/star/lang/XInitialization.hpp>
 #include <com/sun/star/lang/XServiceInfo.hpp>
 #include <com/sun/star/uno/XComponentContext.hpp>
+#include <com/sun/star/xml/XImportFilter.hpp>
+#include <com/sun/star/xml/sax/XDocumentHandler.hpp>
 #include <cppuhelper/implbase.hxx>
 #include <utility>
 
@@ -55,6 +58,17 @@ class XmlFilterAdaptor final : public cppu::WeakImplHelper
     css::uno::Sequence< OUString > msUserData;
     OUString msTemplateName;
     FilterType meType;
+
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+    // Private pdf-fast replay session: the SAX importer, its legacy-to-fast
+    // wrapper and the recorded-command converter stay alive across filter()
+    // calls so an emit paused on user input resumes instead of rebuilding the
+    // chain and re-parsing the page. Only the interruptible recorded replay
+    // sets the private properties; ordinary imports never retain anything.
+    css::uno::Reference< css::uno::XInterface > mxReplayFilter;
+    css::uno::Reference< css::xml::sax::XDocumentHandler > mxReplayHandler;
+    css::uno::Reference< css::xml::XImportFilter > mxReplayConverter;
+#endif
 
     /// @throws css::uno::RuntimeException
     bool exportImpl( const css::uno::Sequence< css::beans::PropertyValue >& aDescriptor );

@@ -20,6 +20,8 @@
 #ifndef INCLUDED_SDEXT_SOURCE_PDFIMPORT_PDFIADAPTOR_HXX
 #define INCLUDED_SDEXT_SOURCE_PDFIMPORT_PDFIADAPTOR_HXX
 
+#include <config_features.h>
+
 #include <xmlemitter.hxx>
 #include <treevisitorfactory.hxx>
 
@@ -36,9 +38,22 @@
 
 #include <comphelper/compbase.hxx>
 
+#include <memory>
+
 
 namespace pdfi
 {
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+    /** Retained state of a paused private pdf-fast replay
+
+        The parsed page tree, the SAX emitter left open at a clean checkpoint
+        and the walk position survive between importer() calls, so a retry
+        continues the emit instead of re-parsing and re-emitting the page.
+        Ordinary imports never create one.
+     */
+    struct Replay;
+#endif
+
     typedef ::comphelper::WeakComponentImplHelper<
         css::document::XFilter,
         css::document::XImporter,
@@ -95,10 +110,23 @@ namespace pdfi
                     const OUString&                                                          rURL,
                     const OUString&                                         rFilterOptions);
 
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+        /// Private pdf-fast recorded replay that may pause on user input.
+        bool replayRecorded( const OUString&                            rCommands,
+                             const OUString&                            rBinary,
+                             const css::uno::Reference<css::task::XStatusIndicator>& xStatus,
+                             const css::uno::Reference<css::xml::sax::XDocumentHandler>& rHdl );
+        std::unique_ptr<Replay> m_pReplay;
+        /// The SAX stream of this instance was opened; a session can only be
+        /// started fresh while it is still pristine.
+        bool m_bSaxStreamOpened = false;
+#endif
+
     public:
         explicit PDFIRawAdaptor( OUString const & implementationName,
                                  const css::uno::Reference<
                                        css::uno::XComponentContext >& xContext );
+        ~PDFIRawAdaptor() override;
 
         /** Set factory object used to create the tree visitors
 

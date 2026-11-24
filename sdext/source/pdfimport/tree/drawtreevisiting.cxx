@@ -368,39 +368,75 @@ void DrawXmlEmitter::visit( ImageElement& elem, const std::list< std::unique_ptr
 
 void DrawXmlEmitter::visit( PageElement& elem, const std::list< std::unique_ptr<Element> >::const_iterator&   )
 {
-    PropertyMap aPageProps;
-    aPageProps[ u"draw:master-page-name"_ustr ] = m_rEmitContext.rStyles.getStyleName( elem.StyleId );
+    EmitWalkState& rWalk = m_rEmitContext.walk;
+    if( !rWalk.pageOpen )
+    {
+        PropertyMap aPageProps;
+        aPageProps[ u"draw:master-page-name"_ustr ] = m_rEmitContext.rStyles.getStyleName( elem.StyleId );
 
-    m_rEmitContext.rEmitter.beginTag("draw:page", aPageProps);
+        m_rEmitContext.rEmitter.beginTag("draw:page", aPageProps);
 
-    if( m_rEmitContext.xStatusIndicator.is() )
-        m_rEmitContext.xStatusIndicator->setValue( elem.PageNumber );
+        if( m_rEmitContext.xStatusIndicator.is() )
+            m_rEmitContext.xStatusIndicator->setValue( elem.PageNumber );
 
+        rWalk.pageOpen = true;
+        rWalk.nextPageChild = 0;
+    }
+
+    // Continue at the retained position after a resumable emit stopped.
     auto this_it = elem.Children.begin();
+    std::size_t nIndex = 0;
+    while( this_it != elem.Children.end() && this_it->get() != &elem
+           && nIndex < rWalk.nextPageChild )
+    {
+        ++this_it;
+        ++nIndex;
+    }
     while( this_it != elem.Children.end() && this_it->get() != &elem )
     {
+        // Between two page children no tag is open, so the emitter may abandon
+        // the emit here and have it continued from this exact position.
+        m_rEmitContext.rEmitter.checkpoint( nIndex );
         (*this_it)->visitedBy( *this, this_it );
+        rWalk.nextPageChild = ++nIndex;
         ++this_it;
     }
 
     m_rEmitContext.rEmitter.endTag("draw:page");
+    rWalk.pageOpen = false;
+    rWalk.nextPageChild = 0;
 }
 
 void DrawXmlEmitter::visit( DocumentElement& elem, const std::list< std::unique_ptr<Element> >::const_iterator&)
 {
-    m_rEmitContext.rEmitter.beginTag( "office:body", PropertyMap() );
-    m_rEmitContext.rEmitter.beginTag( m_bWriteDrawDocument ? "office:drawing" : "office:presentation",
-                                      PropertyMap() );
+    EmitWalkState& rWalk = m_rEmitContext.walk;
+    if( !rWalk.documentBodyBegun )
+    {
+        m_rEmitContext.rEmitter.beginTag( "office:body", PropertyMap() );
+        m_rEmitContext.rEmitter.beginTag( m_bWriteDrawDocument ? "office:drawing" : "office:presentation",
+                                          PropertyMap() );
+        rWalk.documentBodyBegun = true;
+        rWalk.nextDocumentChild = 0;
+    }
 
     auto this_it = elem.Children.begin();
+    std::size_t nIndex = 0;
+    while( this_it != elem.Children.end() && this_it->get() != &elem
+           && nIndex < rWalk.nextDocumentChild )
+    {
+        ++this_it;
+        ++nIndex;
+    }
     while( this_it != elem.Children.end() && this_it->get() != &elem )
     {
         (*this_it)->visitedBy( *this, this_it );
+        rWalk.nextDocumentChild = ++nIndex;
         ++this_it;
     }
 
     m_rEmitContext.rEmitter.endTag( m_bWriteDrawDocument ? "office:drawing" : "office:presentation" );
     m_rEmitContext.rEmitter.endTag( "office:body" );
+    rWalk.documentDone = true;
 }
 
 

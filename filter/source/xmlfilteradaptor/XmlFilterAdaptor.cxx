@@ -104,14 +104,58 @@ bool XmlFilterAdaptor::importImpl( const Sequence< css::beans::PropertyValue >& 
     }
     Sequence< Any > aAnys{ Any(xInfoSet) };
 
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+    // Private pdf-fast replay: retain the complete import chain across
+    // filter() calls so an emit paused on user input resumes where it
+    // stopped instead of rebuilding the importer and re-parsing the page.
+    // The properties are only set by the interruptible recorded replay;
+    // ordinary imports never retain anything.
+    bool bReplaySession = false;
+    if (udConvertClass == "org.libreoffice.comp.documents.DrawPDFImport")
+    {
+        bool bCommands = false;
+        bool bInterruptible = false;
+        for (const auto& rAttrib : aDescriptor)
+        {
+            if (rAttrib.Name == "LoongOfficePdfCommands")
+                bCommands = true;
+            else if (rAttrib.Name == "LoongOfficePdfInterruptible")
+                rAttrib.Value >>= bInterruptible;
+        }
+        bReplaySession = bCommands && bInterruptible;
+    }
+    const bool bReuseChain = bReplaySession && mxReplayConverter.is();
+    bool bReplayDone = false;
+    comphelper::ScopeGuard replaySessionGuard([&]() {
+        if (bReplayDone)
+        {
+            mxReplayFilter.clear();
+            mxReplayHandler.clear();
+            mxReplayConverter.clear();
+        }
+    });
+#endif
 
     // the underlying SvXMLImport implements XFastParser, XImporter, XFastDocumentHandler
     // ...except when it's one of the XMLTransformer subclasses
-    Reference < XInterface > xFilter = mxContext->getServiceManager()->createInstanceWithArgumentsAndContext( sXMLImportService, aAnys, mxContext );
-    assert(xFilter);
-    Reference < XImporter > xImporter( xFilter, UNO_QUERY );
-    assert(xImporter);
-    xImporter->setTargetDocument ( mxDoc );
+    Reference < XInterface > xFilter;
+    Reference < XDocumentHandler > xReplayHandler;
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+    if (bReuseChain)
+    {
+        // Continue the retained chain; its target document is still mxDoc.
+        xFilter = mxReplayFilter;
+        xReplayHandler = mxReplayHandler;
+    }
+    else
+#endif
+    {
+        xFilter = mxContext->getServiceManager()->createInstanceWithArgumentsAndContext( sXMLImportService, aAnys, mxContext );
+        assert(xFilter);
+        Reference < XImporter > xImporter( xFilter, UNO_QUERY );
+        assert(xImporter);
+        xImporter->setTargetDocument ( mxDoc );
+    }
 
     if (xStatusIndicator.is()){
         xStatusIndicator->setValue(nSteps++);
@@ -120,17 +164,25 @@ bool XmlFilterAdaptor::importImpl( const Sequence< css::beans::PropertyValue >& 
 
     // Creating a ConverterBridge instance
 
-    Reference< XInterface > xConvBridge(
-        mxContext->getServiceManager()->createInstanceWithContext(udConvertClass, mxContext), UNO_QUERY);
-    if (!xConvBridge.is()) {
-        SAL_WARN("filter.xmlfa", "XmlFilterAdaptor: unable to create service " << udConvertClass);
-        return false;
+    Reference< XImportFilter > xConverter1;
+    Reference< XImportFilter2 > xConverter2;
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+    if (bReuseChain)
+        xConverter1 = mxReplayConverter;
+    else
+#endif
+    {
+        Reference< XInterface > xConvBridge(
+            mxContext->getServiceManager()->createInstanceWithContext(udConvertClass, mxContext), UNO_QUERY);
+        if (!xConvBridge.is()) {
+            SAL_WARN("filter.xmlfa", "XmlFilterAdaptor: unable to create service " << udConvertClass);
+            return false;
+        }
+        xConverter1.set( xConvBridge, UNO_QUERY );
+        xConverter2.set( xConvBridge, UNO_QUERY );
     }
     if (xStatusIndicator.is())
         xStatusIndicator->setValue(nSteps++);
-
-    Reference< XImportFilter > xConverter1( xConvBridge, UNO_QUERY );
-    Reference< XImportFilter2 > xConverter2( xConvBridge, UNO_QUERY );
 
     // prevent unnecessary broadcasting when loading
     Reference< XModel > xModel( mxDoc, UNO_QUERY );
@@ -190,8 +242,19 @@ bool XmlFilterAdaptor::importImpl( const Sequence< css::beans::PropertyValue >& 
         else if (xConverter1 && xFastParser)
         {
             auto pImport = static_cast<SvXMLImport*>(xFastParser.get());
-            Reference<XDocumentHandler> xLegacyDocHandler = new SvXMLLegacyToFastDocHandler(pImport);
-            if (!xConverter1->importer(aDescriptor,xLegacyDocHandler,msUserData)) {
+            if (!xReplayHandler.is())
+                xReplayHandler = new SvXMLLegacyToFastDocHandler(pImport);
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+            if (bReplaySession && !bReuseChain)
+            {
+                // Retain the chain so a paused recorded replay can continue on
+                // the next filter() call instead of being rebuilt.
+                mxReplayFilter = xFilter;
+                mxReplayHandler = xReplayHandler;
+                mxReplayConverter = xConverter1;
+            }
+#endif
+            if (!xConverter1->importer(aDescriptor,xReplayHandler,msUserData)) {
                 if (xStatusIndicator.is())
                     xStatusIndicator->end();
                 return false;
@@ -213,6 +276,9 @@ bool XmlFilterAdaptor::importImpl( const Sequence< css::beans::PropertyValue >& 
                xStatusIndicator->end();
         return false;
     }
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+    bReplayDone = true; // import finished: the retained chain is no longer needed
+#endif
     if (xStatusIndicator.is()) {
         xStatusIndicator->setValue(nSteps++);
         xStatusIndicator->end();

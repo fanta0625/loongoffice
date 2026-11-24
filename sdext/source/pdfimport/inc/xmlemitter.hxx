@@ -21,6 +21,7 @@
 #define INCLUDED_SDEXT_SOURCE_PDFIMPORT_INC_XMLEMITTER_HXX
 
 #include "pdfihelper.hxx"
+#include <cstddef>
 #include <memory>
 
 namespace pdfi
@@ -43,6 +44,14 @@ namespace pdfi
         /** Close previously opened tag
          */
         virtual void endTag( const char* pTag ) = 0;
+        /** Clean point between emitted units
+
+            Called while no tag is open, so an implementation may throw to
+            abandon the emit and have it continued later from this position.
+            Only the private pdf-fast replay emitter implements that; all
+            other emitters keep a no-op so the walk is unchanged elsewhere.
+         */
+        virtual void checkpoint( std::size_t /*nProgress*/ ) {}
     };
 
     typedef std::shared_ptr<XmlEmitter> XmlEmitterSharedPtr;

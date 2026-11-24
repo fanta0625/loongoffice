@@ -691,9 +691,42 @@ void PDFIProcessor::startPage( const geometry::RealSize2D& rSize )
 
 }
 
+// Keeps everything a resumable emit needs to continue after an interruption:
+// the collected styles, the walk position and the emitting visitor. Only
+// beginEmit() creates one; ordinary emit() calls destroy it in the same call.
+class PDFIProcessor::EmitState
+{
+public:
+    EmitState( XmlEmitter& rEmitter, ImageContainer& rImages,
+               PDFIProcessor& rProcessor,
+               const css::uno::Reference<css::task::XStatusIndicator>& rStatus,
+               css::uno::Reference<css::uno::XComponentContext> const & rContext,
+               const TreeVisitorFactory& rVisitorFactory )
+        : context( rEmitter, styles, rImages, rProcessor, rStatus, rContext, walk )
+        , visitor( rVisitorFactory.createEmittingVisitor( context ) )
+    {
+    }
+
+    StyleContainer styles;
+    EmitWalkState walk;
+    EmitContext context;
+    ElementTreeVisitorSharedPtr visitor;
+};
+
+PDFIProcessor::~PDFIProcessor() = default;
+
 void PDFIProcessor::emit( XmlEmitter&               rEmitter,
                           const TreeVisitorFactory& rVisitorFactory )
 {
+    beginEmit( rEmitter, rVisitorFactory );
+    resumeEmit();
+    endEmit();
+}
+
+void PDFIProcessor::beginEmit( XmlEmitter&               rEmitter,
+                               const TreeVisitorFactory& rVisitorFactory )
+{
+    assert( !m_pEmitState );
 #if OSL_DEBUG_LEVEL > 0
     m_pDocument->emitStructure( 0 );
 #endif
@@ -708,17 +741,18 @@ void PDFIProcessor::emit( XmlEmitter&               rEmitter,
     m_pDocument->emitStructure( 0 );
 #endif
 
+    m_pEmitState = std::make_unique<EmitState>( rEmitter, m_aImages, *this,
+                                               m_xStatusIndicator, m_xContext,
+                                               rVisitorFactory );
+
     // get styles
-    StyleContainer aStyles;
     ElementTreeVisitorSharedPtr finalizingVisitor(
-        rVisitorFactory.createStyleCollectingVisitor(aStyles,*this));
+        rVisitorFactory.createStyleCollectingVisitor(m_pEmitState->styles,*this));
     // FIXME: localization
 
     m_pDocument->visitedBy( *finalizingVisitor, std::list<std::unique_ptr<Element>>::const_iterator() );
 
-    EmitContext aContext( rEmitter, aStyles, m_aImages, *this, m_xStatusIndicator, m_xContext );
-    ElementTreeVisitorSharedPtr aEmittingVisitor(
-        rVisitorFactory.createEmittingVisitor(aContext));
+    EmitContext& aContext = m_pEmitState->context;
 
     PropertyMap aProps;
     // document prolog
@@ -746,11 +780,25 @@ void PDFIProcessor::emit( XmlEmitter&               rEmitter,
     aContext.rEmitter.beginTag( "office:document", aProps );
 
     // emit style list
-    aStyles.emit( aContext, *aEmittingVisitor );
+    m_pEmitState->styles.emit( aContext, *m_pEmitState->visitor );
+}
 
-    m_pDocument->visitedBy( *aEmittingVisitor, std::list<std::unique_ptr<Element>>::const_iterator() );
-    aContext.rEmitter.endTag( "office:document" );
+void PDFIProcessor::resumeEmit()
+{
+    if( !m_pEmitState || m_pEmitState->walk.documentDone )
+        return;
+    // The emitter may throw at a checkpoint; the walk state then keeps the
+    // position so the next call continues instead of starting over.
+    m_pDocument->visitedBy( *m_pEmitState->visitor, std::list<std::unique_ptr<Element>>::const_iterator() );
+}
+
+void PDFIProcessor::endEmit()
+{
+    if( !m_pEmitState )
+        return;
+    m_pEmitState->context.rEmitter.endTag( "office:document" );
     endIndicator();
+    m_pEmitState.reset();
 }
 
 void PDFIProcessor::startIndicator( const OUString& rText  )

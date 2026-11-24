@@ -19,6 +19,7 @@
 
 #include <vcl/filter/PDFiumLibrary.hxx>
 #include <sal/log.hxx>
+#include <config_features.h>
 #include <cmath>
 
 using namespace com::sun::star;
@@ -338,6 +339,30 @@ findAnnotations(const std::unique_ptr<vcl::pdf::PDFiumPage>& pPage, basegfx::B2D
     return aPDFGraphicAnnotations;
 }
 
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+// ReadPageWorkerSafe declines pages whose stamp markers embed an image: the
+// marker bitmap is a VCL object and may only be created on the UI thread.
+bool hasStampImage(const std::unique_ptr<vcl::pdf::PDFiumPage>& pPage)
+{
+    if (!pPage)
+        return false;
+    for (int nAnnotation = 0; nAnnotation < pPage->getAnnotationCount(); nAnnotation++)
+    {
+        auto pAnnotation = pPage->getAnnotation(nAnnotation);
+        if (!pAnnotation || pAnnotation->getSubType() != vcl::pdf::PDFAnnotationSubType::Stamp)
+            continue;
+        const auto nObjects = pAnnotation->getObjectCount();
+        for (int nIndex = 0; nIndex < nObjects; nIndex++)
+        {
+            auto pPageObject = pAnnotation->getObject(nIndex);
+            if (pPageObject && pPageObject->getType() == vcl::pdf::PDFPageObjectType::Image)
+                return true;
+        }
+    }
+    return false;
+}
+#endif
+
 std::vector<std::pair<basegfx::B2DRectangle, OUString>>
 findLinks(const std::unique_ptr<vcl::pdf::PDFiumPage>& pPage,
           const std::unique_ptr<vcl::pdf::PDFiumDocument>& pDocument, basegfx::B2DSize aPageSize)
@@ -390,6 +415,24 @@ std::optional<PDFGraphicResult> PDFMetadataReader::ReadPage(int index)
                                  std::round(convertPointToMm100(size.getHeight()))),
                             findAnnotations(page, size), findLinks(page, m_impl->document, size));
 }
+
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+std::optional<PDFGraphicResult> PDFMetadataReader::ReadPageWorkerSafe(int index)
+{
+    if (index < 0 || index >= m_impl->document->getPageCount())
+        return std::nullopt;
+    const auto size = m_impl->document->getPageSize(index);
+    auto page = m_impl->document->openPage(index);
+    if (!page || hasStampImage(page))
+        return std::nullopt;
+    // Same parse as ReadPage. The lazy Graphic just wraps the existing source
+    // and known page geometry; no decoding or VCL output happens here.
+    return PDFGraphicResult(Graphic(m_impl->source, index),
+                            Size(std::round(convertPointToMm100(size.getWidth())),
+                                 std::round(convertPointToMm100(size.getHeight()))),
+                            findAnnotations(page, size), findLinks(page, m_impl->document, size));
+}
+#endif
 
 size_t ImportPDFUnloaded(SvStream& stream, std::vector<PDFGraphicResult>& graphics)
 {

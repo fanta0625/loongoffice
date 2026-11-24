@@ -62,9 +62,23 @@ namespace pdfi
 
         explicit PDFIProcessor( const css::uno::Reference< css::task::XStatusIndicator >& xStat,
             css::uno::Reference< css::uno::XComponentContext > const & xContext) ;
+        ~PDFIProcessor() override;
 
         void emit( XmlEmitter&               rEmitter,
                    const TreeVisitorFactory& rVisitorFactory );
+
+        /** Resumable emit used by the private pdf-fast replay
+
+            beginEmit() runs the one-time optimization and style walks and
+            emits the document prolog; resumeEmit() walks the tree and may be
+            called again after the emitter threw at a checkpoint, continuing
+            exactly where the previous call stopped; endEmit() closes the
+            document. The emitter must stay alive between the calls.
+         */
+        void beginEmit( XmlEmitter&               rEmitter,
+                        const TreeVisitorFactory& rVisitorFactory );
+        void resumeEmit();
+        void endEmit();
 
         sal_Int32 getGCId( const GraphicsContext& rGC );
         const GraphicsContext& getGraphicsContext( sal_Int32 nGCId ) const;
@@ -194,6 +208,10 @@ namespace pdfi
         sal_Int32                          m_nNextZOrder;
         css::uno::Reference< css::task::XStatusIndicator >
                                            m_xStatusIndicator;
+
+        // Retained state of a resumable emit (see beginEmit).
+        class EmitState;
+        std::unique_ptr<EmitState>         m_pEmitState;
     };
     class CharGlyph final
     {
