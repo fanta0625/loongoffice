@@ -166,6 +166,14 @@ public:
     virtual bool           DoYield(bool bWait, bool bHandleAllCurrentEvents) = 0;
     virtual bool           AnyInput( VclInputFlags nType ) = 0;
 
+    /**
+     * Whether AnyInput() can detect input that the toolkit has already read
+     * from the system but not dispatched yet. Backends that cannot (e.g. Qt
+     * on Wayland) should return false, so that code which blocks the event
+     * loop (idle layout) can yield to it regularly to stay responsive.
+     */
+    virtual bool           CanDetectQueuedInput() const { return true; }
+
     // menus
     virtual std::unique_ptr<SalMenu>     CreateMenu( bool bMenuBar, Menu* pMenu );
     virtual std::unique_ptr<SalMenuItem> CreateMenuItem( const SalItemParams& pItemData );

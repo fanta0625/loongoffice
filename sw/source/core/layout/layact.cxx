@@ -99,6 +99,18 @@ inline void SwLayAction::CheckIdleEnd()
     }
 }
 
+namespace
+{
+// Some backends cannot report input that their toolkit has already queued but
+// not dispatched (e.g. Qt on Wayland): Application::AnyInput() stays false
+// during the idle layout and input would only be handled after the whole
+// pagination finished. Return to the event loop at a page boundary after this
+// budget, so the pending input is dispatched first and the idle is restarted
+// afterwards. Never do this mid-page: the layout would restart at the same
+// page and could livelock at 100% CPU, see tdf#141556.
+constexpr sal_uInt32 nIdleLayoutSliceMs = 600;
+}
+
 void SwLayAction::SetStatBar( bool bNew )
 {
     if ( bNew )
@@ -706,6 +718,13 @@ void SwLayAction::InternalAction(OutputDevice* pRenderContext)
                     rLayoutAccess.GetLayouter()->LoopControl( pPage );
             }
             CheckIdleEnd();
+            if ( pPage && !IsInterrupt() && IsIdle() && bool(GetInputType())
+                && !Application::CanDetectQueuedInput()
+                && (std::clock() - m_nStartTicks) * 1000 / CLOCKS_PER_SEC >= nIdleLayoutSliceMs )
+            {
+                // Yield at the page boundary; see nIdleLayoutSliceMs.
+                m_bInterrupt = true;
+            }
         }
 
         if ((bTakeShortcut || !pPage) && !IsInterrupt() &&

@@ -34,6 +34,19 @@ $(eval $(call gb_Library_add_defs,vclplug_qt6,\
     -DVCL_INTERNALS \
 ))
 
+# The QPA headers (qpa/qplatformnativeinterface.h) are installed in a versioned
+# subdirectory of QtGui which the pkg-config flags do not add to the include
+# path. Probe it relative to the Qt include directories; without the headers
+# QtInstance simply cannot peek at the pending native input queue.
+qt6_qpa_incdir := $(firstword $(wildcard \
+    $(foreach incdir,$(filter-out -isystem -D%,$(QT6_CFLAGS)),$(incdir)/QtGui/*/QtGui)))
+ifneq ($(qt6_qpa_incdir),)
+$(eval $(call gb_Library_add_cxxflags,vclplug_qt6,\
+    -I$(qt6_qpa_incdir) \
+    -DHAVE_QT6_QPA_HEADERS \
+))
+endif
+
 $(eval $(call gb_Library_use_sdk_api,vclplug_qt6))
 
 $(eval $(call gb_Library_use_libraries,vclplug_qt6,\

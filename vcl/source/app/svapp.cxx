@@ -568,6 +568,11 @@ bool Application::AnyInput( VclInputFlags nType )
     return ImplGetSVData()->mpDefInst->AnyInput( nType );
 }
 
+bool Application::CanDetectQueuedInput()
+{
+    return ImplGetSVData()->mpDefInst->CanDetectQueuedInput();
+}
+
 sal_uInt64 Application::GetLastInputInterval()
 {
     return (tools::Time::GetSystemTicks()-ImplGetSVData()->maAppData.mnLastInputTime);

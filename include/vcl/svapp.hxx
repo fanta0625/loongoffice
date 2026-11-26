@@ -587,6 +587,19 @@ public:
     */
     static bool                 AnyInput( VclInputFlags nType = VCL_INPUT_ANY );
 
+    /** Whether AnyInput() can detect input that is queued in the toolkit but
+        not dispatched yet.
+
+        Callers that block the event loop (e.g. idle layout) can use this to
+        decide whether they need to yield to the event loop periodically to
+        stay responsive.
+
+     @returns   true if AnyInput() reliably sees pending input
+
+     @see AnyInput
+    */
+    static bool                 CanDetectQueuedInput();
+
     /** The interval from the last time that input was received.
 
      @returns   system ticks - last input time

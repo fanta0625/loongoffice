@@ -51,6 +51,11 @@
 #include <QtWidgets/QApplication>
 #include <QtWidgets/QWidget>
 #include <QtWidgets/QMessageBox>
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0) && defined(HAVE_QT6_QPA_HEADERS)
+#include <QtGui/QGuiApplication>
+#include <qpa/qplatformnativeinterface.h>
+#include <xcb/xproto.h>
+#endif
 
 #include <vclpluginapi.h>
 #include <tools/debug.hxx>
@@ -556,6 +561,108 @@ bool QtInstance::DoYield(bool bWait, bool bHandleAllCurrentEvents)
     return bWasEvent;
 }
 
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0) && defined(HAVE_QT6_QPA_HEADERS)
+namespace
+{
+// Since Qt 6.8 the xcb platform plugin exposes QXcbEventQueue::peekEventQueue()
+// as the native integration resource below. That queue holds events which Qt
+// has already read from the X connection but not dispatched yet - the only way
+// to notice pending user input while the event loop is blocked (e.g. in
+// Writer's idle layout). The queue may only be peeked at from the GUI thread,
+// and the peeker callback must not dispatch events (or call processEvents()).
+constexpr const char* const sPeekEventQueueResource = "peekeventqueue";
+
+using XcbPeekerCallback = bool (*)(xcb_generic_event_t* pEvent, void* pData);
+// QXcbEventQueue::peekEventQueue(PeekerCallback, void*, PeekOptions, qint32):
+// PeekOptions is QFlags<PeekOption> and 0 is PeekDefault, -1 means no peeker id.
+using XcbPeekEventQueueFn = bool (*)(XcbPeekerCallback pPeeker, void* pData, int nOptions,
+                                     qint32 nPeekerId);
+
+XcbPeekEventQueueFn lcl_getPeekEventQueueFn()
+{
+    static const XcbPeekEventQueueFn pFn = []() -> XcbPeekEventQueueFn {
+        if (!qApp || QGuiApplication::platformName() != QStringLiteral("xcb"))
+            return nullptr;
+        QPlatformNativeInterface* pNative = QGuiApplication::platformNativeInterface();
+        if (!pNative)
+            return nullptr;
+        // Two-step cast: the resource function is returned as a generic void(*)()
+        // pointer; going through void* avoids a cast-function-type warning.
+        return reinterpret_cast<XcbPeekEventQueueFn>(reinterpret_cast<void*>(
+            pNative->nativeResourceFunctionForIntegration(sPeekEventQueueResource)));
+    }();
+    return pFn;
+}
+
+struct PeekInputData
+{
+    VclInputFlags nType;
+    bool bFound = false;
+};
+
+bool lcl_peekInputEvent(xcb_generic_event_t* pEvent, void* pData)
+{
+    auto& rData = *static_cast<PeekInputData*>(pData);
+    VclInputFlags nEventType = VclInputFlags::NONE;
+    switch (pEvent->response_type & ~0x80)
+    {
+        case XCB_KEY_PRESS:
+            // KeyRelease alone is not interesting; this matches the X11
+            // backend's ImplPredicateEvent().
+            nEventType = VclInputFlags::KEYBOARD;
+            break;
+        case XCB_BUTTON_PRESS:
+        case XCB_BUTTON_RELEASE:
+        case XCB_MOTION_NOTIFY:
+        case XCB_ENTER_NOTIFY:
+        case XCB_LEAVE_NOTIFY:
+            nEventType = VclInputFlags::MOUSE;
+            break;
+        case XCB_EXPOSE:
+        case XCB_GRAPHICS_EXPOSURE:
+        case XCB_NO_EXPOSURE:
+            nEventType = VclInputFlags::PAINT;
+            break;
+        case XCB_GE_GENERIC:
+        {
+            // The xcb platform plugin receives pointer input through XInput2,
+            // so wheel, clicks and motion arrive as generic events carrying an
+            // XI2 event type instead of the core ButtonPress/MotionNotify
+            // above. The numbers are XI_KeyPress etc. from
+            // <X11/extensions/XInput2.h>; that header is not a build
+            // dependency, spell the values out. Raw XI2 events are
+            // deliberately ignored: they are broadcast to every client for
+            // every device, including input aimed at other applications.
+            const auto* pGenericEvent = reinterpret_cast<const xcb_ge_generic_event_t*>(pEvent);
+            switch (pGenericEvent->event_type)
+            {
+                case 2: // XI_KeyPress (KeyRelease alone is not interesting)
+                    nEventType = VclInputFlags::KEYBOARD;
+                    break;
+                case 4:  // XI_ButtonPress
+                case 5:  // XI_ButtonRelease
+                case 6:  // XI_Motion
+                case 7:  // XI_Enter
+                case 8:  // XI_Leave
+                case 18: // XI_TouchBegin
+                case 19: // XI_TouchUpdate
+                case 20: // XI_TouchEnd
+                    nEventType = VclInputFlags::MOUSE;
+                    break;
+                default:
+                    break;
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    rData.bFound = bool(rData.nType & nEventType);
+    return rData.bFound;
+}
+}
+#endif
+
 bool QtInstance::AnyInput(VclInputFlags nType)
 {
     bool bResult = false;
@@ -563,7 +670,27 @@ bool QtInstance::AnyInput(VclInputFlags nType)
         bResult |= (m_pTimer && m_pTimer->remainingTime() == 0);
     if (nType & VclInputFlags::OTHER)
         bResult |= !m_bSleeping;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0) && defined(HAVE_QT6_QPA_HEADERS)
+    if (!bResult && IsMainThread()
+        && bool(nType & (VclInputFlags::KEYBOARD | VclInputFlags::MOUSE | VclInputFlags::PAINT)))
+    {
+        if (const XcbPeekEventQueueFn pPeek = lcl_getPeekEventQueueFn())
+        {
+            PeekInputData aData{ nType };
+            bResult = pPeek(lcl_peekInputEvent, &aData, 0 /* PeekDefault */, -1);
+        }
+    }
+#endif
     return bResult;
+}
+
+bool QtInstance::CanDetectQueuedInput() const
+{
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0) && defined(HAVE_QT6_QPA_HEADERS)
+    return lcl_getPeekEventQueueFn() != nullptr;
+#else
+    return false;
+#endif
 }
 
 void QtInstance::AddToRecentDocumentList(const OUString&, const OUString&, const OUString&) {}
