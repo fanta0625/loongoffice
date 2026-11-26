@@ -73,8 +73,9 @@
 #endif
 #include <headless/svpbmp.hxx>
 
-#include <mutex>
 #include <condition_variable>
+#include <cstdlib>
+#include <mutex>
 
 #ifdef EMSCRIPTEN
 #include <QtCore/QtPlugin>
@@ -573,10 +574,17 @@ namespace
 constexpr const char* const sPeekEventQueueResource = "peekeventqueue";
 
 using XcbPeekerCallback = bool (*)(xcb_generic_event_t* pEvent, void* pData);
-// QXcbEventQueue::peekEventQueue(PeekerCallback, void*, PeekOptions, qint32):
-// PeekOptions is QFlags<PeekOption> and 0 is PeekDefault, -1 means no peeker id.
-using XcbPeekEventQueueFn = bool (*)(XcbPeekerCallback pPeeker, void* pData, int nOptions,
-                                     qint32 nPeekerId);
+// QXcbEventQueue::peekEventQueue(PeekerCallback, void*, PeekOptions, qint32)
+// takes QFlags<PeekOption>, not a plain int; mirror that type so the function
+// pointer matches the callee. 0 is PeekDefault, -1 means no peeker id.
+enum class PeekOption : int
+{
+    PeekDefault = 0x0,
+    PeekFromCachedIndex = 0x1,
+};
+Q_DECLARE_FLAGS(PeekOptions, PeekOption)
+using XcbPeekEventQueueFn
+    = bool (*)(XcbPeekerCallback pPeeker, void* pData, PeekOptions nOptions, qint32 nPeekerId);
 
 XcbPeekEventQueueFn lcl_getPeekEventQueueFn()
 {
@@ -592,6 +600,38 @@ XcbPeekEventQueueFn lcl_getPeekEventQueueFn()
             pNative->nativeResourceFunctionForIntegration(sPeekEventQueueResource)));
     }();
     return pFn;
+}
+
+// XCB_GE_GENERIC only says that the event was sent by some extension; the
+// numeric event_type is meaningful only relative to that extension. Ask the
+// server for XInput2's major opcode once, so generic events of other
+// extensions are not mistaken for input. The opcode is assigned by the X
+// server, so a throwaway connection reports the same value as Qt's.
+uint8_t lcl_getXInput2Opcode()
+{
+    static const uint8_t nOpcode = []() -> uint8_t {
+        xcb_connection_t* pConnection = xcb_connect(nullptr, nullptr);
+        if (!pConnection || xcb_connection_has_error(pConnection))
+        {
+            if (pConnection)
+                xcb_disconnect(pConnection);
+            return 0;
+        }
+        uint8_t nExtensionOpcode = 0;
+        if (xcb_query_extension_reply_t* pReply = xcb_query_extension_reply(
+                pConnection,
+                xcb_query_extension(pConnection, sizeof("XInputExtension") - 1,
+                                    "XInputExtension"),
+                nullptr))
+        {
+            if (pReply->present)
+                nExtensionOpcode = pReply->major_opcode;
+            std::free(pReply);
+        }
+        xcb_disconnect(pConnection);
+        return nExtensionOpcode;
+    }();
+    return nOpcode;
 }
 
 struct PeekInputData
@@ -628,12 +668,17 @@ bool lcl_peekInputEvent(xcb_generic_event_t* pEvent, void* pData)
             // The xcb platform plugin receives pointer input through XInput2,
             // so wheel, clicks and motion arrive as generic events carrying an
             // XI2 event type instead of the core ButtonPress/MotionNotify
-            // above. The numbers are XI_KeyPress etc. from
+            // above. Check the extension first: other extensions use the same
+            // generic envelope, and their event_type numbers mean something
+            // else. The numbers below are XI_KeyPress etc. from
             // <X11/extensions/XInput2.h>; that header is not a build
             // dependency, spell the values out. Raw XI2 events are
             // deliberately ignored: they are broadcast to every client for
             // every device, including input aimed at other applications.
+            const uint8_t nXInput2Opcode = lcl_getXInput2Opcode();
             const auto* pGenericEvent = reinterpret_cast<const xcb_ge_generic_event_t*>(pEvent);
+            if (!nXInput2Opcode || pGenericEvent->extension != nXInput2Opcode)
+                break;
             switch (pGenericEvent->event_type)
             {
                 case 2: // XI_KeyPress (KeyRelease alone is not interesting)
@@ -677,7 +722,7 @@ bool QtInstance::AnyInput(VclInputFlags nType)
         if (const XcbPeekEventQueueFn pPeek = lcl_getPeekEventQueueFn())
         {
             PeekInputData aData{ nType };
-            bResult = pPeek(lcl_peekInputEvent, &aData, 0 /* PeekDefault */, -1);
+            bResult = pPeek(lcl_peekInputEvent, &aData, PeekOption::PeekDefault, -1);
         }
     }
 #endif

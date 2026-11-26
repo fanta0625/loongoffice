@@ -34,17 +34,30 @@ $(eval $(call gb_Library_add_defs,vclplug_qt6,\
     -DVCL_INTERNALS \
 ))
 
-# The QPA headers (qpa/qplatformnativeinterface.h) are installed in a versioned
-# subdirectory of QtGui which the pkg-config flags do not add to the include
-# path. Probe it relative to the Qt include directories; without the headers
-# QtInstance simply cannot peek at the pending native input queue.
-qt6_qpa_incdir := $(firstword $(wildcard \
-    $(foreach incdir,$(filter-out -isystem -D%,$(QT6_CFLAGS)),$(incdir)/QtGui/*/QtGui)))
-ifneq ($(qt6_qpa_incdir),)
+# The QPA headers (qpa/qplatformnativeinterface.h) are private Qt headers
+# installed in a versioned subdirectory of QtGui which QT6_CFLAGS does not add
+# to the include path. Probe them relative to the Qt include root; without them
+# vclplug_qt6 cannot peek at the pending native input queue (the queued-input
+# fallback in Writer's idle layout then has to take over).
+# configure.ac exports QT6_INCDIR and QT6_VERSION; for build trees configured
+# before that, extract the include dir from QT6_CFLAGS, accepting the plain
+# -I<dir> and -I <dir> spellings in addition to configure's -isystem <dir>.
+qt6_incdirs := $(if $(QT6_INCDIR),$(QT6_INCDIR),\
+    $(filter-out -isystem -I -D% -I%,$(QT6_CFLAGS)) \
+    $(patsubst -I%,%,$(filter -I%,$(QT6_CFLAGS))))
+# Match the header itself, not just the directory name: some packages install
+# a file literally named QtGui next to the QtGui directory.
+qt6_qpa_header := $(firstword $(wildcard \
+    $(foreach incdir,$(qt6_incdirs),\
+        $(incdir)/QtGui/$(QT6_VERSION)/QtGui/qpa/qplatformnativeinterface.h \
+        $(incdir)/QtGui/*/QtGui/qpa/qplatformnativeinterface.h)))
+ifneq ($(qt6_qpa_header),)
 $(eval $(call gb_Library_add_cxxflags,vclplug_qt6,\
-    -I$(qt6_qpa_incdir) \
+    -I$(patsubst %/qpa/qplatformnativeinterface.h,%,$(qt6_qpa_header)) \
     -DHAVE_QT6_QPA_HEADERS \
 ))
+else
+$(warning vclplug_qt6: Qt6 QPA headers not found, queued input peek disabled)
 endif
 
 $(eval $(call gb_Library_use_sdk_api,vclplug_qt6))

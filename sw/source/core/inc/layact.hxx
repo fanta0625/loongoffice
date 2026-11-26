@@ -79,6 +79,8 @@ class SwLayAction
 
     std::clock_t m_nStartTicks;      // The Action's starting time; if too much time passes the
                                 // WaitCursor can be enabled via CheckWaitCursor()
+    sal_uInt64 m_nStartWallMs;   // Wall-clock starting time; bounds the idle layout slice
+                                 // (input latency), unlike the CPU time above
 
     VclInputFlags m_nInputType;   // Which input should terminate processing
     sal_uInt16 m_nEndPage;        // StatBar control

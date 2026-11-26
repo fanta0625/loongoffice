@@ -42,6 +42,7 @@
 #include <sfx2/event.hxx>
 
 #include <ftnidx.hxx>
+#include <tools/time.hxx>
 #include <vcl/svapp.hxx>
 #include <editeng/opaqitem.hxx>
 #include <SwSmartTagMgr.hxx>
@@ -106,8 +107,11 @@ namespace
 // during the idle layout and input would only be handled after the whole
 // pagination finished. Return to the event loop at a page boundary after this
 // budget, so the pending input is dispatched first and the idle is restarted
-// afterwards. Never do this mid-page: the layout would restart at the same
-// page and could livelock at 100% CPU, see tdf#141556.
+// afterwards. The budget is wall-clock time: that is what bounds how long
+// pending input can sit unnoticed; CPU time would not advance while sleeping
+// and does not include work outside this thread.
+// Never do this mid-page: the layout would restart at the same page and could
+// livelock at 100% CPU, see tdf#141556.
 constexpr sal_uInt32 nIdleLayoutSliceMs = 600;
 }
 
@@ -274,6 +278,7 @@ SwLayAction::SwLayAction( SwRootFrame *pRt, SwViewShellImp *pI ) :
     m_pOptTab( nullptr ),
     m_nPreInvaPage( USHRT_MAX ),
     m_nStartTicks( std::clock() ),
+    m_nStartWallMs( tools::Time::GetSystemTicks() ),
     m_nInputType( VclInputFlags::NONE ),
     m_nEndPage( USHRT_MAX ),
     m_nCheckPageNum( USHRT_MAX )
@@ -300,6 +305,7 @@ void SwLayAction::Reset()
     SetAgain(false);
     m_pOptTab = nullptr;
     m_nStartTicks = std::clock();
+    m_nStartWallMs = tools::Time::GetSystemTicks();
     m_nInputType = VclInputFlags::NONE;
     m_nEndPage = m_nPreInvaPage = m_nCheckPageNum = USHRT_MAX;
     m_bPaint = m_bComplete = m_bWaitAllowed = m_bCheckPages = true;
@@ -720,9 +726,11 @@ void SwLayAction::InternalAction(OutputDevice* pRenderContext)
             CheckIdleEnd();
             if ( pPage && !IsInterrupt() && IsIdle() && bool(GetInputType())
                 && !Application::CanDetectQueuedInput()
-                && (std::clock() - m_nStartTicks) * 1000 / CLOCKS_PER_SEC >= nIdleLayoutSliceMs )
+                && tools::Time::GetSystemTicks() - m_nStartWallMs >= nIdleLayoutSliceMs )
             {
-                // Yield at the page boundary; see nIdleLayoutSliceMs.
+                // Yield at the page boundary, like an input interrupt would:
+                // the interrupt cleanup keeps the visible area formatted and
+                // the idle is restarted, so the layout still completes.
                 m_bInterrupt = true;
             }
         }

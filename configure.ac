@@ -14194,6 +14194,8 @@ the root of your Qt installation by exporting QT6DIR before running "configure".
 fi
 AC_SUBST(QT6_CFLAGS)
 AC_SUBST(QT6_LIBS)
+AC_SUBST([QT6_INCDIR], [$qt6_incdir])
+AC_SUBST([QT6_VERSION], [$qmake6_test_ver])
 AC_SUBST(MOC6)
 AC_SUBST(QT6_PLATFORMS_SRCDIR)
 AC_SUBST(ENABLE_QT6_MULTIMEDIA)

@@ -46,6 +46,7 @@ Build-Depends:
  python3-lxml,
  python3-setuptools,
  qt6-base-dev,
+ qt6-base-private-dev,
  qt6-multimedia-dev <!pkg.loongoffice.qt6-only>,
  unzip,
  xsltproc,
