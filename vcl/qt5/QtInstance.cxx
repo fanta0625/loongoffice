@@ -604,19 +604,20 @@ XcbPeekEventQueueFn lcl_getPeekEventQueueFn()
 
 // XCB_GE_GENERIC only says that the event was sent by some extension; the
 // numeric event_type is meaningful only relative to that extension. Ask the
-// server for XInput2's major opcode once, so generic events of other
-// extensions are not mistaken for input. The opcode is assigned by the X
-// server, so a throwaway connection reports the same value as Qt's.
+// X server for XInput2's major opcode once, so generic events of other
+// extensions are not mistaken for input. Use Qt's own connection: a separate
+// xcb_connect() would follow $DISPLAY and could reach a different server than
+// the one selected with -display.
 uint8_t lcl_getXInput2Opcode()
 {
+#if QT_CONFIG(xcb)
     static const uint8_t nOpcode = []() -> uint8_t {
-        xcb_connection_t* pConnection = xcb_connect(nullptr, nullptr);
+        auto* pX11 = qGuiApp
+            ? qGuiApp->nativeInterface<QNativeInterface::QX11Application>()
+            : nullptr;
+        xcb_connection_t* pConnection = pX11 ? pX11->connection() : nullptr;
         if (!pConnection || xcb_connection_has_error(pConnection))
-        {
-            if (pConnection)
-                xcb_disconnect(pConnection);
             return 0;
-        }
         uint8_t nExtensionOpcode = 0;
         if (xcb_query_extension_reply_t* pReply = xcb_query_extension_reply(
                 pConnection,
@@ -628,10 +629,12 @@ uint8_t lcl_getXInput2Opcode()
                 nExtensionOpcode = pReply->major_opcode;
             std::free(pReply);
         }
-        xcb_disconnect(pConnection);
         return nExtensionOpcode;
     }();
     return nOpcode;
+#else
+    return 0;
+#endif
 }
 
 struct PeekInputData
