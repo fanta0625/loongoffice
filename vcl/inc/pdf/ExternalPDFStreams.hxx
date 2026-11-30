@@ -30,6 +30,11 @@ struct VCL_DLLPUBLIC ExternalPDFStream
 {
     BinaryDataContainer maDataContainer;
     std::shared_ptr<filter::PDFDocument> mpPDFDocument;
+    /// Whether parsing mpPDFDocument was already attempted.  The source data
+    /// never changes, so after a failed parse the empty document is cached as
+    /// well; otherwise every reused page would parse the whole sequence again
+    /// and only then fall back to its replacement bitmap.
+    bool mbPDFDocumentRead = false;
     std::map<sal_Int32, sal_Int32> maCopiedResources;
     std::vector<filter::PDFObjectElement*> maPages;
     bool mbPagesRead = false;
@@ -38,8 +43,9 @@ struct VCL_DLLPUBLIC ExternalPDFStream
 
     std::shared_ptr<filter::PDFDocument>& getPDFDocument()
     {
-        if (!mpPDFDocument)
+        if (!mbPDFDocumentRead)
         {
+            mbPDFDocumentRead = true;
             std::unique_ptr<SvStream> aPDFStream = maDataContainer.getAsStream();
             auto pPDFDocument = std::make_shared<filter::PDFDocument>();
             if (!pPDFDocument->ReadWithPossibleFixup(*aPDFStream))
@@ -64,11 +70,12 @@ struct VCL_DLLPUBLIC ExternalPDFStream
     {
         if (!mbPagesRead)
         {
+            // Mark the attempt even for a failed parse: the source data is
+            // immutable, so the empty list is the final answer and later pages
+            // fall back to their replacement bitmap without parsing again.
+            mbPagesRead = true;
             if (auto& pPDFDocument = getPDFDocument())
-            {
                 maPages = pPDFDocument->GetPages();
-                mbPagesRead = true;
-            }
         }
         return maPages;
     }

@@ -8306,11 +8306,39 @@ std::vector<filter::PDFObjectElement*> lcl_getPageContentStreams(filter::PDFObje
 }
 
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+/** Whether /DecodeParms selects only the default decoding parameters.
+
+    copyPageStreams() only inflates FlateDecode data; parameters such as a PNG
+    predictor would need an extra decoding step before the bytes are valid page
+    content.  A missing /DecodeParms, null or an empty dictionary (or an array
+    of those, as used with filter arrays) keep the defaults.
+*/
+bool lcl_isDecodeParmsDefault(filter::PDFElement* pDecodeParms)
+{
+    if (!pDecodeParms || dynamic_cast<filter::PDFNullElement*>(pDecodeParms))
+        return true;
+    if (auto pDictionary = dynamic_cast<filter::PDFDictionaryElement*>(pDecodeParms))
+        return pDictionary->GetItems().empty();
+    if (auto pArray = dynamic_cast<filter::PDFArrayElement*>(pDecodeParms))
+    {
+        for (filter::PDFElement* pElement : pArray->GetElements())
+        {
+            if (!lcl_isDecodeParmsDefault(pElement))
+                return false;
+        }
+        return true;
+    }
+    // An indirect reference or another form cannot be inspected here.
+    return false;
+}
+
 /** Whether copyPageStreams() can copy the content stream byte for byte.
 
-    copyPageStreams() only decodes a single FlateDecode filter.  Any other
-    filter (or an indirect /Filter reference) would be skipped or copied in
-    encoded form, so the embedded form would be blank or corrupt.
+    copyPageStreams() only decodes a single FlateDecode filter, and only with
+    its default parameters.  Any other filter (or an indirect /Filter
+    reference) would be skipped or copied in encoded form, and a Flate stream
+    with decoding parameters such as a PNG predictor would be copied without
+    restoring the prediction, so the embedded form would be blank or corrupt.
 */
 bool lcl_isPageContentStreamCopyable(filter::PDFObjectElement* pContentStream)
 {
@@ -8318,8 +8346,12 @@ bool lcl_isPageContentStreamCopyable(filter::PDFObjectElement* pContentStream)
     if (!pFilterElement)
         return true;
 
+    auto hasDefaultDecodeParms = [pContentStream] {
+        return lcl_isDecodeParmsDefault(pContentStream->Lookup("DecodeParms"_ostr));
+    };
+
     if (auto pName = dynamic_cast<filter::PDFNameElement*>(pFilterElement))
-        return pName->GetValue() == "FlateDecode";
+        return pName->GetValue() == "FlateDecode" && hasDefaultDecodeParms();
 
     if (auto pArray = dynamic_cast<filter::PDFArrayElement*>(pFilterElement))
     {
@@ -8331,7 +8363,7 @@ bool lcl_isPageContentStreamCopyable(filter::PDFObjectElement* pContentStream)
             return false;
 
         auto pName = dynamic_cast<filter::PDFNameElement*>(rElements[0]);
-        return pName && pName->GetValue() == "FlateDecode";
+        return pName && pName->GetValue() == "FlateDecode" && hasDefaultDecodeParms();
     }
 
     // /Filter is neither a name nor an array (e.g. an indirect reference).
