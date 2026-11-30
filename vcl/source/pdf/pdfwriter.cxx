@@ -184,7 +184,9 @@ void PDFWriter::RegisterPdfFastSource(const std::shared_ptr<const std::vector<sa
 
 void PDFWriter::DrawPdfFastPage(const Graphic& graphic, const tools::Rectangle& rect)
 {
-    // The export path draws the page at its own extent.
+    // The export path draws the page at its own extent; the caller selects
+    // 1/100 mm (scale 1) as map mode for the export, so rect.GetSize() is the
+    // unscaled source page size the writer needs.
     xImplementation->drawPdfFastPage(graphic, rect, rect.GetSize());
 }
 #endif

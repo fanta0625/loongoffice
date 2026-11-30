@@ -307,14 +307,16 @@ void PDFObjectCopier::copyPageResources(filter::PDFObjectElement* pPage, OString
 
 sal_Int32 PDFObjectCopier::copyPageStreams(std::vector<filter::PDFObjectElement*>& rContentStreams,
                                            SvMemoryStream& rStream, bool& rCompressed,
-                                           bool bIsTaggedNonReferenceXObject)
+                                           bool bIsTaggedNonReferenceXObject, bool* pAllCopied)
 {
+    bool bAllCopied = true;
     for (auto pContent : rContentStreams)
     {
         filter::PDFStreamElement* pPageStream = pContent->GetStream();
         if (!pPageStream)
         {
             SAL_WARN("vcl.pdfwriter", "PDFObjectCopier::copyPageStreams: contents has no stream");
+            bAllCopied = false;
             continue;
         }
 
@@ -333,6 +335,7 @@ sal_Int32 PDFObjectCopier::copyPageStreams(std::vector<filter::PDFObjectElement*
         {
             if (pFilter->GetValue() != "FlateDecode")
             {
+                bAllCopied = false;
                 continue;
             }
 
@@ -344,6 +347,7 @@ sal_Int32 PDFObjectCopier::copyPageStreams(std::vector<filter::PDFObjectElement*
             if (!aZCodec.EndCompression())
             {
                 SAL_WARN("vcl.pdfwriter", "PDFObjectCopier::copyPageStreams: decompression failed");
+                bAllCopied = false;
                 continue;
             }
 
@@ -409,6 +413,9 @@ sal_Int32 PDFObjectCopier::copyPageStreams(std::vector<filter::PDFObjectElement*
     }
 
     rCompressed = PDFWriterImpl::compressStream(&rStream);
+
+    if (pAllCopied)
+        *pAllCopied = bAllCopied;
 
     return rStream.Tell();
 }

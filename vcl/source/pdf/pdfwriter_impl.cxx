@@ -8306,30 +8306,88 @@ std::vector<filter::PDFObjectElement*> lcl_getPageContentStreams(filter::PDFObje
 }
 
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
-/** Whether writeReferenceXObject() can later embed the given source page.
+/** Whether copyPageStreams() can copy the content stream byte for byte.
 
-    writeReferenceXObject() only runs after the page content stream has been
-    written, so a failure there cannot be replaced with the fallback bitmap
-    anymore.  Check the same conditions (parseable document, existing page,
-    content streams) while the page can still be drawn as a bitmap.
+    copyPageStreams() only decodes a single FlateDecode filter.  Any other
+    filter (or an indirect /Filter reference) would be skipped or copied in
+    encoded form, so the embedded form would be blank or corrupt.
 */
-bool lcl_isExternalPdfPageUsable(ExternalPDFStreams& rStreams, sal_Int32 nDataIndex,
-                                 sal_Int32 nPageIndex)
+bool lcl_isPageContentStreamCopyable(filter::PDFObjectElement* pContentStream)
+{
+    filter::PDFElement* pFilterElement = pContentStream->Lookup("Filter"_ostr);
+    if (!pFilterElement)
+        return true;
+
+    if (auto pName = dynamic_cast<filter::PDFNameElement*>(pFilterElement))
+        return pName->GetValue() == "FlateDecode";
+
+    if (auto pArray = dynamic_cast<filter::PDFArrayElement*>(pFilterElement))
+    {
+        auto& rElements = pArray->GetElements();
+        // An empty filter array means no filter; a chain is not decoded.
+        if (rElements.empty())
+            return true;
+        if (rElements.size() != 1)
+            return false;
+
+        auto pName = dynamic_cast<filter::PDFNameElement*>(rElements[0]);
+        return pName && pName->GetValue() == "FlateDecode";
+    }
+
+    // /Filter is neither a name nor an array (e.g. an indirect reference).
+    return false;
+}
+
+/** Copy the source page content streams while the fallback bitmap is still
+    available.
+
+    writeReferenceXObject() only runs after the output page content stream has
+    been closed, so a parse, page lookup or stream copy failure there cannot be
+    replaced with the fallback bitmap anymore.  Perform the exact copy here,
+    with the same code and flags that will write it, and reject the page unless
+    every stream can be copied; the caller then draws the replacement bitmap.
+    Also shares the page list cached in ExternalPDFStream with the later
+    writeReferenceXObject() call.
+*/
+std::shared_ptr<std::vector<sal_uInt8>> lcl_prepareExternalPdfPageStreams(
+    ExternalPDFStreams& rStreams, sal_Int32 nDataIndex, sal_Int32 nPageIndex,
+    bool bIsTaggedNonReferenceXObject)
 {
     if (nDataIndex < 0)
-        return false;
+        return nullptr;
 
-    auto& pPDFDocument = rStreams.get(nDataIndex).getPDFDocument();
-    if (!pPDFDocument)
-        return false;
-
-    std::vector<filter::PDFObjectElement*> aPages = pPDFDocument->GetPages();
+    std::vector<filter::PDFObjectElement*>& aPages = rStreams.get(nDataIndex).getPages();
     const size_t nPage = nPageIndex >= 0 ? static_cast<size_t>(nPageIndex) : 0;
-    if (nPage >= aPages.size())
-        return false;
+    if (nPage >= aPages.size() || !aPages[nPage])
+        return nullptr;
 
-    filter::PDFObjectElement* pPage = aPages[nPage];
-    return pPage != nullptr && !lcl_getPageContentStreams(pPage).empty();
+    std::vector<filter::PDFObjectElement*> aContentStreams =
+        lcl_getPageContentStreams(aPages[nPage]);
+    if (aContentStreams.empty())
+        return nullptr;
+
+    for (filter::PDFObjectElement* pContentStream : aContentStreams)
+    {
+        if (!lcl_isPageContentStreamCopyable(pContentStream))
+            return nullptr;
+    }
+
+    SvMemoryStream aStream;
+    bool bCompressed = false;
+    bool bAllCopied = false;
+    PDFObjectCopier::copyPageStreams(aContentStreams, aStream, bCompressed,
+                                     bIsTaggedNonReferenceXObject, &bAllCopied);
+    if (!bAllCopied)
+        return nullptr;
+
+    auto pBytes = std::make_shared<std::vector<sal_uInt8>>();
+    const size_t nSize = aStream.GetSize();
+    if (nSize)
+    {
+        pBytes->assign(static_cast<const sal_uInt8*>(aStream.GetData()),
+                       static_cast<const sal_uInt8*>(aStream.GetData()) + nSize);
+    }
+    return pBytes;
 }
 #endif
 
@@ -8380,7 +8438,9 @@ void PDFWriterImpl::writeReferenceXObject(const ReferenceXObjectEmit& rEmit)
             return;
         }
 
-        std::vector<filter::PDFObjectElement*> aPages = pPDFDocument->GetPages();
+        // Cached page list: drawPdfFastPage() already read it for the fast
+        // path, ordinary Draw reads it here.
+        std::vector<filter::PDFObjectElement*>& aPages = rExternalPDFStream.getPages();
         if (aPages.empty())
         {
             SAL_WARN("vcl.pdfwriter", "PDFWriterImpl::writeReferenceXObject: no pages");
@@ -8507,10 +8567,23 @@ void PDFWriterImpl::writeReferenceXObject(const ReferenceXObjectEmit& rEmit)
         aLine.append(" /Length ");
 
         SvMemoryStream aStream;
-        bool bCompressed = false;
-        bool bIsTaggedNonReferenceXObject = m_aContext.Tagged && !m_aContext.UseReferenceXObject;
-        sal_Int32 nLength = PDFObjectCopier::copyPageStreams(aContentStreams, aStream, bCompressed,
-                                                             bIsTaggedNonReferenceXObject);
+        sal_Int32 nLength = 0;
+        if (rEmit.m_pPreparedPageStreams)
+        {
+            // drawPdfFastPage() copied and validated the exact bytes already,
+            // while the replacement bitmap could still have been drawn.
+            aStream.WriteBytes(rEmit.m_pPreparedPageStreams->data(),
+                               rEmit.m_pPreparedPageStreams->size());
+            nLength = aStream.Tell();
+        }
+        else
+        {
+            bool bCompressed = false;
+            bool bIsTaggedNonReferenceXObject
+                = m_aContext.Tagged && !m_aContext.UseReferenceXObject;
+            nLength = PDFObjectCopier::copyPageStreams(aContentStreams, aStream, bCompressed,
+                                                       bIsTaggedNonReferenceXObject);
+        }
         aLine.append(nLength);
 
         aLine.append(">>\nstream\n");
@@ -9074,30 +9147,35 @@ void PDFWriterImpl::drawPdfFastPage(const Graphic& graphic, const tools::Rectang
     auto& reference = emit.m_aReferenceXObject;
     reference.m_nExternalPDFDataIndex = storePdfFastSource(data->getBinaryDataContainer());
     reference.m_nExternalPDFPageIndex = data->getPageIndex();
-    // The source PDF is parsed when the page stream is closed, after this page
-    // content has been written.  A parse or page lookup failure at that point
-    // would only leave a blank page, so check the page now and fall back to
-    // the replacement bitmap while it can still be drawn.
-    if (!lcl_isExternalPdfPageUsable(m_aExternalPDFStreams, reference.m_nExternalPDFDataIndex,
-                                     reference.m_nExternalPDFPageIndex))
+    // The source PDF is parsed and its page streams are copied when the output
+    // page stream is closed, after this page content has been written.  A
+    // failure at that point would only leave a blank or partial page, so copy
+    // the streams now and fall back to the replacement bitmap while it can
+    // still be drawn.  UseReferenceXObject is handled above, so the tagged
+    // flag matches what writeReferenceXObject() will use.
+    reference.m_pPreparedPageStreams = lcl_prepareExternalPdfPageStreams(
+        m_aExternalPDFStreams, reference.m_nExternalPDFDataIndex,
+        reference.m_nExternalPDFPageIndex, m_aContext.Tagged);
+    if (!reference.m_pPreparedPageStreams)
     {
-        SAL_INFO("vcl.pdfwriter", "PDFWriterImpl::drawPdfFastPage: source page not readable, "
+        SAL_INFO("vcl.pdfwriter", "PDFWriterImpl::drawPdfFastPage: source page not embeddable, "
                                   "using the replacement bitmap");
         drawBitmap(rTargetRect.TopLeft(), rTargetRect.GetSize(), graphic.GetBitmap());
         return;
     }
     reference.m_nFormObject = createObject();
-    // Same scale as ImportPDF, derived from the source page size rather than
-    // from the target: only the destination may be scaled (N-up, booklet),
-    // the source form keeps its own coordinate extent or the content outside
-    // the scaled /BBox would be clipped.  Using the known page geometry avoids
-    // GetSizePixel, which would render the entire PDF just to find the
-    // replacement bitmap size.
-    const Size mm = OutputDevice::LogicToLogic(rSourceSize, getMapMode(),
-                                               MapMode(MapUnit::Map100thMM));
+    // Same scale as ImportPDF, derived from the source page extent rather than
+    // from the target: only the destination may be scaled (N-up, booklet, "fit
+    // to page"), the source form keeps its own coordinate extent or the
+    // content outside a shrunk /BBox would be clipped.  rSourceSize is in
+    // 1/100 mm, independent of the current map mode; paper layout options
+    // scale the map mode, which must only affect the target rectangle.  Using
+    // the known page geometry avoids GetSizePixel, which would render the
+    // entire PDF just to find the replacement bitmap size.
     const double scale = getDefaultPdfResolutionDpi() * PDF_INSERT_MAGIC_SCALE_FACTOR / 2540.0;
-    reference.m_aPixelSize = Size(std::max<tools::Long>(1, std::lround(mm.Width() * scale)),
-                                  std::max<tools::Long>(1, std::lround(mm.Height() * scale)));
+    reference.m_aPixelSize
+        = Size(std::max<tools::Long>(1, std::lround(rSourceSize.Width() * scale)),
+               std::max<tools::Long>(1, std::lround(rSourceSize.Height() * scale)));
     pushResource(ResourceKind::XObject, "Im" + OString::number(reference.getObject()),
                  reference.getObject());
     drawBitmap(rTargetRect.TopLeft(), rTargetRect.GetSize(), emit, COL_TRANSPARENT);

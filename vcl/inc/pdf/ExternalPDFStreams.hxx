@@ -31,6 +31,8 @@ struct VCL_DLLPUBLIC ExternalPDFStream
     BinaryDataContainer maDataContainer;
     std::shared_ptr<filter::PDFDocument> mpPDFDocument;
     std::map<sal_Int32, sal_Int32> maCopiedResources;
+    std::vector<filter::PDFObjectElement*> maPages;
+    bool mbPagesRead = false;
 
     std::map<sal_Int32, sal_Int32>& getCopiedResources() { return maCopiedResources; }
 
@@ -51,6 +53,24 @@ struct VCL_DLLPUBLIC ExternalPDFStream
             }
         }
         return mpPDFDocument;
+    }
+
+    /// Pages of the source document, parsed on first use and then cached.
+    /// PDFDocument::GetPages() walks the page tree on every call, and both the
+    /// embedding pre-check and the actual embedding need it for every reused
+    /// page, so without the cache printing N pages is O(N^2) page tree walks.
+    /// The returned pointers stay valid for the lifetime of this stream.
+    std::vector<filter::PDFObjectElement*>& getPages()
+    {
+        if (!mbPagesRead)
+        {
+            if (auto& pPDFDocument = getPDFDocument())
+            {
+                maPages = pPDFDocument->GetPages();
+                mbPagesRead = true;
+            }
+        }
+        return maPages;
     }
 };
 

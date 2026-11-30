@@ -56,9 +56,13 @@ public:
                            std::map<sal_Int32, sal_Int32>& rCopiedResources);
 
     /// Copies page one or more page streams from rContentStreams into rStream.
+    /// If pAllCopied is set, it reports whether every stream could be copied:
+    /// streams without data, with an unsupported filter or a decompression
+    /// failure are skipped and set it to false.
     static sal_Int32 copyPageStreams(std::vector<filter::PDFObjectElement*>& rContentStreams,
                                      SvMemoryStream& rStream, bool& rCompressed,
-                                     bool bIsTaggedNonReferenceXObject = false);
+                                     bool bIsTaggedNonReferenceXObject = false,
+                                     bool* pAllCopied = nullptr);
 };
 }
 

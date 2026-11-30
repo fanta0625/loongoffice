@@ -179,6 +179,12 @@ struct ReferenceXObjectEmit
     /// PDF data from the graphic object, if not writing a reference XObject.
     sal_Int32 m_nExternalPDFDataIndex;
     sal_Int32 m_nExternalPDFPageIndex;
+    /// Page content streams copied and validated in advance, compressed the
+    /// same way writeReferenceXObject() would write them.  Set by
+    /// drawPdfFastPage() so the page can fall back to its replacement bitmap
+    /// if any stream cannot be copied; empty on the ordinary Draw path, which
+    /// copies the streams on writing.
+    std::shared_ptr<std::vector<sal_uInt8>> m_pPreparedPageStreams;
 
     ReferenceXObjectEmit()
         : m_nFormObject(0)
@@ -1255,6 +1261,9 @@ public:
 
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
     void registerPdfFastSource(const std::shared_ptr<const std::vector<sal_uInt8>>&);
+    /// Draws the source page into rTargetRect, with rSourceSize giving the
+    /// untransformed source page extent in 1/100 mm so the current map mode
+    /// only scales/moves the target rectangle.
     void drawPdfFastPage(const Graphic&, const tools::Rectangle& rTargetRect,
                          const Size& rSourceSize);
 #endif
