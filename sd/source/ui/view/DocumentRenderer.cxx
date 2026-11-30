@@ -386,7 +386,12 @@ namespace {
         // An unchanged pdf-fast page is recorded as a reference to its source
         // PDF page.  The PDF writer embeds that page as a Form XObject instead
         // of writing the PDFium raster that painting the page would record.
+        // The print dialog's grey scale / black & white output quality is a
+        // DrawMode that the original bitmap drawing applies while recording,
+        // but a copied source PDF page would keep its colours, so reuse the
+        // source page only for the default colour mode.
         GDIMetaFile* pMetaFile = (pView!=nullptr && bPrintMarkedOnly) || !pPageView
+                                     || rPrinter.GetDrawMode() != DrawModeFlags::Default
                                      ? nullptr
                                      : rPrinter.GetConnectMetaFile();
         const SdrGrafObj* pFastSource = nullptr;
@@ -412,12 +417,11 @@ namespace {
 
             // Use the geometric extent, not Rectangle's inclusive size.
             const tools::Rectangle& aGeometry = pFastSource->GetGeoRect();
-            const tools::Rectangle aDestination(
-                aGeometry.TopLeft(),
-                Size(aGeometry.Right() - aGeometry.Left(),
-                     aGeometry.Bottom() - aGeometry.Top()));
+            const Size aSourceSize(aGeometry.Right() - aGeometry.Left(),
+                                   aGeometry.Bottom() - aGeometry.Top());
+            const tools::Rectangle aDestination(aGeometry.TopLeft(), aSourceSize);
             pMetaFile->AddAction(new MetaPdfFastPageAction(
-                pFastSource->GetGraphic(), aDestination));
+                pFastSource->GetGraphic(), aDestination, aSourceSize));
             SAL_INFO("pdffast", "native-print-fast page="
                                     << rPage.GetPageNum() << " rect="
                                     << aDestination.Left() << ','

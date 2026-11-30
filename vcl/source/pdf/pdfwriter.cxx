@@ -184,7 +184,8 @@ void PDFWriter::RegisterPdfFastSource(const std::shared_ptr<const std::vector<sa
 
 void PDFWriter::DrawPdfFastPage(const Graphic& graphic, const tools::Rectangle& rect)
 {
-    xImplementation->drawPdfFastPage(graphic, rect);
+    // The export path draws the page at its own extent.
+    xImplementation->drawPdfFastPage(graphic, rect, rect.GetSize());
 }
 #endif
 

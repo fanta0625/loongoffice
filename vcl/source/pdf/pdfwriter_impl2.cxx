@@ -1008,13 +1008,13 @@ void PDFWriterImpl::playMetafile( const GDIMetaFile& i_rMtf, vcl::PDFExtOutDevDa
                     const Graphic& rGraphic = pA->GetGraphic();
                     const auto& pData = rGraphic.getVectorGraphicData();
                     if (pData && pData->getType() == VectorGraphicDataType::Pdf
-                        && !pA->GetRect().IsEmpty())
+                        && !pA->GetRect().IsEmpty() && !pA->GetSourceSize().IsEmpty())
                     {
                         // Register the shared source bytes by address first:
                         // storePdfFastSource() would otherwise compare the
                         // whole PDF content vector once per printed page.
                         registerPdfFastSource(pData->getBinaryDataContainer().getDataShared());
-                        drawPdfFastPage(rGraphic, pA->GetRect());
+                        drawPdfFastPage(rGraphic, pA->GetRect(), pA->GetSourceSize());
                     }
                     else if (!pA->GetRect().IsEmpty())
                     {

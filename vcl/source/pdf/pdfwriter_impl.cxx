@@ -8277,6 +8277,64 @@ void PDFWriterImpl::writeJPG( const JPGEmit& rObject )
     writeReferenceXObject(rObject.m_aReferenceXObject);
 }
 
+namespace
+{
+
+/// Content streams of an external PDF page, as writeReferenceXObject() copies
+/// them.  Empty means the page cannot be embedded.
+std::vector<filter::PDFObjectElement*> lcl_getPageContentStreams(filter::PDFObjectElement* pPage)
+{
+    std::vector<filter::PDFObjectElement*> aContentStreams;
+    if (filter::PDFObjectElement* pContentStream = pPage->LookupObject("Contents"_ostr))
+        aContentStreams.push_back(pContentStream);
+    else if (auto pArray = dynamic_cast<filter::PDFArrayElement*>(pPage->Lookup("Contents"_ostr)))
+    {
+        for (const auto pElement : pArray->GetElements())
+        {
+            auto pReference = dynamic_cast<filter::PDFReferenceElement*>(pElement);
+            if (!pReference)
+                continue;
+
+            filter::PDFObjectElement* pObject = pReference->LookupObject();
+            if (!pObject)
+                continue;
+
+            aContentStreams.push_back(pObject);
+        }
+    }
+    return aContentStreams;
+}
+
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+/** Whether writeReferenceXObject() can later embed the given source page.
+
+    writeReferenceXObject() only runs after the page content stream has been
+    written, so a failure there cannot be replaced with the fallback bitmap
+    anymore.  Check the same conditions (parseable document, existing page,
+    content streams) while the page can still be drawn as a bitmap.
+*/
+bool lcl_isExternalPdfPageUsable(ExternalPDFStreams& rStreams, sal_Int32 nDataIndex,
+                                 sal_Int32 nPageIndex)
+{
+    if (nDataIndex < 0)
+        return false;
+
+    auto& pPDFDocument = rStreams.get(nDataIndex).getPDFDocument();
+    if (!pPDFDocument)
+        return false;
+
+    std::vector<filter::PDFObjectElement*> aPages = pPDFDocument->GetPages();
+    const size_t nPage = nPageIndex >= 0 ? static_cast<size_t>(nPageIndex) : 0;
+    if (nPage >= aPages.size())
+        return false;
+
+    filter::PDFObjectElement* pPage = aPages[nPage];
+    return pPage != nullptr && !lcl_getPageContentStreams(pPage).empty();
+}
+#endif
+
+} // anonymous namespace
+
 void PDFWriterImpl::writeReferenceXObject(const ReferenceXObjectEmit& rEmit)
 {
     if (rEmit.m_nFormObject <= 0)
@@ -8330,6 +8388,11 @@ void PDFWriterImpl::writeReferenceXObject(const ReferenceXObjectEmit& rEmit)
         }
 
         size_t nPageIndex = rEmit.m_nExternalPDFPageIndex >= 0 ? rEmit.m_nExternalPDFPageIndex : 0;
+        if (nPageIndex >= aPages.size())
+        {
+            SAL_WARN("vcl.pdfwriter", "PDFWriterImpl::writeReferenceXObject: page index out of range");
+            return;
+        }
 
         filter::PDFObjectElement* pPage = aPages[nPageIndex];
         if (!pPage)
@@ -8367,24 +8430,7 @@ void PDFWriterImpl::writeReferenceXObject(const ReferenceXObjectEmit& rEmit)
             }
         }
 
-        std::vector<filter::PDFObjectElement*> aContentStreams;
-        if (filter::PDFObjectElement* pContentStream = pPage->LookupObject("Contents"_ostr))
-            aContentStreams.push_back(pContentStream);
-        else if (auto pArray = dynamic_cast<filter::PDFArrayElement*>(pPage->Lookup("Contents"_ostr)))
-        {
-            for (const auto pElement : pArray->GetElements())
-            {
-                auto pReference = dynamic_cast<filter::PDFReferenceElement*>(pElement);
-                if (!pReference)
-                    continue;
-
-                filter::PDFObjectElement* pObject = pReference->LookupObject();
-                if (!pObject)
-                    continue;
-
-                aContentStreams.push_back(pObject);
-            }
-        }
+        std::vector<filter::PDFObjectElement*> aContentStreams = lcl_getPageContentStreams(pPage);
 
         if (aContentStreams.empty())
         {
@@ -9001,42 +9047,60 @@ sal_Int32 PDFWriterImpl::storePdfFastSource(const BinaryDataContainer& data)
     return m_aExternalPDFStreams.store(data);
 }
 
-void PDFWriterImpl::drawPdfFastPage(const Graphic& graphic, const tools::Rectangle& rect)
+void PDFWriterImpl::drawPdfFastPage(const Graphic& graphic, const tools::Rectangle& rTargetRect,
+                                    const Size& rSourceSize)
 {
     // Native bitmap drawing calls MARK as well. Open the tagged content
     // sequence before emitting Do, so the Figure has a real MCID/ParentTree.
     MARK("drawPdfFastPage");
     const auto& data = graphic.getVectorGraphicData();
-    if (!data || data->getType() != VectorGraphicDataType::Pdf || rect.IsEmpty())
+    if (!data || data->getType() != VectorGraphicDataType::Pdf || rTargetRect.IsEmpty()
+        || rSourceSize.IsEmpty())
         throw css::uno::RuntimeException(u"Invalid PDF Fast source page"_ustr);
     // Colour conversion must operate on pixels, not copy the colour source PDF.
     if (m_aContext.ColorMode == PDFWriter::DrawGreyscale)
     {
-        drawBitmap(rect.TopLeft(), rect.GetSize(), graphic.GetBitmap());
+        drawBitmap(rTargetRect.TopLeft(), rTargetRect.GetSize(), graphic.GetBitmap());
         return;
     }
     // Reference-XObject output needs a real fallback image for ordinary viewers.
     // Keep that explicitly requested mode correct, even though it is slower.
     if (m_aContext.UseReferenceXObject)
     {
-        drawBitmap(rect.TopLeft(), rect.GetSize(), graphic.GetBitmap(), graphic);
+        drawBitmap(rTargetRect.TopLeft(), rTargetRect.GetSize(), graphic.GetBitmap(), graphic);
         return;
     }
     BitmapEmit emit;
     auto& reference = emit.m_aReferenceXObject;
     reference.m_nExternalPDFDataIndex = storePdfFastSource(data->getBinaryDataContainer());
     reference.m_nExternalPDFPageIndex = data->getPageIndex();
+    // The source PDF is parsed when the page stream is closed, after this page
+    // content has been written.  A parse or page lookup failure at that point
+    // would only leave a blank page, so check the page now and fall back to
+    // the replacement bitmap while it can still be drawn.
+    if (!lcl_isExternalPdfPageUsable(m_aExternalPDFStreams, reference.m_nExternalPDFDataIndex,
+                                     reference.m_nExternalPDFPageIndex))
+    {
+        SAL_INFO("vcl.pdfwriter", "PDFWriterImpl::drawPdfFastPage: source page not readable, "
+                                  "using the replacement bitmap");
+        drawBitmap(rTargetRect.TopLeft(), rTargetRect.GetSize(), graphic.GetBitmap());
+        return;
+    }
     reference.m_nFormObject = createObject();
-    // Same scale as ImportPDF, using known page geometry instead of GetSizePixel
-    // (which would render the entire PDF just to find the replacement bitmap size).
-    const Size mm
-        = OutputDevice::LogicToLogic(rect.GetSize(), getMapMode(), MapMode(MapUnit::Map100thMM));
+    // Same scale as ImportPDF, derived from the source page size rather than
+    // from the target: only the destination may be scaled (N-up, booklet),
+    // the source form keeps its own coordinate extent or the content outside
+    // the scaled /BBox would be clipped.  Using the known page geometry avoids
+    // GetSizePixel, which would render the entire PDF just to find the
+    // replacement bitmap size.
+    const Size mm = OutputDevice::LogicToLogic(rSourceSize, getMapMode(),
+                                               MapMode(MapUnit::Map100thMM));
     const double scale = getDefaultPdfResolutionDpi() * PDF_INSERT_MAGIC_SCALE_FACTOR / 2540.0;
     reference.m_aPixelSize = Size(std::max<tools::Long>(1, std::lround(mm.Width() * scale)),
                                   std::max<tools::Long>(1, std::lround(mm.Height() * scale)));
     pushResource(ResourceKind::XObject, "Im" + OString::number(reference.getObject()),
                  reference.getObject());
-    drawBitmap(rect.TopLeft(), rect.GetSize(), emit, COL_TRANSPARENT);
+    drawBitmap(rTargetRect.TopLeft(), rTargetRect.GetSize(), emit, COL_TRANSPARENT);
     m_aPdfFastPages.push_back(reference);
 }
 #endif

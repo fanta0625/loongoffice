@@ -1831,10 +1831,12 @@ void MetaEPSAction::Scale( double fScaleX, double fScaleY )
 MetaPdfFastPageAction::~MetaPdfFastPageAction()
 {}
 
-MetaPdfFastPageAction::MetaPdfFastPageAction( const Graphic& rGraphic, const tools::Rectangle& rRect ) :
+MetaPdfFastPageAction::MetaPdfFastPageAction( const Graphic& rGraphic, const tools::Rectangle& rRect,
+                                              const Size& rSourceSize ) :
     MetaAction  ( MetaActionType::PDFFASTPAGE ),
     maGraphic   ( rGraphic ),
-    maRect      ( rRect )
+    maRect      ( rRect ),
+    maSourceSize( rSourceSize )
 {}
 
 void MetaPdfFastPageAction::Execute( OutputDevice* pOut )

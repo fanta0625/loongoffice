@@ -1511,7 +1511,13 @@ class VCL_DLLPUBLIC MetaPdfFastPageAction final : public MetaAction
 private:
 
     Graphic             maGraphic;
+    // Position and size of the page on the output device.  Move() and Scale()
+    // (e.g. N-up printing) transform only this destination.
     tools::Rectangle    maRect;
+    // Extent of the source page in the recording map mode.  Never transformed:
+    // the embedded PDF form keeps the source coordinate system, so deriving
+    // its geometry from a scaled destination would clip the page content.
+    Size                maSourceSize;
 
 public:
     MetaPdfFastPageAction(MetaPdfFastPageAction const &) = default;
@@ -1524,13 +1530,15 @@ public:
     SAL_DLLPRIVATE virtual void        Execute( OutputDevice* pOut ) override;
     SAL_DLLPRIVATE virtual rtl::Reference<MetaAction> Clone() const override;
 
-                        MetaPdfFastPageAction( const Graphic& rGraphic, const tools::Rectangle& rRect );
+                        MetaPdfFastPageAction( const Graphic& rGraphic, const tools::Rectangle& rRect,
+                                               const Size& rSourceSize );
 
     SAL_DLLPRIVATE virtual void        Move( tools::Long nHorzMove, tools::Long nVertMove ) override;
     SAL_DLLPRIVATE virtual void        Scale( double fScaleX, double fScaleY ) override;
 
     const Graphic&      GetGraphic() const { return maGraphic; }
     const tools::Rectangle& GetRect() const { return maRect; }
+    const Size&         GetSourceSize() const { return maSourceSize; }
 };
 #endif
 

@@ -339,6 +339,9 @@ OString convertLineStyleToString(const MetaActionType nActionType)
         case MetaActionType::EPS:                   return "eps"_ostr;
         case MetaActionType::REFPOINT:              return "refpoint"_ostr;
         case MetaActionType::COMMENT:               return "comment"_ostr;
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+        case MetaActionType::PDFFASTPAGE:           return "pdffastpage"_ostr;
+#endif
         case MetaActionType::LAYOUTMODE:            return "layoutmode"_ostr;
         case MetaActionType::TEXTLANGUAGE:          return "textlanguage"_ostr;
     }

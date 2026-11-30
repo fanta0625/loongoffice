@@ -1255,7 +1255,8 @@ public:
 
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
     void registerPdfFastSource(const std::shared_ptr<const std::vector<sal_uInt8>>&);
-    void drawPdfFastPage(const Graphic&, const tools::Rectangle&);
+    void drawPdfFastPage(const Graphic&, const tools::Rectangle& rTargetRect,
+                         const Size& rSourceSize);
 #endif
     void drawBitmap( const Point& rDestPoint, const Size& rDestSize, const Bitmap& rBitmap, const Graphic& rGraphic );
     void drawBitmap( const Point& rDestPoint, const Size& rDestSize, const Bitmap& rBitmap );
