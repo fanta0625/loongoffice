@@ -1001,6 +1001,33 @@ void PDFWriterImpl::playMetafile( const GDIMetaFile& i_rMtf, vcl::PDFExtOutDevDa
                 }
                 break;
 
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+                case MetaActionType::PDFFASTPAGE:
+                {
+                    const MetaPdfFastPageAction* pA = static_cast<const MetaPdfFastPageAction*>(pAction);
+                    const Graphic& rGraphic = pA->GetGraphic();
+                    const auto& pData = rGraphic.getVectorGraphicData();
+                    if (pData && pData->getType() == VectorGraphicDataType::Pdf
+                        && !pA->GetRect().IsEmpty())
+                    {
+                        // Register the shared source bytes by address first:
+                        // storePdfFastSource() would otherwise compare the
+                        // whole PDF content vector once per printed page.
+                        registerPdfFastSource(pData->getBinaryDataContainer().getDataShared());
+                        drawPdfFastPage(rGraphic, pA->GetRect());
+                    }
+                    else if (!pA->GetRect().IsEmpty())
+                    {
+                        // The source page cannot be embedded; fall back to the
+                        // replacement bitmap like a non-PDF output device.
+                        implWriteBitmapEx(pA->GetRect().TopLeft(), pA->GetRect().GetSize(),
+                                          rGraphic.GetBitmap(), Graphic(), pDummyVDev,
+                                          i_rContext);
+                    }
+                }
+                break;
+#endif
+
                 case MetaActionType::RASTEROP:
                 case MetaActionType::REFPOINT:
                 {

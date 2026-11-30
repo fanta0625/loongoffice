@@ -82,8 +82,9 @@ public:
     bool PrepareForSave();
     // Immutable imported bytes, borrowed for the duration of PDF export.
     const std::shared_ptr<const std::vector<sal_uInt8>>& GetSourceData() const;
-    // PDF export only. The returned source graphic is borrowed; the live page
-    // is never replaced or changed. Unknown/changed pages use native Draw.
+    // PDF export and printing to PDF. The returned source graphic is borrowed;
+    // the live page is never replaced or changed. Unknown/changed pages use
+    // native Draw.
     const SdrGrafObj* GetUnchangedPageGraphic(const SdrPage&, const SdrPageView&);
     // Materialized pages no longer contain a PDF graphic to carry source links.
     void ExportPageLinks(const SdrPage&, vcl::PDFExtOutDevData&) const;

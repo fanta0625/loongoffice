@@ -22,6 +22,8 @@
 
 #include <sal/config.h>
 
+#include <config_features.h>
+
 #include <rtl/ref.hxx>
 #include <salhelper/simplereferenceobject.hxx>
 #include <tools/poly.hxx>
@@ -32,6 +34,9 @@
 #include <vcl/font.hxx>
 #include <vcl/gdimtf.hxx>
 #include <vcl/gfxlink.hxx>
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+#include <vcl/graph.hxx>
+#endif
 #include <vcl/gradient.hxx>
 #include <vcl/hatch.hxx>
 #include <vcl/kernarray.hxx>
@@ -1492,6 +1497,42 @@ public:
     const Point&        GetPoint() const { return maPoint; }
     const Size&         GetSize() const { return maSize; }
 };
+
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+/** Unmodified pdf-fast page, drawn as a PDF Form XObject by the PDF writer.
+
+    Used when printing to PDF so that pages which were not converted to Draw
+    objects do not have to be rasterized by PDFium first.  On output devices
+    without PDF fast page support (screens, print preview, printers that do
+    not write PDF) the action falls back to the cached replacement bitmap.
+*/
+class VCL_DLLPUBLIC MetaPdfFastPageAction final : public MetaAction
+{
+private:
+
+    Graphic             maGraphic;
+    tools::Rectangle    maRect;
+
+public:
+    MetaPdfFastPageAction(MetaPdfFastPageAction const &) = default;
+    MetaPdfFastPageAction(MetaPdfFastPageAction &&) = default;
+    MetaPdfFastPageAction & operator =(MetaPdfFastPageAction const &) = delete; // due to MetaAction
+    MetaPdfFastPageAction & operator =(MetaPdfFastPageAction &&) = delete; // due to MetaAction
+private:
+    SAL_DLLPRIVATE virtual             ~MetaPdfFastPageAction() override;
+public:
+    SAL_DLLPRIVATE virtual void        Execute( OutputDevice* pOut ) override;
+    SAL_DLLPRIVATE virtual rtl::Reference<MetaAction> Clone() const override;
+
+                        MetaPdfFastPageAction( const Graphic& rGraphic, const tools::Rectangle& rRect );
+
+    SAL_DLLPRIVATE virtual void        Move( tools::Long nHorzMove, tools::Long nVertMove ) override;
+    SAL_DLLPRIVATE virtual void        Scale( double fScaleX, double fScaleY ) override;
+
+    const Graphic&      GetGraphic() const { return maGraphic; }
+    const tools::Rectangle& GetRect() const { return maRect; }
+};
+#endif
 
 class VCL_DLLPUBLIC MetaRefPointAction final : public MetaAction
 {

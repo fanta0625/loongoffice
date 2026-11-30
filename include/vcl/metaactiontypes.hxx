@@ -20,6 +20,8 @@
 #ifndef INCLUDED_VCL_METAACTIONTYPES_HXX
 #define INCLUDED_VCL_METAACTIONTYPES_HXX
 
+#include <config_features.h>
+
 enum class MetaActionType
 {
     NONE                    = 0,
@@ -77,6 +79,11 @@ enum class MetaActionType
     OVERLINECOLOR           = 151,
 
     COMMENT                 = 512,
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+    // Whole page of an unmodified pdf-fast PDF, replayed by the PDF writer as
+    // a PDF Form XObject instead of being rasterized.
+    PDFFASTPAGE             = 513,
+#endif
     LAST                    = COMMENT
 };
 

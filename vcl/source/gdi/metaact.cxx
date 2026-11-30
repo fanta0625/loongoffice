@@ -1827,6 +1827,42 @@ void MetaEPSAction::Scale( double fScaleX, double fScaleY )
     maSize = aRectangle.GetSize();
 }
 
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+MetaPdfFastPageAction::~MetaPdfFastPageAction()
+{}
+
+MetaPdfFastPageAction::MetaPdfFastPageAction( const Graphic& rGraphic, const tools::Rectangle& rRect ) :
+    MetaAction  ( MetaActionType::PDFFASTPAGE ),
+    maGraphic   ( rGraphic ),
+    maRect      ( rRect )
+{}
+
+void MetaPdfFastPageAction::Execute( OutputDevice* pOut )
+{
+    // Non-PDF output (screen, print preview, ...): rasterize only here, and
+    // not when a disabled device merely calculates bounds or transparencies.
+    if( !pOut->IsOutputEnabled() )
+        return;
+
+    pOut->DrawBitmap( maRect.TopLeft(), maRect.GetSize(), maGraphic.GetBitmap() );
+}
+
+rtl::Reference<MetaAction> MetaPdfFastPageAction::Clone() const
+{
+    return new MetaPdfFastPageAction( *this );
+}
+
+void MetaPdfFastPageAction::Move( tools::Long nHorzMove, tools::Long nVertMove )
+{
+    maRect.Move( nHorzMove, nVertMove );
+}
+
+void MetaPdfFastPageAction::Scale( double fScaleX, double fScaleY )
+{
+    ImplScaleRect( maRect, fScaleX, fScaleY );
+}
+#endif
+
 MetaRefPointAction::~MetaRefPointAction()
 {}
 

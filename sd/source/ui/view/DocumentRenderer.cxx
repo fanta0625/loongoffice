@@ -42,6 +42,7 @@
 #include <comphelper/propertyvalue.hxx>
 #include <comphelper/sequence.hxx>
 #include <rtl/ustrbuf.hxx>
+#include <sal/log.hxx>
 #include <editeng/editstat.hxx>
 #include <editeng/eeitem.hxx>
 #include <editeng/outlobj.hxx>
@@ -59,6 +60,14 @@
 #include <unotools/localedatawrapper.hxx>
 #include <utility>
 #include <vcl/print.hxx>
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+#include <PdfFastDocument.hxx>
+#include <svx/sdr/contact/viewcontact.hxx>
+#include <svx/sdr/contact/viewobjectcontact.hxx>
+#include <svx/sdr/contact/viewobjectcontactredirector.hxx>
+#include <svx/svdograf.hxx>
+#include <vcl/metaact.hxx>
+#endif
 #include <vcl/svapp.hxx>
 #include <vcl/weld.hxx>
 #include <unotools/moduleoptions.hxx>
@@ -318,6 +327,39 @@ namespace {
         const bool mbPrintMarkedOnly;
     };
 
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+    /** Suppress painting the page objects that an unchanged pdf-fast page
+        replaces with its original PDF page.  The page background (which has no
+        SdrObject) and master page objects are still painted normally.
+
+        The caller has already verified that the page objects are unchanged
+        and printable, so no further visibility filtering is done here.
+    */
+    class PdfFastPrintRedirector final : public sdr::contact::ViewObjectContactRedirector
+    {
+    public:
+        explicit PdfFastPrintRedirector (const SdrPageView& rPageView)
+            : mrPageView(rPageView)
+        {
+        }
+
+        void createRedirectedPrimitive2DSequence(
+            const sdr::contact::ViewObjectContact& rOriginal,
+            const sdr::contact::DisplayInfo& rDisplayInfo,
+            drawinglayer::primitive2d::Primitive2DDecompositionVisitor& rVisitor) override
+        {
+            const SdrObject* pObject = rOriginal.GetViewContact().TryToGetSdrObject();
+            if (pObject!=nullptr && pObject->getSdrPageFromSdrObject()==mrPageView.GetPage())
+                return; // Replaced by the source PDF page.
+            sdr::contact::ViewObjectContactRedirector::createRedirectedPrimitive2DSequence(
+                rOriginal, rDisplayInfo, rVisitor);
+        }
+
+    private:
+        const SdrPageView& mrPageView;
+    };
+#endif
+
     /** Output one page of the document to the given printer.  Note that
         more than one document page may be output to one printer page.
     */
@@ -340,6 +382,51 @@ namespace {
         pPageView->SetVisibleLayers(rVisibleLayers);
         pPageView->SetPrintableLayers(rPrintableLayers);
 
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+        // An unchanged pdf-fast page is recorded as a reference to its source
+        // PDF page.  The PDF writer embeds that page as a Form XObject instead
+        // of writing the PDFium raster that painting the page would record.
+        GDIMetaFile* pMetaFile = (pView!=nullptr && bPrintMarkedOnly) || !pPageView
+                                     ? nullptr
+                                     : rPrinter.GetConnectMetaFile();
+        const SdrGrafObj* pFastSource = nullptr;
+        if (pMetaFile != nullptr)
+        {
+            if (auto* pDocument = dynamic_cast<SdDrawDocument*>(&rPage.getSdrModelFromSdrPage()))
+            {
+                if (PdfFastDocument* pFast = pDocument->GetPdfFastDocument())
+                {
+                    if (pFast->EnsureMetadata(rPage))
+                        pFastSource = pFast->GetUnchangedPageGraphic(rPage, *pPageView);
+                }
+            }
+        }
+        if (pFastSource != nullptr)
+        {
+            // Paint the page background and master page objects, but not the
+            // page objects that the source PDF page replaces.
+            PdfFastPrintRedirector aRedirector(*pPageView);
+            rPrintView.CompleteRedraw(&rPrinter,
+                    vcl::Region(::tools::Rectangle(Point(0,0), rPage.GetSize())),
+                    &aRedirector);
+
+            // Use the geometric extent, not Rectangle's inclusive size.
+            const tools::Rectangle& aGeometry = pFastSource->GetGeoRect();
+            const tools::Rectangle aDestination(
+                aGeometry.TopLeft(),
+                Size(aGeometry.Right() - aGeometry.Left(),
+                     aGeometry.Bottom() - aGeometry.Top()));
+            pMetaFile->AddAction(new MetaPdfFastPageAction(
+                pFastSource->GetGraphic(), aDestination));
+            SAL_INFO("pdffast", "native-print-fast page="
+                                    << rPage.GetPageNum() << " rect="
+                                    << aDestination.Left() << ','
+                                    << aDestination.Top() << ' '
+                                    << aDestination.GetWidth() << 'x'
+                                    << aDestination.GetHeight());
+        }
+        else
+#endif
         if (pView!=nullptr && bPrintMarkedOnly)
             pView->DrawMarkedObj(rPrinter);
         else
