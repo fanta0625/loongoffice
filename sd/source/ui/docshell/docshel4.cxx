@@ -49,6 +49,8 @@
 #include <sot/formats.hxx>
 #include <sfx2/viewfrm.hxx>
 #include <vcl/syswin.hxx>
+#include <vcl/svapp.hxx>
+#include <vcl/weld.hxx>
 #include <com/sun/star/drawing/XDrawPage.hpp>
 #include <com/sun/star/drawing/XDrawView.hpp>
 #include <tools/debug.hxx>
@@ -601,6 +603,23 @@ bool DrawDocShell::ConvertFrom( SfxMedium& rMedium )
     return bRet;
 }
 
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+static bool ConfirmPdfFastMaterialization(SdDrawDocument& rDocument)
+{
+    auto* pFast = rDocument.GetPdfFastDocument();
+    if (!pFast || Application::IsHeadlessModeEnabled()
+        || rDocument.GetSdPageCount(PageKind::Standard) <= 100)
+    {
+        return true;
+    }
+    std::unique_ptr<weld::MessageDialog> xWarn(Application::CreateMessageDialog(
+        nullptr, VclMessageType::Question, VclButtonsType::YesNo,
+        SdResId(STR_PDF_FAST_SAVE_WARNING)));
+    xWarn->set_default_response(RET_NO);
+    return xWarn->run() == RET_YES;
+}
+#endif
+
 /**
  * Writes pools and document to the open streams
  */
@@ -616,6 +635,11 @@ bool DrawDocShell::Save()
     const bool nativeDrawStorage = filter && filter->GetFilterName() == u"draw8"_ustr;
     if (nativeDrawStorage)
     {
+        if (!ConfirmPdfFastMaterialization(*mpDoc))
+        {
+            SetError(ERRCODE_ABORT);
+            return false;
+        }
         if (auto* fast = mpDoc->GetPdfFastDocument(); fast && !fast->PrepareForSave())
         {
             SetError(ERRCODE_IO_GENERAL);
@@ -648,6 +672,11 @@ bool DrawDocShell::SaveAs( SfxMedium& rMedium )
     const bool nativeDrawStorage = filter && filter->GetFilterName() == u"draw8"_ustr;
     if (nativeDrawStorage)
     {
+        if (!ConfirmPdfFastMaterialization(*mpDoc))
+        {
+            SetError(ERRCODE_ABORT);
+            return false;
+        }
         if (auto* fast = mpDoc->GetPdfFastDocument(); fast && !fast->PrepareForSave())
         {
             SetError(ERRCODE_IO_GENERAL);

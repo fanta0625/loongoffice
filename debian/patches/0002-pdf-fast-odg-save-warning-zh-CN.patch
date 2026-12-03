@@ -1,0 +1,19 @@
+Description: Translate the PDF Fast large-document ODG save warning into Simplified Chinese
+ Add the downstream warning shown before a large PDF Fast document is
+ materialized for ODG saving.
+Author: Loongson <service@loongson.cn>
+Forwarded: not-needed
+Last-Update: 2026-12-03
+
+--- a/translations/source/zh-CN/sd/messages.po
++++ b/translations/source/zh-CN/sd/messages.po
+@@ -9570,3 +9570,9 @@
+ msgctxt "templatedialog|standard"
+ msgid "_Standard"
+ msgstr "标准(_S)"
++
++#. Save guard for deferred PDF Fast documents
++#: sd/inc/strings.hrc
++msgctxt "STR_PDF_FAST_SAVE_WARNING"
++msgid "Saving this PDF Fast document as ODG requires converting every page into editable drawing objects. This can take a long time. Continue?"
++msgstr "将当前 PDF Fast 文档保存为 ODG 需要把全部页面转换为可编辑图形对象，可能耗时较长。是否继续？"

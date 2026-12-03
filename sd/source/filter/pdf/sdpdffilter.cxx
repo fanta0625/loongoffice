@@ -39,6 +39,11 @@
 
 #include <Annotation.hxx>
 #include <DrawDocShell.hxx>
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+#include <DrawViewShell.hxx>
+#include <drawview.hxx>
+#endif
+#include <PdfImportHelper.hxx>
 #include <unomodel.hxx>
 
 #include <com/sun/star/document/XExporter.hpp>
@@ -310,6 +315,158 @@ bool SdPdfFilter::Import()
 }
 
 bool SdPdfFilter::Export() { return false; }
+
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+bool sd::ImportPdfIntoDrawDocument(
+    const css::uno::Reference<css::lang::XComponent>& xDocument,
+    const OUString& rPdfUrl, bool bReadOnly, sal_Int32 nExpectedPageCount,
+    OUString& rError)
+{
+    SolarMutexGuard aGuard;
+    rError.clear();
+
+    if (!xDocument.is())
+    {
+        rError = u"Target document is missing"_ustr;
+        return false;
+    }
+    if (Application::IsHeadlessModeEnabled()
+        || comphelper::LibreOfficeKit::isActive())
+    {
+        rError = u"PDF Fast requires a desktop session"_ustr;
+        return false;
+    }
+    if (rPdfUrl.isEmpty())
+    {
+        rError = u"PDF URL is missing"_ustr;
+        return false;
+    }
+
+    auto* pModel = dynamic_cast<SdXImpressDocument*>(xDocument.get());
+    if (!pModel || !pModel->GetDoc() || !pModel->GetDocShell())
+    {
+        rError = u"Target document is not a Draw document"_ustr;
+        return false;
+    }
+
+    SdDrawDocument* pDocument = pModel->GetDoc();
+    auto* pDocShell = pModel->GetDocShell();
+    const sal_Int32 nExistingPages = pDocument->GetSdPageCount(PageKind::Standard);
+    if (nExistingPages > 1)
+    {
+        rError = u"Target Draw document must not contain multiple pages"_ustr;
+        return false;
+    }
+    if (nExistingPages == 1)
+    {
+        SdPage* pFirstPage = pDocument->GetSdPage(0, PageKind::Standard);
+        if (!pFirstPage || pFirstPage->GetObjCount() != 0)
+        {
+            rError = u"Target Draw page must be empty"_ustr;
+            return false;
+        }
+    }
+
+    SfxMedium aMedium(rPdfUrl, StreamMode::READ | StreamMode::SHARE_DENYNONE);
+    pDocument->CreateFirstPages();
+    pDocument->StopWorkStartupDelay();
+
+    SdPdfFilter aFilter(aMedium, *pDocShell);
+    if (!aFilter.Import())
+    {
+        rError = u"PDF import failed"_ustr;
+        return false;
+    }
+
+    const sal_Int32 nPageCount = pDocument->GetSdPageCount(PageKind::Standard);
+    if (nExpectedPageCount >= 0 && nPageCount != nExpectedPageCount)
+    {
+        rError = u"PDF page count does not match the OFD page count"_ustr;
+        return false;
+    }
+
+    if (!pDocument->GetPdfFastDocument())
+    {
+        // A normal PDF preview is still valid, but it will not have the
+        // deferred page materialization that makes PDF Fast worthwhile.
+        SAL_WARN("sd.pdf", "PDF imported but PDF Fast was not attached");
+    }
+    else if (bReadOnly)
+    {
+        pDocShell->SetReadOnlyUI(true);
+    }
+    return true;
+}
+#endif
+
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+bool sd::SetPdfFastEditMode(
+    const css::uno::Reference<css::lang::XComponent>& xDocument, bool bEditMode,
+    OUString& rError)
+{
+    SolarMutexGuard aGuard;
+    rError.clear();
+
+    auto* pModel = dynamic_cast<SdXImpressDocument*>(xDocument.get());
+    if (!pModel || !pModel->GetDoc() || !pModel->GetDocShell())
+    {
+        rError = u"Target document is not a Draw document"_ustr;
+        return false;
+    }
+    SdDrawDocument* pDocument = pModel->GetDoc();
+    auto* pDocShell = pModel->GetDocShell();
+    auto* pPdfFast = pDocument->GetPdfFastDocument();
+    if (!pPdfFast)
+    {
+        rError = u"PDF Fast is not attached to the target document"_ustr;
+        return false;
+    }
+
+    // The document was loaded as editable, but PDF Fast makes it UI read-only
+    // until the user chooses to edit. Clearing the UI flag broadcasts
+    // ModeChanged, which makes DrawViewShell activate the deferred editor.
+    pDocShell->SetReadOnlyUI(!bEditMode);
+    pPdfFast->SetEditMode(bEditMode);
+    return true;
+}
+#endif
+
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+bool sd::IsPdfFastEditReady(
+    const css::uno::Reference<css::lang::XComponent>& xDocument, bool& rReady,
+    OUString& rError)
+{
+    SolarMutexGuard aGuard;
+    rReady = false;
+    rError.clear();
+
+    auto* pModel = dynamic_cast<SdXImpressDocument*>(xDocument.get());
+    if (!pModel || !pModel->GetDoc() || !pModel->GetDocShell())
+    {
+        rError = u"Target document is not a Draw document"_ustr;
+        return false;
+    }
+    SdDrawDocument* pDocument = pModel->GetDoc();
+    auto* pDocShell = pModel->GetDocShell();
+    auto* pPdfFast = pDocument->GetPdfFastDocument();
+    if (!pPdfFast)
+    {
+        rError = u"PDF Fast is not attached to the target document"_ustr;
+        return false;
+    }
+
+    auto* pViewShell = dynamic_cast<DrawViewShell*>(pDocShell->GetViewShell());
+    if (!pViewShell || !pViewShell->GetDrawView())
+    {
+        rError = u"PDF Fast has no active Draw view"_ustr;
+        return false;
+    }
+
+    rReady = pPdfFast->GetEditState(*pViewShell->GetDrawView())
+             == PdfFastDocument::EditState::Ready;
+    return true;
+}
+#endif
 
 extern "C" SAL_DLLPUBLIC_EXPORT bool TestFODGExportPDF(SvStream& rStream)
 {

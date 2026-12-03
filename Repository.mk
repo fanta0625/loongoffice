@@ -267,6 +267,7 @@ $(eval $(call gb_Helper_register_executables_for_install,OOO,ooo,\
 ))
 $(eval $(call gb_Helper_register_libraries_for_install,OOOLIBS,ooo,\
     pdffastedit \
+    pdffastuno \
 ))
 $(eval $(call gb_Helper_register_uiconfigs,pdffast))
 endif

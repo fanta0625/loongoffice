@@ -2019,9 +2019,23 @@ bool PdfFastDocument::PrepareForSave()
     // A regular ODG must remain fully editable without this PDF-only adapter.
     // Convert before opening the output storage; never serialize an incomplete
     // deferred-edit contract that cannot be reconstructed on reopen.
-    for (sal_uInt16 n = 0; n < m_impl->doc.GetSdPageCount(PageKind::Standard); ++n)
+    const sal_uInt16 nPageCount = m_impl->doc.GetSdPageCount(PageKind::Standard);
+    std::unique_ptr<SfxProgress> progress;
+    if (m_impl->doc.GetDocSh() && !Application::IsHeadlessModeEnabled() && nPageCount > 1)
+    {
+        progress = std::make_unique<SfxProgress>(m_impl->doc.GetDocSh(),
+                                                 SdResId(STR_PDF_EXPORT_PREPARING), nPageCount);
+    }
+    for (sal_uInt16 n = 0; n < nPageCount; ++n)
+    {
         if (!m_impl->preparePage(*m_impl->doc.GetSdPage(n, PageKind::Standard), nullptr))
             return false;
+        if (progress)
+        {
+            progress->SetState(n + 1);
+            SfxProgress::Reschedule();
+        }
+    }
     return true;
 }
 

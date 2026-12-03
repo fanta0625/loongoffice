@@ -480,6 +480,7 @@
 #define STR_A11Y_PRESENTER_NOTES                        NC_("STR_A11Y_PRESENTER_NOTES", "Presenter Notes")
 
 #define STR_PDF_EXPORT_PREPARING NC_("STR_PDF_EXPORT_PREPARING", "Preparing PDF export…")
+#define STR_PDF_FAST_SAVE_WARNING NC_("STR_PDF_FAST_SAVE_WARNING", "Saving this PDF Fast document as ODG requires converting every page into editable drawing objects. This can take a long time. Continue?")
 #define STR_PDF_PREPARING                            NC_("STR_PDF_PREPARING", "Preparing this PDF page for editing…")
 #define STR_PDF_PREPARE_FAILED                       NC_("STR_PDF_PREPARE_FAILED", "This PDF page could not be prepared. Reopen the page to retry.")
 
