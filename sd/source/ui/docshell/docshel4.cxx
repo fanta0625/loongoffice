@@ -29,9 +29,11 @@
 #include <tools/urlobj.hxx>
 #include <svx/compatflags.hxx>
 #include <svx/svxids.hrc>
+#include <editeng/eeitem.hxx>
 #include <editeng/editeng.hxx>
 #include <editeng/editstat.hxx>
 #include <editeng/flstitem.hxx>
+#include <editeng/scriptspaceitem.hxx>
 #include <svl/flagitem.hxx>
 #include <sot/storage.hxx>
 #include <sfx2/dinfdlg.hxx>
@@ -257,6 +259,13 @@ bool DrawDocShell::InitNew( const css::uno::Reference< css::embed::XStorage >& x
 
     if (bRet)
     {
+        if ( meDocType == DocumentType::Impress )
+        {
+            // Default to no spacing for Impress to align with PPT/MSO
+            mpDoc->GetPool().GetSecondaryPool()->SetUserDefaultItem(
+                SvxScriptSpaceItem(false, EE_PARA_ASIANCJKSPACING));
+        }
+
         if( !mbSdDataObj )
             mpDoc->NewOrLoadCompleted(DocCreationMode::New);  // otherwise calling
                                                 // NewOrLoadCompleted(NEW_LOADED) in
