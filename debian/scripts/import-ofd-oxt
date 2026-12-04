@@ -3,9 +3,11 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-url=https://github.com/fanta0625/libreoffice-ofd-extension/releases/download/v1.1.0/ofd-extension.oxt
+release_tag=${OFD_OXT_RELEASE_TAG:-v1.1.0-ofd-pdffast-rc1}
+asset=loongoffice-ofd-extension.oxt
+url=https://github.com/fanta0625/libreoffice-ofd-extension/releases/download/$release_tag/$asset
 input=${1:-}
-destination="$root/debian/prebuilt/ofd-extension.oxt"
+destination="$root/debian/prebuilt/loongoffice-ofd-extension.oxt"
 checksum="$destination.sha256"
 temporary_dir=$(mktemp -d)
 temporary_checksum="$temporary_dir/sha256"
@@ -13,11 +15,11 @@ trap 'rm -rf "$temporary_dir"' EXIT HUP INT TERM
 
 # Download only during connected preparation, never during a package build.
 if [ -z "$input" ]; then
-    input="$temporary_dir/ofd-extension.oxt"
+    input="$temporary_dir/loongoffice-ofd-extension.oxt"
     if command -v gh >/dev/null 2>&1; then
-        gh release download v1.1.0 \
+        gh release download "$release_tag" \
             --repo fanta0625/libreoffice-ofd-extension \
-            --pattern ofd-extension.oxt --dir "$temporary_dir"
+            --pattern "$asset" --dir "$temporary_dir"
     elif command -v curl >/dev/null 2>&1; then
         curl -fL --retry 3 --connect-timeout 20 -o "$input" "$url"
     elif command -v wget >/dev/null 2>&1; then
