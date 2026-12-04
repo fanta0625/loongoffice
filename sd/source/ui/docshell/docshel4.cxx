@@ -82,6 +82,7 @@
 #include <sdgrffilter.hxx>
 #include <sdhtmlfilter.hxx>
 #include <sdpdffilter.hxx>
+#include <sdoffilter.hxx>
 #include <framework/FrameworkHelper.hxx>
 #include <o3tl/string_view.hxx>
 
@@ -567,6 +568,19 @@ bool DrawDocShell::ConvertFrom( SfxMedium& rMedium )
         mpDoc->CreateFirstPages();
         mpDoc->StopWorkStartupDelay();
         bRet = SdCGMFilter( rMedium, *this ).Import();
+    }
+    else if (aFilterName == "draw_ofd_import")
+    {
+        mpDoc->StopWorkStartupDelay();
+        bRet = sd::ImportOfd(rMedium, *mpDoc);
+        if (bRet)
+        {
+            rMedium.GetItemSet().Put(SfxBoolItem(SID_LOCK_EDITDOC, true));
+            rMedium.GetItemSet().Put(SfxBoolItem(SID_LOCK_SAVE, true));
+            rMedium.GetItemSet().Put(SfxBoolItem(SID_LOCK_EXPORT, true));
+            rMedium.GetItemSet().Put(SfxBoolItem(SID_LOCK_PRINT, true));
+            SetReadOnly();
+        }
     }
     else if (aFilterName == "draw_pdf_import")
     {

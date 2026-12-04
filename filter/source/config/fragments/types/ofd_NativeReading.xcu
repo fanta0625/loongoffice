@@ -1,0 +1,8 @@
+<!-- This file is subject to the Mozilla Public License, v. 2.0. -->
+<node oor:name="ofd_NativeReading" oor:op="replace">
+    <prop oor:name="Extensions"><value>ofd</value></prop>
+    <prop oor:name="URLPattern"><value>*.ofd</value></prop>
+    <prop oor:name="MediaType"><value>application/ofd</value></prop>
+    <prop oor:name="PreferredFilter"><value>draw_ofd_import</value></prop>
+    <prop oor:name="UIName"><value>OFD - Open Fixed-layout Document</value></prop>
+</node>

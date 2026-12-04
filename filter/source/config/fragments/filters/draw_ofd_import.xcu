@@ -1,0 +1,8 @@
+<!-- This file is subject to the Mozilla Public License, v. 2.0. -->
+<node oor:name="draw_ofd_import" oor:op="replace">
+    <prop oor:name="DocumentService"><value>com.sun.star.drawing.DrawingDocument</value></prop>
+    <prop oor:name="FileFormatVersion"><value>0</value></prop>
+    <prop oor:name="Flags"><value>IMPORT ALIEN READONLY</value></prop>
+    <prop oor:name="Type"><value>ofd_NativeReading</value></prop>
+    <prop oor:name="UIName"><value xml:lang="x-default">OFD - Open Fixed-layout Document (native reader)</value></prop>
+</node>

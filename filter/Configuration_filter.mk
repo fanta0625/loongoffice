@@ -562,6 +562,7 @@ $(eval $(call filter_Configuration_add_filters,fcfg_langpack,fcfg_calc_filters.x
 ifneq ($(ENABLE_WASM_STRIP_BASIC_DRAW_MATH_IMPRESS),TRUE)
 # fcfg_draw
 $(eval $(call filter_Configuration_add_types,fcfg_langpack,fcfg_draw_types.xcu,filter/source/config/fragments/types,\
+	ofd_NativeReading \
 	draw_ODG_FlatXML \
 	draw_StarOffice_XML_Draw \
 	draw_StarOffice_XML_Draw_Template \
@@ -589,6 +590,7 @@ $(eval $(call filter_Configuration_add_filters,fcfg_langpack,fcfg_draw_filters.x
 	StarOffice_XML__Draw_ \
 	draw_StarOffice_XML_Draw_Template \
 	draw_pdf_Export \
+	draw_ofd_import \
 	draw8 \
 	draw8_template \
 	WordPerfectGraphics \

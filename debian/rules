@@ -16,6 +16,8 @@ BATCH_PRINT_SOURCE ?= $(CURDIR)/vendor/libreoffice-batch-print
 LO_TARBALLS ?= $(CURDIR)/vendor/libreoffice-tarballs
 OFD_OXT ?= $(CURDIR)/debian/prebuilt/loongoffice-ofd-extension.oxt
 OFD_OXT_SHA256 ?= $(OFD_OXT).sha256
+OFD_ENGINE_SOURCE ?= $(CURDIR)/vendor/ofd-engine
+OFD_ENGINE_BUILD := $(CURDIR)/debian/.ofd-engine-build
 
 export PATH := /usr/lib/gcc-loongarch64-linux-gnu:$(PATH)
 
@@ -31,12 +33,14 @@ override_dh_autoreconf_clean:
 	@:
 
 override_dh_auto_configure:
-	debian/scripts/check-vendor-sources
+	OFD_ENGINE_SOURCE="$(OFD_ENGINE_SOURCE)" debian/scripts/check-vendor-sources
+	cmake -S "$(OFD_ENGINE_SOURCE)" -B "$(OFD_ENGINE_BUILD)" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
 	debian/scripts/check-ofd-oxt "$(OFD_OXT)" "$(OFD_OXT_SHA256)"
 	debian/scripts/configure-libreoffice "$(LO_TARBALLS)"
 	debian/scripts/check-libreoffice-tarballs "$(LO_TARBALLS)"
 
 override_dh_auto_build:
+	cmake --build "$(OFD_ENGINE_BUILD)" --parallel
 	$(MAKE) build
 
 override_dh_auto_install:
@@ -46,10 +50,12 @@ override_dh_auto_install:
 	find "$(PKGDIR)" -maxdepth 1 -type f -name 'gid_Module_*' -delete
 	debian/scripts/install-custom-components \
 		"$(PKGDIR)" "$(OFD_OXT)" "$(BATCH_PRINT_SOURCE)"
+	install -m 0644 "$(OFD_ENGINE_BUILD)/libofd.so.0" "$(PKGDIR)$(OFFICE_HOME)/program/libofd.so.0"
 	debian/scripts/isolate-loongoffice-installation "$(PKGDIR)"
 
 override_dh_auto_clean:
 	if [ -f Makefile ]; then $(MAKE) clean; fi
+	rm -rf "$(OFD_ENGINE_BUILD)"
 
 # Resolve LoongOffice's private libraries while still generating dependencies
 # for system libraries. Keeping ${shlibs:Depends} is safer than skipping this

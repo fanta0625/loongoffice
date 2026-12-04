@@ -43,6 +43,8 @@
 #include <comphelper/lok.hxx>
 #include <comphelper/sequence.hxx>
 #include <comphelper/scopeguard.hxx>
+#include <cstdlib>
+#include <string_view>
 #include <utility>
 
 #define DEBUG_TYPE_DETECTION 0
@@ -415,8 +417,20 @@ OUString SAL_CALL TypeDetection::queryTypeByDescriptor(css::uno::Sequence< css::
                 return stlDescriptor[utl::MediaDescriptor::PROP_TYPENAME].get<OUString>();
         }
 
+        static const bool bNativeOfd = [] {
+            const char* value = std::getenv("LOONGOFFICE_NATIVE_OFD");
+            return value && std::string_view(value) == "1";
+        }();
         FlatDetection lFlatTypes;
         impl_getAllFormatTypes(aLock, aURL, stlDescriptor, lFlatTypes);
+        const bool bUseNativeOfd = bNativeOfd
+            && INetURLObject(aURL.Main).getExtension().equalsIgnoreAsciiCase(u"ofd")
+            && std::ranges::any_of(lFlatTypes, [](const auto& rType) {
+                   return rType.sType == u"ofd_NativeReading";
+               });
+        std::erase_if(lFlatTypes, [bUseNativeOfd](const auto& rType) {
+            return (rType.sType == u"ofd_NativeReading") != bUseNativeOfd;
+        });
 
         aLock.unlock();
         // <- SAFE ----------------------------------
@@ -923,7 +937,11 @@ OUString TypeDetection::impl_detectTypeFlatAndDeep(      utl::MediaDescriptor& r
     // tdf#96401: First of all, check if this is a broken ZIP package. Not doing this here would
     // make some filters silently not recognize their content in broken packages, and some filters
     // show a warning and mistakenly claim own content based on user choice.
-    if (bAllowDeep && !rDescriptor.getUnpackedValueOrDefault(u"RepairPackage"_ustr, false)
+    // The OFD engine checks its own ZIP container, which has no ODF manifest.
+    const bool bNativeOfd = lFlatTypes.size() == 1
+                            && lFlatTypes.front().sType == u"ofd_NativeReading";
+    if (bAllowDeep && !bNativeOfd
+        && !rDescriptor.getUnpackedValueOrDefault(u"RepairPackage"_ustr, false)
         && rDescriptor.getUnpackedValueOrDefault(u"RepairAllowed"_ustr, true)
         && rDescriptor.contains(utl::MediaDescriptor::PROP_INTERACTIONHANDLER))
     {

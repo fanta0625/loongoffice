@@ -8,3 +8,5 @@ LO_HELP_COMMIT=e040abb737f1aeee1b30ddffdac407535033d2b6
 LO_HELP_URL=https://github.com/LibreOffice/help.git
 LO_TRANSLATIONS_COMMIT=767aed986038ca632ce2a7285a04f4d4b9a9c29e
 LO_TRANSLATIONS_URL=https://github.com/LibreOffice/translations.git
+OFD_ENGINE_COMMIT=d120eb45937a46693b4fee97a0b40083692a1495
+OFD_ENGINE_URL=https://github.com/fanta0625/ofd-engine.git

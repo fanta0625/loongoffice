@@ -193,3 +193,11 @@ The Loongnix dwz implementation cannot process the full private ELF set below
 /opt/loongoffice. Packaging therefore skips dh_dwz, which is only an optional
 DWARF deduplication optimization; normal stripping and dependency generation
 remain enabled.
+
+Native OFD reading
+------------------
+
+The package builds the pinned ofd-engine sources in vendor/ofd-engine and
+installs libofd.so.0 in the program directory. Opt in to native reading for .ofd files by setting LOONGOFFICE_NATIVE_OFD=1 for an office process.
+
+    LOONGOFFICE_NATIVE_OFD=1 /opt/loongoffice/program/soffice sample.ofd

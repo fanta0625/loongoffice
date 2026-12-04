@@ -205,6 +205,7 @@ $(eval $(call gb_Library_add_exception_objects,sd,\
 	sd/source/filter/html/a11yex \
 	sd/source/filter/html/sdhtmlfilter \
 	sd/source/filter/pdf/sdpdffilter \
+	sd/source/filter/pdf/sdoffilter \
 	sd/source/filter/sdfilter \
 	sd/source/filter/sdpptwrp \
 	sd/source/filter/xml/sdtransform \

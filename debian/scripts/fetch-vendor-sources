@@ -115,4 +115,6 @@ fetch_submodule "LibreOffice translations" translations \
 fetch_source "batch print" "$BATCH_PRINT_URL" "$BATCH_PRINT_COMMIT" \
     "$root/vendor/libreoffice-batch-print"
 
+fetch_source "OFD engine" "$OFD_ENGINE_URL" "$OFD_ENGINE_COMMIT" "$root/vendor/ofd-engine"
+
 "$root/debian/scripts/check-vendor-sources"

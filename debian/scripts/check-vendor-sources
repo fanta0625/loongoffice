@@ -71,4 +71,6 @@ case " $(cat "$root/debian/build-variant") ${DEB_BUILD_PROFILES:-} " in
         ;;
 esac
 
+check_source "OFD engine" "${OFD_ENGINE_SOURCE:-$root/vendor/ofd-engine}" "$OFD_ENGINE_COMMIT" include/ofd.h
+
 echo "Vendor sources are consistent."
