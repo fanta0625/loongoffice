@@ -520,7 +520,7 @@
     <ForbiddenCharacters>
       <ForbiddenLineBeginCharacters>!),.:;?]}¢·--'"¨•′、。〉》」』】〕〞︰︱︳︴︶︸︺︼︾﹀﹂﹄﹏﹐､﹒﹔﹕﹖﹗﹚﹜﹞！），．：；？｜｝､</ForbiddenLineBeginCharacters>
       <ForbiddenLineEndCharacters>([{£¥'"‵〈《「『【〔〝︵︷︹︻︽︿﹁﹃﹙﹛﹝（｛</ForbiddenLineEndCharacters>
-      <LineBreakHangingCharacters>!,.:;?、。！，．：；？</LineBreakHangingCharacters>
+      <LineBreakHangingCharacters>!,.:;?'")、。！，．：；？）’”》</LineBreakHangingCharacters>
     </ForbiddenCharacters>
     <ReservedWords>
       <trueWord>真</trueWord>
