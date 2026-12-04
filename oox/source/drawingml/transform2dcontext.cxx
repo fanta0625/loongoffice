@@ -393,8 +393,8 @@ ContextHandlerRef Transform2DContext::onCreateContext( sal_Int32 aElementToken, 
     switch( aElementToken )
     {
     case A_TOKEN( off ):        // horz/vert translation
-        // Set position only if at origin or has no external drawings
-        if (mrShape.getExtDrawings().empty() || (mrShape.getPosition().X == 0 && mrShape.getPosition().Y == 0))
+        // Skip setting position if external drawings are already bound
+        if (mrShape.getExtDrawings().empty())
         {
             mrShape.setPosition(awt::Point(rAttribs.getInteger(XML_x, 0), rAttribs.getInteger(XML_y, 0)));
         }
