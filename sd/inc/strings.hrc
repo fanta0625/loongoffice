@@ -485,5 +485,9 @@
 #define STR_PDF_FAST_SAVE_WARNING NC_("STR_PDF_FAST_SAVE_WARNING", "Saving this PDF Fast document as ODG requires converting every page into editable drawing objects. This can take a long time. Continue?")
 #define STR_PDF_PREPARING                            NC_("STR_PDF_PREPARING", "Preparing this PDF page for editing…")
 #define STR_PDF_PREPARE_FAILED                       NC_("STR_PDF_PREPARE_FAILED", "This PDF page could not be prepared. Reopen the page to retry.")
+#define STR_OFD_PREPARING                            NC_("STR_OFD_PREPARING", "Preparing this OFD page for editing…")
+#define STR_OFD_PREPARE_FAILED                       NC_("STR_OFD_PREPARE_FAILED", "This OFD page could not be prepared. Switch to another page and back to retry.")
+#define STR_OFD_EXPORT_PREPARING                     NC_("STR_OFD_EXPORT_PREPARING", "Preparing OFD pages for saving…")
+#define STR_OFD_FAST_SAVE_WARNING                    NC_("STR_OFD_FAST_SAVE_WARNING", "Saving this OFD document as ODG requires converting the remaining pages into editable drawing objects. This can take a long time. Continue?")
 
 /* vim:set shiftwidth=4 softtabstop=4 expandtab: */

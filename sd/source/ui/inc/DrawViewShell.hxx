@@ -469,11 +469,13 @@ private:
     // UI-thread replay abandons itself as soon as user input arrives, so a page
     // flip is never blocked by it.
     void RequestPdfPage(bool navigation = false);
+    void RequestOfdPage();
     OUString GetPdfStatusText() const;
 
 private:
     DECL_LINK(PdfEditStateChanged, bool, void);
     DECL_LINK(PdfFastWaitTimeout, Timer*, void);
+    DECL_LINK(OfdEditStateChanged, bool, void);
     std::unique_ptr<DrawView> mpDrawView;
     SdPage*             mpActualPage;
     ::tools::Rectangle           maMarkRect;
@@ -523,6 +525,8 @@ private:
     // prefetched flip that commits quickly never flashes it.
     bool                                                  mbPdfFastWaitShown = false;
     Timer                                                 maPdfFastWaitTimer{ "PDF fast wait cursor" };
+    // Deferred OFD editing uses the same native wait cursor contract.
+    bool                                                  mbOfdFastWaiting = false;
     std::unique_ptr<AnnotationManager> mpAnnotationManager;
     std::unique_ptr<ViewOverlayManager> mpViewOverlayManager;
     std::vector<std::unique_ptr<SdrExternalToolEdit>> m_ExternalEdits;

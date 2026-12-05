@@ -55,6 +55,7 @@
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
 #include <PdfFastDocument.hxx>
 #endif
+#include <OfdFastDocument.hxx>
 #include <DrawDocShell.hxx>
 #include <Ruler.hxx>
 #include <Client.hxx>
@@ -93,6 +94,35 @@ void DrawViewShell::RequestPdfPage(bool navigation)
 #else
     (void)navigation;
 #endif
+    RequestOfdPage();
+}
+
+void DrawViewShell::RequestOfdPage()
+{
+    if (mpDrawView)
+        if (auto* ofd = GetDoc()->GetOfdFastDocument())
+            ofd->RequestCurrentPage(*mpDrawView, LINK(this, DrawViewShell, OfdEditStateChanged));
+}
+
+IMPL_LINK(DrawViewShell, OfdEditStateChanged, bool, blocked, void)
+{
+    const bool preparing = blocked && mpDrawView && GetDoc()->GetOfdFastDocument()
+                           && GetDoc()->GetOfdFastDocument()->GetEditState(*mpDrawView)
+                                  == sd::OfdFastDocument::EditState::Preparing;
+    if (preparing != mbOfdFastWaiting)
+    {
+        if (mpContentWindow)
+        {
+            if (preparing)
+                mpContentWindow->EnterWait();
+            else
+                mpContentWindow->LeaveWait();
+        }
+        mbOfdFastWaiting = preparing;
+    }
+    GetViewFrame()->GetDispatcher()->SetContentReadOnly(blocked);
+    GetViewFrame()->GetBindings().Invalidate(SID_CONTEXT);
+    GetViewFrame()->GetBindings().Invalidate(SID_STATUS_PAGE);
 }
 
 IMPL_LINK(DrawViewShell, PdfEditStateChanged, bool, blocked, void)
@@ -155,6 +185,16 @@ OUString DrawViewShell::GetPdfStatusText() const
                 default: break;
             }
 #endif
+    if (mpDrawView)
+        if (auto* ofd = GetDoc()->GetOfdFastDocument())
+            switch (ofd->GetEditState(*mpDrawView))
+            {
+                case sd::OfdFastDocument::EditState::Preparing:
+                    return SdResId(STR_OFD_PREPARING);
+                case sd::OfdFastDocument::EditState::Failed:
+                    return SdResId(STR_OFD_PREPARE_FAILED);
+                default: break;
+            }
     return mpDrawView->GetStatusText();
 }
 
@@ -1284,6 +1324,8 @@ bool DrawViewShell::SwitchPage(sal_uInt16 nSelectedPage, bool bAllowChangeFocus,
         if (auto* fast = GetDoc()->GetPdfFastDocument(); fast && fast->IsEditMode())
             RequestPdfPage(true);
 #endif
+        if (auto* ofd = GetDoc()->GetOfdFastDocument(); ofd && ofd->IsEditMode())
+            RequestOfdPage();
     }
 
     return bOK;

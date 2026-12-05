@@ -23,6 +23,7 @@
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
 namespace sd { class PdfFastDocument; }
 #endif
+namespace sd { class OfdFastDocument; }
 
 #include <com/sun/star/text/WritingMode.hpp>
 #include <svl/style.hxx>
@@ -350,6 +351,8 @@ public:
     SAL_DLLPRIVATE sd::PdfFastDocument* GetPdfFastDocument() const { return mpPdfFastDocument.get(); }
     SAL_DLLPRIVATE void SetPdfFastDocument(std::unique_ptr<sd::PdfFastDocument>);
 #endif
+    SAL_DLLPRIVATE sd::OfdFastDocument* GetOfdFastDocument() const { return mpOfdFastDocument.get(); }
+    SAL_DLLPRIVATE void SetOfdFastDocument(std::unique_ptr<sd::OfdFastDocument>);
     SAL_DLLPRIVATE void setDocAccTitle( const OUString& rTitle ) { msDocAccTitle = rTitle; }
     SAL_DLLPRIVATE const OUString& getDocAccTitle() const { return msDocAccTitle; }
     SAL_DLLPRIVATE bool getDocReadOnly() const { return m_bReadOnly; }
@@ -358,6 +361,7 @@ private:
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
     std::unique_ptr<sd::PdfFastDocument> mpPdfFastDocument;
 #endif
+    std::unique_ptr<sd::OfdFastDocument> mpOfdFastDocument;
     std::unique_ptr<SdOutliner>
                         mpOutliner;          ///< local outliner for outline mode
     std::unique_ptr<SdOutliner>

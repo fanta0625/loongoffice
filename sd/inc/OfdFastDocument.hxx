@@ -1,0 +1,60 @@
+/* This file is part of the LibreOffice project.
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+#pragma once
+
+#include <memory>
+#include <vector>
+#include <rtl/ustring.hxx>
+#include <sal/types.h>
+#include <tools/link.hxx>
+#include <sddllapi.h>
+
+class SdDrawDocument;
+class SdrObject;
+class SdrPage;
+class SdrView;
+class SfxMedium;
+
+namespace sd
+{
+// Owns deferred OFD edit conversion for a document opened by the native OFD
+// reader. Reading keeps one preview object per page; the editable Draw objects
+// of a page are produced on demand. The document remains the authority for
+// objects, undo, serialization and export.
+class SD_DLLPUBLIC OfdFastDocument final
+{
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+    OfdFastDocument(SdDrawDocument&, SfxMedium&);
+
+public:
+    ~OfdFastDocument();
+    // Attaches to a document whose pages already hold the reader preview objects.
+    static bool Attach(SdDrawDocument&, SfxMedium&);
+    enum class EditState
+    {
+        Ready,
+        Preparing,
+        Failed
+    };
+    // Page conversion is only started while Draw is in its edit mode.
+    void SetEditMode(bool);
+    bool IsEditMode() const;
+    // Registers the view and prepares its current page. Repeated requests for the
+    // same page are merged; a new current page takes priority over older work.
+    void RequestCurrentPage(SdrView&, const Link<bool, void>& = {});
+    EditState GetEditState(const SdrView&) const;
+    void ForgetView(const SdrView&);
+    // Converts every remaining page before an ODG destination is written.
+    bool PrepareForSave();
+    // True while at least one page still shows the reader preview.
+    bool HasPendingPages() const;
+    // Number of pages that still show the reader preview.
+    sal_uInt16 GetPendingPageCount() const;
+    // Testing hook: the next conversion of this page fails after the objects and
+    // metadata were swapped in, so the rollback path can be verified.
+    void FailNextConversionForTest(sal_uInt16 pageIndex);
+};
+}

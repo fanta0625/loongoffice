@@ -4,6 +4,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #include <sdoffilter.hxx>
+#include <OfdFastDocument.hxx>
 
 #include <drawdoc.hxx>
 #include <sdpage.hxx>
@@ -655,14 +656,31 @@ public:
 
 bool sd::IsNativeOfdPage(const SdrPage& page)
 {
-    return page.GetObjCount() == 1 && dynamic_cast<const OfdPageObject*>(page.GetObj(0));
+    // Destination anchors of cross-page links live on the target page and must
+    // not turn an untouched reader page into a native Draw composite: printing
+    // and export keep using the vector OFD page for those pages.
+    const SdrObject* preview = nullptr;
+    for (sal_uInt32 i = 0; i < page.GetObjCount(); ++i)
+    {
+        const SdrObject* object = page.GetObj(i);
+        if (dynamic_cast<const OfdPageObject*>(object))
+        {
+            if (preview)
+                return false;
+            preview = object;
+            continue;
+        }
+        if (!object->GetName().startsWith("OFD destination "))
+            return false;
+    }
+    return preview != nullptr;
 }
 
 Graphic sd::CreateOfdPrintGraphic(const SdrPage& page, sal_Int32 fallbackDpiX,
                                   sal_Int32 fallbackDpiY)
 {
-    if (page.GetObjCount() == 1)
-        if (const auto* object = dynamic_cast<const OfdPageObject*>(page.GetObj(0)))
+    for (sal_uInt32 i = 0; i < page.GetObjCount(); ++i)
+        if (const auto* object = dynamic_cast<const OfdPageObject*>(page.GetObj(i)))
             return object->printGraphic(fallbackDpiX, fallbackDpiY);
     return {};
 }
@@ -701,6 +719,22 @@ bool sd::ImportOfd(SfxMedium& medium, SdDrawDocument& document)
         page->InsertObject(object.get());
         object->SetMoveProtect(true);
         object->SetResizeProtect(true);
+    }
+    // The pages keep the reader preview; the deferred editor converts the
+    // current page and every page that is still pending when the document is
+    // saved as ODG. A failure here must not break the read-only preview.
+    try
+    {
+        if (!sd::OfdFastDocument::Attach(document, medium))
+            SAL_WARN("sd.ofd", "Deferred OFD editing is not available for this document");
+    }
+    catch (const css::uno::Exception& error)
+    {
+        SAL_WARN("sd.ofd", "Deferred OFD editing failed: " << error.Message);
+    }
+    catch (const std::exception& error)
+    {
+        SAL_WARN("sd.ofd", "Deferred OFD editing failed: " << error.what());
     }
     return true;
 }

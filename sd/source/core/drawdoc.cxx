@@ -69,6 +69,7 @@
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
 #include <PdfFastDocument.hxx>
 #endif
+#include <OfdFastDocument.hxx>
 #include <sdpage.hxx>
 #include <strings.hrc>
 #include <glob.hxx>
@@ -391,6 +392,8 @@ SdDrawDocument::~SdDrawDocument()
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
     mpPdfFastDocument.reset();
 #endif
+    // Stop the OFD conversion worker before the pages and the model disappear.
+    mpOfdFastDocument.reset();
     s_pLast = nullptr;
 
     Broadcast(SdrHint(SdrHintKind::ModelCleared));

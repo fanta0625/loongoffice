@@ -94,6 +94,7 @@
 #include <sdhtmlfilter.hxx>
 #include <sdpdffilter.hxx>
 #include <sdoffilter.hxx>
+#include <OfdFastDocument.hxx>
 #include <framework/FrameworkHelper.hxx>
 #include <o3tl/string_view.hxx>
 
@@ -591,7 +592,12 @@ bool DrawDocShell::ConvertFrom( SfxMedium& rMedium )
     {
         mpDoc->StopWorkStartupDelay();
         bRet = sd::ImportOfd(rMedium, *mpDoc);
-        if (bRet)
+        // The reading session only defers editing: the pages hold the reader
+        // preview, and the native "Edit" command (SID_EDITDOC) converts the
+        // current page. Saving as ODG converts the remaining pages first.
+        if (bRet && mpDoc->GetOfdFastDocument())
+            SetReadOnlyUI(true);
+        else if (bRet)
         {
             rMedium.GetItemSet().Put(SfxBoolItem(SID_LOCK_EDITDOC, true));
             rMedium.GetItemSet().Put(SfxBoolItem(SID_LOCK_SAVE, true));
@@ -651,33 +657,72 @@ static bool ConfirmPdfFastMaterialization(SdDrawDocument& rDocument)
 }
 #endif
 
+// Converting the remaining OFD pages is the explicit confirmation entry for a
+// deferred OFD edit session. Answering No cancels the save: the session, the
+// edits and the existing target file stay untouched.
+static bool ConfirmOfdMaterialization(SdDrawDocument& rDocument)
+{
+    auto* pOfd = rDocument.GetOfdFastDocument();
+    // Without a window there is nothing to ask a question on: headless runs,
+    // scripted conversions and automated tests continue without the prompt.
+    if (!pOfd || !pOfd->HasPendingPages() || Application::IsHeadlessModeEnabled()
+        || !SfxViewFrame::GetFirst(rDocument.GetDocSh()))
+        return true;
+    std::unique_ptr<weld::MessageDialog> xWarn(Application::CreateMessageDialog(
+        nullptr, VclMessageType::Question, VclButtonsType::YesNo,
+        SdResId(STR_OFD_FAST_SAVE_WARNING)));
+    xWarn->set_default_response(RET_YES);
+    return xWarn->run() == RET_YES;
+}
+
+static bool PrepareOfdForNativeStorage(SdDrawDocument& rDocument, bool& rAborted)
+{
+    auto* pOfd = rDocument.GetOfdFastDocument();
+    if (!pOfd)
+        return true;
+    if (!ConfirmOfdMaterialization(rDocument))
+    {
+        rAborted = true;
+        return false;
+    }
+    return pOfd->PrepareForSave();
+}
+
 /**
  * Writes pools and document to the open streams
  */
 bool DrawDocShell::Save()
 {
     mpDoc->StopWorkStartupDelay();
-#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
-    // The deferred PDF model must be materialized only when the destination is
-    // the native Draw storage format. PDF export has its own page-aware path:
-    // untouched NativePdf pages can stay backed by the source PDF while pages
-    // that contain Draw edits are rendered by the normal exporter.
-    const auto* filter = GetMedium() ? GetMedium()->GetFilter().get() : nullptr;
-    const bool nativeDrawStorage = filter && filter->GetFilterName() == u"draw8"_ustr;
-    if (nativeDrawStorage)
     {
-        if (!ConfirmPdfFastMaterialization(*mpDoc))
+        // The deferred models must be materialized only when the destination is
+        // the native Draw storage format. PDF export has its own page-aware
+        // path: untouched NativePdf pages can stay backed by the source PDF
+        // while pages that contain Draw edits are rendered by the exporter.
+        const auto* filter = GetMedium() ? GetMedium()->GetFilter().get() : nullptr;
+        const bool nativeDrawStorage = filter && filter->GetFilterName() == u"draw8"_ustr;
+        if (nativeDrawStorage)
         {
-            SetError(ERRCODE_ABORT);
-            return false;
-        }
-        if (auto* fast = mpDoc->GetPdfFastDocument(); fast && !fast->PrepareForSave())
-        {
-            SetError(ERRCODE_IO_GENERAL);
-            return false;
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+            if (!ConfirmPdfFastMaterialization(*mpDoc))
+            {
+                SetError(ERRCODE_ABORT);
+                return false;
+            }
+            if (auto* fast = mpDoc->GetPdfFastDocument(); fast && !fast->PrepareForSave())
+            {
+                SetError(ERRCODE_IO_GENERAL);
+                return false;
+            }
+#endif
+            bool aborted = false;
+            if (!PrepareOfdForNativeStorage(*mpDoc, aborted))
+            {
+                SetError(aborted ? ERRCODE_ABORT : ERRCODE_IO_GENERAL);
+                return false;
+            }
         }
     }
-#endif
 
     //TODO/LATER: why this?!
     if( GetCreateMode() == SfxObjectCreateMode::STANDARD )
@@ -696,25 +741,33 @@ bool DrawDocShell::Save()
  */
 bool DrawDocShell::SaveAs( SfxMedium& rMedium )
 {
-#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
-    // SaveAs may also be used by foreign/export filters. Full conversion is
-    // required for an ODG destination only; keep PDF export lazy.
-    const auto* filter = rMedium.GetFilter().get();
-    const bool nativeDrawStorage = filter && filter->GetFilterName() == u"draw8"_ustr;
-    if (nativeDrawStorage)
     {
-        if (!ConfirmPdfFastMaterialization(*mpDoc))
+        // SaveAs may also be used by foreign/export filters. Full conversion is
+        // required for an ODG destination only; keep PDF export lazy.
+        const auto* filter = rMedium.GetFilter().get();
+        const bool nativeDrawStorage = filter && filter->GetFilterName() == u"draw8"_ustr;
+        if (nativeDrawStorage)
         {
-            SetError(ERRCODE_ABORT);
-            return false;
-        }
-        if (auto* fast = mpDoc->GetPdfFastDocument(); fast && !fast->PrepareForSave())
-        {
-            SetError(ERRCODE_IO_GENERAL);
-            return false;
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+            if (!ConfirmPdfFastMaterialization(*mpDoc))
+            {
+                SetError(ERRCODE_ABORT);
+                return false;
+            }
+            if (auto* fast = mpDoc->GetPdfFastDocument(); fast && !fast->PrepareForSave())
+            {
+                SetError(ERRCODE_IO_GENERAL);
+                return false;
+            }
+#endif
+            bool aborted = false;
+            if (!PrepareOfdForNativeStorage(*mpDoc, aborted))
+            {
+                SetError(aborted ? ERRCODE_ABORT : ERRCODE_IO_GENERAL);
+                return false;
+            }
         }
     }
-#endif
     mpDoc->setDocAccTitle(OUString());
     if (SfxViewFrame* pFrame1 = SfxViewFrame::GetFirst(this))
     {
