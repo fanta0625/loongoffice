@@ -846,7 +846,13 @@ bool PspSalPrinter::StartJob( const OUString* i_pFileName, const OUString& i_rJo
         {
             xPrinter->SetMapMode( MapMode( MapUnit::Map100thMM ) );
             xPrinter->SetPaperSizeUser( aPageSize.aSize );
-            PDFNewJobParameters aNewParm(xPrinter->GetPaperSize(), xPrinter->GetPaperBin());
+            // A PDF file can represent a custom page size even if the printer
+            // driver's paper list rejected it. Keep the controller's final
+            // page size, which already includes the user's paper settings.
+            const Size aPaperSize = i_pFileName && aPageSize.bFullPaper
+                && aPageSize.aSize.Width() > 0 && aPageSize.aSize.Height() > 0
+                ? aPageSize.aSize : xPrinter->GetPaperSize();
+            PDFNewJobParameters aNewParm(aPaperSize, xPrinter->GetPaperBin());
 
             // create PDF writer on demand
             // either on first page

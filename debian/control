@@ -22,6 +22,7 @@ Build-Depends:
  libcups2-dev,
  libfontconfig-dev,
  libfreetype-dev,
+ libdeflate-dev (>= 1.9),
  libgdk-pixbuf-2.0-dev,
  libgstreamer-plugins-base1.0-dev,
  libgstreamer1.0-dev,

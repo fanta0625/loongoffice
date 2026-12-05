@@ -4,10 +4,10 @@ project(loongoffice_ofdedit LANGUAGES C CXX)
 find_program(PATCH_EXECUTABLE patch REQUIRED)
 set(OFD_ENGINE_SOURCE "" CACHE PATH "Path to the pinned OFD engine sources")
 if(NOT EXISTS "${OFD_ENGINE_SOURCE}/include/ofd.h")
-    message(FATAL_ERROR "Set OFD_ENGINE_SOURCE to the source listed in debian/vendor-sources.lock")
+    message(FATAL_ERROR "Set OFD_ENGINE_SOURCE to the source at OFD_EDIT_ENGINE_COMMIT in debian/vendor-sources.lock")
 endif()
 
-# Build the editable importer from a private copy of the same parser revision.
+# Apply the editable importer patch to a private copy of its pinned parser.
 # The public ofd-engine source tree and its raster library are built separately.
 set(engine "${CMAKE_CURRENT_BINARY_DIR}/engine")
 foreach(file CMakeLists.txt include/ofd.h src/internal.hpp src/document.cpp

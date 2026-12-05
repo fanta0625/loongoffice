@@ -191,13 +191,8 @@ OString PDFObjectCopier::copyExternalResources(filter::PDFObjectElement& rPage,
                                                const OString& rKind,
                                                std::map<sal_Int32, sal_Int32>& rCopiedResources)
 {
-    // A name - object ID map, IDs as they appear in our output, not the
-    // original ones.
-    std::map<OString, sal_Int32> aRet;
-
     // Get the rKind subset of the resource dictionary.
     std::map<OString, filter::PDFElement*> aItems;
-    filter::PDFObjectElement* pKindObject = nullptr;
     if (auto pResources
         = dynamic_cast<filter::PDFDictionaryElement*>(rPage.Lookup("Resources"_ostr)))
     {
@@ -217,7 +212,6 @@ OString PDFObjectCopier::copyExternalResources(filter::PDFObjectElement& rPage,
                 return {};
             }
 
-            pKindObject = pReferenced;
             aItems = pReferenced->GetDictionaryItems();
         }
     }
@@ -234,50 +228,18 @@ OString PDFObjectCopier::copyExternalResources(filter::PDFObjectElement& rPage,
         {
             // Kind is an indirect object.
             aItems = pObject->GetDictionaryItems();
-            pKindObject = pObject;
         }
     }
     if (aItems.empty())
         return {};
 
     SvMemoryStream& rDocBuffer = rPage.GetDocument().GetEditBuffer();
-    bool bHasDictValue = false;
-
-    for (const auto& rItem : aItems)
+    OStringBuffer sRet("/" + rKind + "<< ");
+    for (const auto& [rName, pValue] : aItems)
     {
-        // For each item copy it over to our output then insert it into aRet.
-        auto pReference = dynamic_cast<filter::PDFReferenceElement*>(rItem.second);
-        if (!pReference)
-        {
-            if (pKindObject && dynamic_cast<filter::PDFDictionaryElement*>(rItem.second))
-            {
-                bHasDictValue = true;
-                break;
-            }
-
-            continue;
-        }
-
-        filter::PDFObjectElement* pValue = pReference->LookupObject();
-        if (!pValue)
-            continue;
-
-        // Then copying over an object copy its dictionary and its stream.
-        sal_Int32 nObject = copyExternalResource(rDocBuffer, *pValue, rCopiedResources);
-        aRet[rItem.first] = nObject;
-    }
-
-    if (bHasDictValue && pKindObject)
-    {
-        sal_Int32 nObject = copyExternalResource(rDocBuffer, *pKindObject, rCopiedResources);
-        return "/" + rKind + " " + OString::number(nObject) + " 0 R";
-    }
-
-    // Build the dictionary entry string.
-    OStringBuffer sRet("/" + rKind + "<<");
-    for (const auto& rPair : aRet)
-    {
-        sRet.append("/" + rPair.first + " " + OString::number(rPair.second) + " 0 R");
+        sRet.append("/" + rName + " ");
+        copyRecursively(sRet, *pValue, rDocBuffer, rCopiedResources);
+        sRet.append(" ");
     }
     sRet.append(">>");
 

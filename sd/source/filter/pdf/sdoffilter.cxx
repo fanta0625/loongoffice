@@ -19,10 +19,16 @@
 #include <rtl/string.hxx>
 #include <sal/log.hxx>
 #include <sfx2/docfile.hxx>
+#include <svx/sdr/contact/objectcontact.hxx>
 #include <svx/sdr/contact/viewcontactofsdrobj.hxx>
+#include <svx/sdr/contact/viewobjectcontactofsdrobj.hxx>
 #include <svx/svdorect.hxx>
+#include <tools/stream.hxx>
 #include <vcl/bitmap.hxx>
+#include <vcl/BinaryDataContainer.hxx>
+#include <vcl/graph.hxx>
 #include <vcl/timer.hxx>
+#include <vcl/vectorgraphicdata.hxx>
 #include <vcl/BitmapWriteAccess.hxx>
 
 #include <algorithm>
@@ -71,6 +77,10 @@ const osl::Module& ofdModule()
 
 class OfdSource
 {
+    using PdfWrite = int32_t (*)(void*, const unsigned char*, size_t);
+    using Diagnostic = void (*)(void*, uint32_t, const char*, const char*, const char*);
+    int32_t (*mWritePdf)(const ofd_page*, int32_t, int32_t, PdfWrite, void*, uint32_t*,
+                         const ofd_cancel_token*, Diagnostic, void*) = nullptr;
     ofd_document* mDocument = nullptr;
     void (*mClose)(ofd_document*) = nullptr;
     int32_t (*mCount)(const ofd_document*) = nullptr;
@@ -84,7 +94,6 @@ class OfdSource
     int32_t (*mCreateCancel)(ofd_cancel_token**) = nullptr;
     void (*mCancel)(ofd_cancel_token*) = nullptr;
     void (*mDestroyCancel)(ofd_cancel_token*) = nullptr;
-    using Diagnostic = void (*)(void*, uint32_t, const char*, const char*, const char*);
     int32_t (*mRenderCancelable)(const ofd_page*, const OfdMatrix*, const OfdRect*, void*,
                                 size_t, int32_t, uint32_t, uint32_t*, const ofd_cancel_token*,
                                 Diagnostic, void*) = nullptr;
@@ -187,6 +196,7 @@ public:
             || !resolve(mDestroyCancel, "ofd_cancel_destroy")
             || !resolve(mRenderCancelable, "ofd_render_region_ex"))
             return false;
+        resolve(mWritePdf, "ofd_write_pdf_page");
         if (auto status = openFile(OUStringToOString(path, RTL_TEXTENCODING_UTF8).getStr(), &mDocument))
         {
             SAL_WARN("sd.ofd", "Unable to open OFD, status " << status);
@@ -241,6 +251,46 @@ public:
             mCancel(mActiveCancel);
             mActive.reset();
         }
+    }
+
+    Graphic printGraphic(int index, sal_Int32 fallbackDpiX, sal_Int32 fallbackDpiY)
+    {
+        ofd_page* page = nullptr;
+        if (!mWritePdf || mLoadPage(mDocument, index, &page))
+            return {};
+        comphelper::ScopeGuard close([&] { mClosePage(page); });
+        SvMemoryStream stream;
+        const auto write = [](void* user, const unsigned char* bytes, size_t length) -> int32_t {
+            constexpr sal_uInt64 limit = 128 * 1024 * 1024;
+            auto& output = *static_cast<SvMemoryStream*>(user);
+            if (length > limit || output.Tell() > limit - length)
+                return 1;
+            return output.WriteBytes(bytes, length) == length ? 0 : 1;
+        };
+        uint32_t warnings = 0;
+        const auto status = mWritePdf(page, fallbackDpiX, fallbackDpiY, write, &stream, &warnings,
+                                      nullptr, nullptr, nullptr);
+        const auto length = stream.Tell();
+        if (status || stream.GetError() || !length)
+        {
+            SAL_WARN("sd.ofd", "Unable to create vector print page " << index + 1
+                                                                     << ", status " << status);
+            return {};
+        }
+        if (warnings)
+            SAL_INFO("sd.ofd", "Vector print page " << index + 1 << ", warnings " << warnings);
+        stream.Seek(0);
+        Graphic graphic(std::make_shared<VectorGraphicData>(
+            BinaryDataContainer(stream, length), VectorGraphicDataType::Pdf, 0));
+        graphic.SetPrefMapMode(MapMode(MapUnit::Map100thMM));
+        graphic.SetPrefSize(PageSizes[index]);
+        return graphic;
+    }
+
+    Bitmap printTile(int index, int width, int height, const OfdRect& rect)
+    {
+        const Key key{index, width, height, rect.x, rect.y};
+        return makeBitmap(rect, render(key, rect, nullptr));
     }
 
     Bitmap tile(int index, int width, int height, const OfdRect& rect, bool async, bool preview)
@@ -416,10 +466,12 @@ class OfdPagePrimitive final : public drawinglayer::primitive2d::BasePrimitive2D
     std::shared_ptr<OfdSource> mSource;
     int mIndex;
     basegfx::B2DRange mBounds;
+    bool mPrinting;
 
 public:
-    OfdPagePrimitive(std::shared_ptr<OfdSource> source, int index, basegfx::B2DRange bounds)
-        : mSource(std::move(source)), mIndex(index), mBounds(bounds)
+    OfdPagePrimitive(std::shared_ptr<OfdSource> source, int index, basegfx::B2DRange bounds,
+                     bool printing)
+        : mSource(std::move(source)), mIndex(index), mBounds(bounds), mPrinting(printing)
     {
     }
 
@@ -430,7 +482,8 @@ public:
         if (other.getPrimitive2DID() != OfdPagePrimitiveId)
             return false;
         const auto& page = static_cast<const OfdPagePrimitive&>(other);
-        return mSource == page.mSource && mIndex == page.mIndex && mBounds == page.mBounds;
+        return mSource == page.mSource && mIndex == page.mIndex && mBounds == page.mBounds
+               && mPrinting == page.mPrinting;
     }
 
     basegfx::B2DRange getB2DRange(const drawinglayer::geometry::ViewInformation2D&) const override
@@ -462,12 +515,22 @@ public:
         if (!std::isfinite(pixelWidth) || !std::isfinite(pixelHeight))
             return;
 
-        // Bound the work of headless consumers that request a whole page at once.
-        const double visibleWidth = pixelWidth * visible.getWidth() / mBounds.getWidth();
-        const double visibleHeight = pixelHeight * visible.getHeight() / mBounds.getHeight();
-        const double extentLimit = hasViewport ? 4096.0 : 512.0;
-        const double scale = std::min({1.0, extentLimit / std::max({1.0, visibleWidth, visibleHeight}),
-                                      131072.0 / std::max({1.0, pixelWidth, pixelHeight})});
+        double scale = std::min(1.0, 131072.0 / std::max({1.0, pixelWidth, pixelHeight}));
+        if (mPrinting)
+        {
+            // Bound the memory held by a recorded print page with unusually
+            // large paper or device DPI, even when rendering in tiles.
+            constexpr double maxPrintPixels = 64.0 * 1024 * 1024;
+            scale = std::min(scale, std::sqrt(maxPrintPixels
+                / (std::max(1.0, pixelWidth) * std::max(1.0, pixelHeight))));
+        }
+        else
+        {
+            const double visibleWidth = pixelWidth * visible.getWidth() / mBounds.getWidth();
+            const double visibleHeight = pixelHeight * visible.getHeight() / mBounds.getHeight();
+            const double extentLimit = hasViewport ? 4096.0 : 512.0;
+            scale = std::min(scale, extentLimit / std::max({1.0, visibleWidth, visibleHeight}));
+        }
         const int width = std::max(1, int(std::ceil(pixelWidth * scale)));
         const int height = std::max(1, int(std::ceil(pixelHeight * scale)));
         const double logicalX = mBounds.getWidth() / width;
@@ -476,7 +539,7 @@ public:
         const int firstY = int((visible.getMinY() - mBounds.getMinY()) / logicalY);
         const int endX = std::min(width, int(std::ceil((visible.getMaxX() - mBounds.getMinX()) / logicalX)));
         const int endY = std::min(height, int(std::ceil((visible.getMaxY() - mBounds.getMinY()) / logicalY)));
-        constexpr int size = OfdSource::TileSize;
+        const int size = mPrinting ? 1024 : OfdSource::TileSize;
         const auto paint = [&](Bitmap bitmap, double w, double h, double x, double y) {
             if (!bitmap.IsEmpty())
                 visitor.visit(new drawinglayer::primitive2d::BitmapPrimitive2D(
@@ -484,7 +547,7 @@ public:
                         w, h, mBounds.getMinX() + x, mBounds.getMinY() + y)));
         };
         // Thumbnail and off-screen consumers keep a bounded synchronous preview.
-        const bool async = hasViewport && std::max(pixelWidth, pixelHeight) > size;
+        const bool async = !mPrinting && hasViewport && std::max(pixelWidth, pixelHeight) > size;
         if (async)
         {
             const double factor = size / std::max(mBounds.getWidth(), mBounds.getHeight());
@@ -501,7 +564,8 @@ public:
         if (async)
             mSource->requestViewport(mIndex, width, height, regions);
         for (const auto& rect : regions)
-            paint(mSource->tile(mIndex, width, height, rect, async, false),
+            paint(mPrinting ? mSource->printTile(mIndex, width, height, rect)
+                            : mSource->tile(mIndex, width, height, rect, async, false),
                   rect.width * logicalX, rect.height * logicalY, rect.x * logicalX, rect.y * logicalY);
 
     }
@@ -512,18 +576,48 @@ class OfdPageObject final : public SdrRectObj
     std::shared_ptr<OfdSource> mSource;
     int mIndex;
 
+    void createPrimitive(drawinglayer::primitive2d::Primitive2DDecompositionVisitor& visitor,
+                         bool printing) const
+    {
+        const auto& bounds = GetSnapRect();
+        visitor.visit(new OfdPagePrimitive(mSource, mIndex,
+            basegfx::B2DRange(bounds.Left(), bounds.Top(),
+                              bounds.Left() + bounds.GetWidth(), bounds.Top() + bounds.GetHeight()),
+            printing));
+    }
+
+    class ObjectContact final : public sdr::contact::ViewObjectContactOfSdrObj
+    {
+    public:
+        using ViewObjectContactOfSdrObj::ViewObjectContactOfSdrObj;
+
+    private:
+        void createPrimitive2DSequence(
+            const sdr::contact::DisplayInfo& display,
+            drawinglayer::primitive2d::Primitive2DDecompositionVisitor& visitor) const override
+        {
+            if (GetObjectContact().isOutputToPrinter())
+                static_cast<const OfdPageObject&>(getSdrObject()).createPrimitive(visitor, true);
+            else
+                ViewObjectContactOfSdrObj::createPrimitive2DSequence(display, visitor);
+        }
+    };
+
     class Contact final : public sdr::contact::ViewContactOfSdrObj
     {
     public:
         explicit Contact(OfdPageObject& page) : ViewContactOfSdrObj(page) {}
+        sdr::contact::ViewObjectContact& CreateObjectSpecificViewObjectContact(
+            sdr::contact::ObjectContact& contact) override
+        {
+            return *new ObjectContact(contact, *this);
+        }
+
         void createViewIndependentPrimitive2DSequence(
             drawinglayer::primitive2d::Primitive2DDecompositionVisitor& visitor) const override
         {
             const auto& page = static_cast<const OfdPageObject&>(GetSdrObject());
-            const auto& bounds = page.GetSnapRect();
-            visitor.visit(new OfdPagePrimitive(page.mSource, page.mIndex,
-                basegfx::B2DRange(bounds.Left(), bounds.Top(),
-                                  bounds.Left() + bounds.GetWidth(), bounds.Top() + bounds.GetHeight())));
+            page.createPrimitive(visitor, false);
         }
     };
 
@@ -547,11 +641,30 @@ public:
 
     ~OfdPageObject() override { mSource->detach(this); }
 
+    Graphic printGraphic(sal_Int32 fallbackDpiX, sal_Int32 fallbackDpiY) const
+    {
+        return mSource->printGraphic(mIndex, fallbackDpiX, fallbackDpiY);
+    }
+
     rtl::Reference<SdrObject> CloneSdrObject(SdrModel& model) const override
     {
         return new OfdPageObject(model, *this);
     }
 };
+}
+
+bool sd::IsNativeOfdPage(const SdrPage& page)
+{
+    return page.GetObjCount() == 1 && dynamic_cast<const OfdPageObject*>(page.GetObj(0));
+}
+
+Graphic sd::CreateOfdPrintGraphic(const SdrPage& page, sal_Int32 fallbackDpiX,
+                                  sal_Int32 fallbackDpiY)
+{
+    if (page.GetObjCount() == 1)
+        if (const auto* object = dynamic_cast<const OfdPageObject*>(page.GetObj(0)))
+            return object->printGraphic(fallbackDpiX, fallbackDpiY);
+    return {};
 }
 
 bool sd::ImportOfd(SfxMedium& medium, SdDrawDocument& document)

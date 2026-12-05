@@ -25,6 +25,7 @@
 
 #include <drawdoc.hxx>
 #include <sdpage.hxx>
+#include <sdoffilter.hxx>
 #include <sdresid.hxx>
 #include <strings.hrc>
 #include <drawview.hxx>
@@ -406,7 +407,15 @@ namespace {
                 }
             }
         }
-        if (pFastSource != nullptr)
+        Graphic aOfdSource;
+#if defined(__linux__)
+        // The Linux print backend replays the recorded page into a PDF spool.
+        if (pMetaFile && !pFastSource && IsNativeOfdPage(rPage)
+            && rVisibleLayers.IsSet(rPage.GetObj(0)->GetLayer())
+            && rPrintableLayers.IsSet(rPage.GetObj(0)->GetLayer()))
+            aOfdSource = CreateOfdPrintGraphic(rPage, rPrinter.GetDPIX(), rPrinter.GetDPIY());
+#endif
+        if (pFastSource != nullptr || aOfdSource.getVectorGraphicData())
         {
             // Paint the page background and master page objects, but not the
             // page objects that the source PDF page replaces.
@@ -416,18 +425,29 @@ namespace {
                     &aRedirector);
 
             // Use the geometric extent, not Rectangle's inclusive size.
-            const tools::Rectangle& aGeometry = pFastSource->GetGeoRect();
-            const Size aSourceSize(aGeometry.Right() - aGeometry.Left(),
-                                   aGeometry.Bottom() - aGeometry.Top());
-            const tools::Rectangle aDestination(aGeometry.TopLeft(), aSourceSize);
-            pMetaFile->AddAction(new MetaPdfFastPageAction(
-                pFastSource->GetGraphic(), aDestination, aSourceSize));
-            SAL_INFO("pdffast", "native-print-fast page="
-                                    << rPage.GetPageNum() << " rect="
-                                    << aDestination.Left() << ','
-                                    << aDestination.Top() << ' '
-                                    << aDestination.GetWidth() << 'x'
-                                    << aDestination.GetHeight());
+            if (pFastSource)
+            {
+                const tools::Rectangle& aGeometry = pFastSource->GetGeoRect();
+                const Size aSourceSize(aGeometry.Right() - aGeometry.Left(),
+                                       aGeometry.Bottom() - aGeometry.Top());
+                const tools::Rectangle aDestination(aGeometry.TopLeft(), aSourceSize);
+                pMetaFile->AddAction(new MetaPdfFastPageAction(
+                    pFastSource->GetGraphic(), aDestination, aSourceSize));
+                SAL_INFO("pdffast", "native-print-fast page="
+                                        << rPage.GetPageNum() << " rect="
+                                        << aDestination.Left() << ','
+                                        << aDestination.Top() << ' '
+                                        << aDestination.GetWidth() << 'x'
+                                        << aDestination.GetHeight());
+            }
+            else
+            {
+                const Size aSize = rPage.GetSize();
+                const Point aOrigin = rPage.GetObj(0)->GetSnapRect().TopLeft();
+                pMetaFile->AddAction(new MetaPdfFastPageAction(
+                    aOfdSource, tools::Rectangle(aOrigin, aSize), aSize));
+                SAL_INFO("sd.ofd", "native vector print page=" << rPage.GetPageNum());
+            }
         }
         else
 #endif
@@ -816,7 +836,8 @@ namespace {
             const Point& rPageStringOffset,
             const DrawModeFlags nDrawMode,
             const Orientation eOrientation,
-            const sal_uInt16 nPaperTray)
+            const sal_uInt16 nPaperTray,
+            const Size& rPaperSize = {})
             : mePageKind(ePageKind),
               maMap(rMapMode),
               mbPrintMarkedOnly(bPrintMarkedOnly),
@@ -824,7 +845,8 @@ namespace {
               maPageStringOffset(rPageStringOffset),
               mnDrawMode(nDrawMode),
               meOrientation(eOrientation),
-              mnPaperTray(nPaperTray)
+              mnPaperTray(nPaperTray),
+              maPaperSize(rPaperSize)
         {
         }
 
@@ -842,6 +864,7 @@ namespace {
         DrawModeFlags GetDrawMode() const { return mnDrawMode; }
         Orientation GetOrientation() const { return meOrientation; }
         sal_uInt16 GetPaperTray() const { return mnPaperTray; }
+        const Size& GetPaperSize() const { return maPaperSize; }
 
     protected:
         const PageKind mePageKind;
@@ -852,6 +875,7 @@ namespace {
         const DrawModeFlags mnDrawMode;
         const Orientation meOrientation;
         const sal_uInt16 mnPaperTray;
+        const Size maPaperSize;
     };
 
     /** The RegularPrinterPage is used for printing one regular slide (no
@@ -869,9 +893,10 @@ namespace {
             const Point& rPageStringOffset,
             const DrawModeFlags nDrawMode,
             const Orientation eOrientation,
-            const sal_uInt16 nPaperTray)
+            const sal_uInt16 nPaperTray,
+            const Size& rPaperSize = {})
             : PrinterPage(ePageKind, rMapMode, bPrintMarkedOnly, rsPageString,
-                rPageStringOffset, nDrawMode, eOrientation, nPaperTray),
+                rPageStringOffset, nDrawMode, eOrientation, nPaperTray, rPaperSize),
               mnPageIndex(nPageIndex)
         {
         }
@@ -1649,12 +1674,20 @@ public:
     /** Return a sequence of properties that can be returned by the
         XRenderable::getRenderer() method.
     */
-    css::uno::Sequence<css::beans::PropertyValue> GetProperties () const
+    css::uno::Sequence<css::beans::PropertyValue> GetProperties(sal_Int32 nIndex) const
     {
+        awt::Size aPrintSize = maPrintSize;
+        if (nIndex >= 0 && static_cast<size_t>(nIndex) < maPrinterPages.size())
+        {
+            const Size& rPaperSize = maPrinterPages[nIndex]->GetPaperSize();
+            if (rPaperSize.Width() > 0 && rPaperSize.Height() > 0)
+                aPrintSize = awt::Size(rPaperSize.Width(), rPaperSize.Height());
+        }
+
         css::uno::Sequence<css::beans::PropertyValue> aProperties{
             comphelper::makePropertyValue(u"ExtraPrintUIOptions"_ustr,
                                           comphelper::containerToSequence(m_aUIProperties)),
-            comphelper::makePropertyValue(u"PageSize"_ustr, maPrintSize),
+            comphelper::makePropertyValue(u"PageSize"_ustr, aPrintSize),
             // FIXME: is this always true ?
             comphelper::makePropertyValue(u"PageIncludesNonprintableArea"_ustr, true)
         };
@@ -2573,6 +2606,12 @@ private:
             // scaled page to printable area
             if (ePageKind == PageKind::Standard)
             {
+                // In original-size mode a native OFD can use different paper
+                // sizes and orientations within one print job.
+                const bool bUseOfdPaper = bCutPage && IsNativeOfdPage(rPage);
+                const Size aPaperSize = bUseOfdPaper ? rPage.GetSize() : Size();
+                const Orientation eOrientation = bUseOfdPaper ? rPage.GetOrientation()
+                                                              : rInfo.meOrientation;
                 maPrinterPages.push_back(
                     std::make_shared<RegularPrinterPage>(
                             sal::static_int_cast<sal_uInt16>(nPageIndex),
@@ -2582,8 +2621,9 @@ private:
                             rInfo.msPageString,
                             aPageOffset,
                             rInfo.mnDrawMode,
-                            rInfo.meOrientation,
-                            nPaperBin));
+                            eOrientation,
+                            nPaperBin,
+                            aPaperSize));
             }
             else if (SdPage* pPage = GetFilteredPage(nPageIndex, PageKind::Notes))// Notes
             {
@@ -2779,12 +2819,12 @@ sal_Int32 SAL_CALL DocumentRenderer::getRendererCount (
 }
 
 Sequence<beans::PropertyValue> SAL_CALL DocumentRenderer::getRenderer (
-    sal_Int32,
+    sal_Int32 nRenderer,
     const css::uno::Any&,
     const css::uno::Sequence<css::beans::PropertyValue>& rOptions)
 {
     mpImpl->ProcessProperties(rOptions);
-    return mpImpl->GetProperties();
+    return mpImpl->GetProperties(nRenderer);
 }
 
 void SAL_CALL DocumentRenderer::render (

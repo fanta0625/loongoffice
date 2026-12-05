@@ -596,7 +596,6 @@ bool DrawDocShell::ConvertFrom( SfxMedium& rMedium )
             rMedium.GetItemSet().Put(SfxBoolItem(SID_LOCK_EDITDOC, true));
             rMedium.GetItemSet().Put(SfxBoolItem(SID_LOCK_SAVE, true));
             rMedium.GetItemSet().Put(SfxBoolItem(SID_LOCK_EXPORT, true));
-            rMedium.GetItemSet().Put(SfxBoolItem(SID_LOCK_PRINT, true));
             SetReadOnly();
         }
     }
