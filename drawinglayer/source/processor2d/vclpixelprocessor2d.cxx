@@ -23,6 +23,10 @@
 
 #include <sal/log.hxx>
 #include <vcl/outdev.hxx>
+#include <vcl/BitmapReadAccess.hxx>
+#include <vcl/BitmapWriteAccess.hxx>
+#include <vcl/alpha.hxx>
+#include <vcl/virdev.hxx>
 #include <vcl/hatch.hxx>
 #include <vcl/canvastools.hxx>
 #include <basegfx/polygon/b2dpolygontools.hxx>
@@ -31,6 +35,7 @@
 
 #include <drawinglayer/primitive2d/drawinglayer_primitivetypes2d.hxx>
 #include <drawinglayer/primitive2d/Tools.hxx>
+#include <drawinglayer/primitive2d/groupprimitive2d.hxx>
 #include <drawinglayer/primitive2d/textprimitive2d.hxx>
 #include <drawinglayer/primitive2d/PolygonHairlinePrimitive2D.hxx>
 #include <drawinglayer/primitive2d/PolygonStrokePrimitive2D.hxx>
@@ -60,6 +65,7 @@
 
 #include <officecfg/Office/Common.hxx>
 #include <vcl/gradient.hxx>
+#include <array>
 
 using namespace com::sun::star;
 
@@ -191,6 +197,9 @@ void VclPixelProcessor2D::processBasePrimitive2D(const primitive2d::BasePrimitiv
 {
     switch (rCandidate.getPrimitive2DID())
     {
+        case PRIMITIVE2D_ID_BLENDPRIMITIVE2D:
+            processBlendPrimitive2D(rCandidate);
+            break;
         case PRIMITIVE2D_ID_TEXTSIMPLEPORTIONPRIMITIVE2D:
         {
             processTextSimplePortionPrimitive2D(
@@ -375,6 +384,183 @@ void VclPixelProcessor2D::processBasePrimitive2D(const primitive2d::BasePrimitiv
             break;
         }
     }
+}
+
+namespace
+{
+using BlendColor = std::array<double, 3>;
+
+double blendLuminosity(const BlendColor& rColor)
+{
+    return .30 * rColor[0] + .59 * rColor[1] + .11 * rColor[2];
+}
+
+double blendSaturation(const BlendColor& rColor)
+{
+    const auto [lo, hi] = std::minmax_element(rColor.begin(), rColor.end());
+    return *hi - *lo;
+}
+
+BlendColor setBlendLuminosity(BlendColor aColor, double fLuminosity)
+{
+    const double fDelta = fLuminosity - blendLuminosity(aColor);
+    for (double& rChannel : aColor)
+        rChannel += fDelta;
+    const auto [lo, hi] = std::minmax_element(aColor.begin(), aColor.end());
+    const double fLow = *lo;
+    const double fHigh = *hi;
+    if (fLow < 0)
+        for (double& rChannel : aColor)
+            rChannel = fLuminosity + (rChannel - fLuminosity) * fLuminosity / (fLuminosity - fLow);
+    if (fHigh > 1)
+        for (double& rChannel : aColor)
+            rChannel = fLuminosity + (rChannel - fLuminosity) * (1 - fLuminosity) / (fHigh - fLuminosity);
+    return aColor;
+}
+
+BlendColor setBlendSaturation(BlendColor aColor, double fSaturation)
+{
+    const auto [lo, hi] = std::minmax_element(aColor.begin(), aColor.end());
+    const double fLow = *lo;
+    const double fRange = *hi - fLow;
+    if (fRange == 0)
+        return {};
+    for (double& rChannel : aColor)
+        rChannel = (rChannel - fLow) * fSaturation / fRange;
+    return aColor;
+}
+
+double hardLight(double b, double s)
+{
+    return s <= .5 ? 2 * b * s : 1 - 2 * (1 - b) * (1 - s);
+}
+
+double softLight(double b, double s)
+{
+    if (s <= .5)
+        return b - (1 - 2 * s) * b * (1 - b);
+    const double d = b <= .25 ? ((16 * b - 12) * b + 4) * b : std::sqrt(b);
+    return b + (2 * s - 1) * (d - b);
+}
+
+template <auto Mode>
+BlendColor blendChannels(const BlendColor& rBackdrop, const BlendColor& rSource)
+{
+    return { Mode(rBackdrop[0], rSource[0]), Mode(rBackdrop[1], rSource[1]),
+             Mode(rBackdrop[2], rSource[2]) };
+}
+
+using BlendFunction = BlendColor (*)(const BlendColor&, const BlendColor&);
+
+BlendFunction findBlendFunction(std::u16string_view aMode)
+{
+    static constexpr std::pair<std::u16string_view, BlendFunction> aFunctions[] = {
+        { u"Multiply", blendChannels<[](double b, double s) { return b * s; }> },
+        { u"Screen", blendChannels<[](double b, double s) { return b + s - b * s; }> },
+        { u"Overlay", blendChannels<[](double b, double s) { return hardLight(s, b); }> },
+        { u"Darken", blendChannels<[](double b, double s) { return std::min(b, s); }> },
+        { u"Lighten", blendChannels<[](double b, double s) { return std::max(b, s); }> },
+        { u"ColorDodge", blendChannels<[](double b, double s) {
+            return b == 0 ? 0 : s == 1 ? 1 : std::min(1.0, b / (1 - s)); }> },
+        { u"ColorBurn", blendChannels<[](double b, double s) {
+            return b == 1 ? 1 : s == 0 ? 0 : 1 - std::min(1.0, (1 - b) / s); }> },
+        { u"HardLight", blendChannels<hardLight> },
+        { u"SoftLight", blendChannels<softLight> },
+        { u"Difference", blendChannels<[](double b, double s) { return std::abs(b - s); }> },
+        { u"Exclusion", blendChannels<[](double b, double s) { return b + s - 2 * b * s; }> },
+        { u"Hue", [](const BlendColor& b, const BlendColor& s) {
+            return setBlendLuminosity(setBlendSaturation(s, blendSaturation(b)), blendLuminosity(b)); } },
+        { u"Saturation", [](const BlendColor& b, const BlendColor& s) {
+            return setBlendLuminosity(setBlendSaturation(b, blendSaturation(s)), blendLuminosity(b)); } },
+        { u"Color", [](const BlendColor& b, const BlendColor& s) {
+            return setBlendLuminosity(s, blendLuminosity(b)); } },
+        { u"Luminosity", [](const BlendColor& b, const BlendColor& s) {
+            return setBlendLuminosity(b, blendLuminosity(s)); } },
+    };
+    const auto pMode = std::find_if(std::begin(aFunctions), std::end(aFunctions),
+        [&](const auto& rEntry) { return rEntry.first == aMode; });
+    return pMode == std::end(aFunctions) ? nullptr : pMode->second;
+}
+}
+
+void VclPixelProcessor2D::processBlendPrimitive2D(const primitive2d::BasePrimitive2D& rCandidate)
+{
+    const auto& rBlend = static_cast<const primitive2d::BlendPrimitive2D&>(rCandidate);
+    const auto pBlend = findBlendFunction(rBlend.getMode());
+    if (!pBlend)
+    {
+        process(rBlend.getChildren());
+        return;
+    }
+
+    auto aRange = rBlend.getSource().getB2DRange(getViewInformation2D());
+    if (aRange.isEmpty())
+        return;
+    aRange.transform(maCurrentTransformation);
+    const Size aDeviceSize = mpOutputDevice->GetOutputSizePixel();
+    const double fLeft = std::max(0.0, std::floor(aRange.getMinX()) - 1);
+    const double fTop = std::max(0.0, std::floor(aRange.getMinY()) - 1);
+    const double fRight = std::min(double(aDeviceSize.Width()), std::ceil(aRange.getMaxX()) + 1);
+    const double fBottom = std::min(double(aDeviceSize.Height()), std::ceil(aRange.getMaxY()) + 1);
+    if (fRight <= fLeft || fBottom <= fTop)
+        return;
+    const Point aPosition(fLeft, fTop);
+    const Size aSize(fRight - fLeft, fBottom - fTop);
+    ScopedVclPtrInstance<VirtualDevice> pSource(DeviceFormat::WITH_ALPHA);
+    if (!pSource->SetOutputSizePixel(aSize, true, true))
+    {
+        process(rBlend.getChildren());
+        return;
+    }
+    auto aView = getViewInformation2D();
+    auto aTransformation = aView.getViewTransformation();
+    aTransformation.translate(-fLeft, -fTop);
+    aView.setViewTransformation(aTransformation);
+    {
+        VclPixelProcessor2D aSourceProcessor(aView, *pSource);
+        aSourceProcessor.maBColorModifierStack = maBColorModifierStack;
+        aSourceProcessor.process(rBlend.getSource());
+    }
+    const Bitmap aSource = pSource->GetBitmap(Point(), aSize);
+    const Bitmap aBackdrop = mpOutputDevice->GetBitmap(aPosition, aSize);
+    if (!aSource.HasAlpha() || aBackdrop.IsEmpty())
+    {
+        process(rBlend.getChildren());
+        return;
+    }
+    auto [aColor, aAlpha] = aSource.SplitIntoColorAndAlpha();
+    const auto aBackdropAlpha = aBackdrop.HasAlpha() ? aBackdrop.CreateAlphaMask() : AlphaMask();
+    {
+        BitmapScopedWriteAccess aWrite(aColor);
+        BitmapScopedReadAccess aBackRead(aBackdrop);
+        BitmapScopedReadAccess aAlphaRead(aAlpha);
+        BitmapScopedReadAccess aBackAlphaRead(aBackdropAlpha);
+        if (!aWrite || !aBackRead || !aAlphaRead || (aBackdrop.HasAlpha() && !aBackAlphaRead))
+        {
+            process(rBlend.getChildren());
+            return;
+        }
+        for (tools::Long y = 0; y < aSize.Height(); ++y)
+            for (tools::Long x = 0; x < aSize.Width(); ++x)
+            {
+                if (!aAlphaRead->GetPixelIndex(y, x))
+                    continue;
+                const auto aB = aBackRead->GetColor(y, x);
+                const auto aS = aWrite->GetColor(y, x);
+                const BlendColor b{ aB.GetRed() / 255.0, aB.GetGreen() / 255.0, aB.GetBlue() / 255.0 };
+                const BlendColor s{ aS.GetRed() / 255.0, aS.GetGreen() / 255.0, aS.GetBlue() / 255.0 };
+                const BlendColor aMixed = pBlend(b, s);
+                const double fAlpha = aBackAlphaRead ? aBackAlphaRead->GetPixelIndex(y, x) / 255.0 : 1;
+                // Source-over with this adjusted source reproduces the blend
+                // equation for both opaque and partially transparent backdrops.
+                const auto channel = [&](size_t i) {
+                    return static_cast<sal_uInt8>(std::lround(
+                        std::clamp(s[i] + fAlpha * (aMixed[i] - s[i]), 0.0, 1.0) * 255));
+                };
+                aWrite->SetPixel(y, x, BitmapColor(channel(0), channel(1), channel(2)));
+            }
+    }
+    mpOutputDevice->DrawBitmap(aPosition, Bitmap(aColor, aAlpha));
 }
 
 void VclPixelProcessor2D::processTextSimplePortionPrimitive2D(

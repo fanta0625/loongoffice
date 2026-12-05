@@ -89,6 +89,7 @@ class VclPixelProcessor2D final : public VclProcessor2D
     void
     processBorderLinePrimitive2D(const drawinglayer::primitive2d::BorderLinePrimitive2D& rBorder);
     void processInvertPrimitive2D(const primitive2d::BasePrimitive2D& rCandidate);
+    void processBlendPrimitive2D(const primitive2d::BasePrimitive2D& rCandidate);
     void processMetaFilePrimitive2D(const primitive2d::BasePrimitive2D& rCandidate);
     void processFillGradientPrimitive2D(const primitive2d::FillGradientPrimitive2D& rPrimitive);
     void processPatternFillPrimitive2D(const primitive2d::PatternFillPrimitive2D& rPrimitive);

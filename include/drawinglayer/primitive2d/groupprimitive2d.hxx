@@ -23,6 +23,7 @@
 
 #include <drawinglayer/primitive2d/baseprimitive2d.hxx>
 #include <drawinglayer/primitive2d/Primitive2DContainer.hxx>
+#include <rtl/ustring.hxx>
 
 // GroupPrimitive2D class
 
@@ -86,6 +87,21 @@ namespace drawinglayer::primitive2d
 
             // XAccounting
             virtual sal_Int64 estimateUsage() override final;
+        };
+
+        class DRAWINGLAYERCORE_DLLPUBLIC BlendPrimitive2D final : public GroupPrimitive2D
+        {
+            Primitive2DContainer maSource;
+            OUString maMode;
+
+        public:
+            BlendPrimitive2D(Primitive2DContainer&& rSource, Primitive2DContainer&& rFallback,
+                             OUString aMode);
+            const Primitive2DContainer& getSource() const { return maSource; }
+            const OUString& getMode() const { return maMode; }
+            basegfx::B2DRange getB2DRange(const geometry::ViewInformation2D& rView) const override;
+            bool operator==(const BasePrimitive2D& rPrimitive) const override;
+            sal_uInt32 getPrimitive2DID() const override;
         };
 } // end of namespace drawinglayer::primitive2d
 

@@ -31,6 +31,7 @@
 #include <drawinglayer/primitive2d/unifiedtransparenceprimitive2d.hxx>
 #include <drawinglayer/primitive2d/backgroundcolorprimitive2d.hxx>
 #include <drawinglayer/primitive2d/baseprimitive2d.hxx>
+#include <drawinglayer/primitive2d/groupprimitive2d.hxx>
 #include <drawinglayer/primitive2d/markerarrayprimitive2d.hxx>
 #include <drawinglayer/primitive2d/maskprimitive2d.hxx>
 #include <drawinglayer/primitive2d/modifiedcolorprimitive2d.hxx>
@@ -4499,6 +4500,46 @@ void CairoPixelProcessor2D::processBasePrimitive2D(const primitive2d::BasePrimit
 
     switch (rCandidate.getPrimitive2DID())
     {
+        case PRIMITIVE2D_ID_BLENDPRIMITIVE2D:
+        {
+            const auto& rBlend = static_cast<const primitive2d::BlendPrimitive2D&>(rCandidate);
+            static constexpr std::pair<std::u16string_view, cairo_operator_t> aModes[] = {
+                { u"Multiply", CAIRO_OPERATOR_MULTIPLY }, { u"Screen", CAIRO_OPERATOR_SCREEN },
+                { u"Overlay", CAIRO_OPERATOR_OVERLAY }, { u"Darken", CAIRO_OPERATOR_DARKEN },
+                { u"Lighten", CAIRO_OPERATOR_LIGHTEN }, { u"ColorDodge", CAIRO_OPERATOR_COLOR_DODGE },
+                { u"ColorBurn", CAIRO_OPERATOR_COLOR_BURN }, { u"HardLight", CAIRO_OPERATOR_HARD_LIGHT },
+                { u"SoftLight", CAIRO_OPERATOR_SOFT_LIGHT }, { u"Difference", CAIRO_OPERATOR_DIFFERENCE },
+                { u"Exclusion", CAIRO_OPERATOR_EXCLUSION }, { u"Hue", CAIRO_OPERATOR_HSL_HUE },
+                { u"Saturation", CAIRO_OPERATOR_HSL_SATURATION }, { u"Color", CAIRO_OPERATOR_HSL_COLOR },
+                { u"Luminosity", CAIRO_OPERATOR_HSL_LUMINOSITY }
+            };
+            const auto aMode = std::find_if(std::begin(aModes), std::end(aModes),
+                [&](const auto& rMode) { return rBlend.getMode() == rMode.first; });
+            if (aMode == std::end(aModes))
+            {
+                process(rBlend.getChildren());
+                break;
+            }
+            auto aRange = rBlend.getSource().getB2DRange(getViewInformation2D());
+            aRange.transform(getViewInformation2D().getObjectToViewTransformation());
+            aRange.intersect(getDiscreteViewRange(mpRT));
+            if (aRange.isEmpty())
+                break;
+            cairo_save(mpRT);
+            const double fX = std::floor(aRange.getMinX()) - 1;
+            const double fY = std::floor(aRange.getMinY()) - 1;
+            cairo_new_path(mpRT);
+            cairo_rectangle(mpRT, fX, fY, std::ceil(aRange.getMaxX()) + 1 - fX,
+                            std::ceil(aRange.getMaxY()) + 1 - fY);
+            cairo_clip(mpRT);
+            cairo_push_group_with_content(mpRT, CAIRO_CONTENT_COLOR_ALPHA);
+            process(rBlend.getSource());
+            cairo_pop_group_to_source(mpRT);
+            cairo_set_operator(mpRT, aMode->second);
+            cairo_paint(mpRT);
+            cairo_restore(mpRT);
+            break;
+        }
         // geometry that *has* to be processed
         case PRIMITIVE2D_ID_BITMAPPRIMITIVE2D:
         {

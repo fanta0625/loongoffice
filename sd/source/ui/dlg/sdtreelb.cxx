@@ -31,6 +31,11 @@
 #include <sfx2/viewfrm.hxx>
 
 #include <sdtreelb.hxx>
+#include <sdoffilter.hxx>
+#include <com/sun/star/beans/XPropertySet.hpp>
+#include <com/sun/star/document/XDocumentProperties.hpp>
+#include <boost/property_tree/json_parser.hpp>
+#include <sstream>
 #include <DrawDocShell.hxx>
 #include <drawdoc.hxx>
 #include <sdpage.hxx>
@@ -268,6 +273,10 @@ bool SdPageObjsTLV::IsEqualToDoc( const SdDrawDocument* pInDoc )
     if (!m_xTreeView->get_iter_first(*xEntry))
         xEntry.reset();
 
+    while (xEntry && m_xTreeView->get_id(*xEntry).startsWith("ofd-nav:"))
+        if (!m_xTreeView->iter_next_sibling(*xEntry))
+            xEntry.reset();
+
     // compare all pages including the objects
     sal_uInt16 nPage = 0;
     const sal_uInt16 nMaxPages = m_pDoc->GetPageCount();
@@ -326,6 +335,9 @@ IMPL_LINK(SdPageObjsTLV, KeyInputHdl, const KeyEvent&, rKEvt, bool)
         return false;
 
     const vcl::KeyCode& rKeyCode = rKEvt.GetKeyCode();
+
+    if (rKeyCode.GetCode() == KEY_DELETE && get_cursor_id().startsWith("ofd-nav:"))
+        return true;
 
     // tdf#167573 - Deleting an object using Navigator deletes the whole page
     if (rKeyCode.GetCode() == KEY_DELETE)
@@ -796,8 +808,10 @@ IMPL_LINK(SdPageObjsTLV, EditEntryAgain, void*, pTreeIter, void)
     m_xTreeView->start_editing(*xEntry);
 }
 
-IMPL_LINK_NOARG(SdPageObjsTLV, EditingEntryHdl, const weld::TreeIter&, bool)
+IMPL_LINK(SdPageObjsTLV, EditingEntryHdl, const weld::TreeIter&, rEntry, bool)
 {
+    if (m_xTreeView->get_id(rEntry).startsWith("ofd-nav:"))
+        return false;
     m_bEditing = true;
     return true;
 }
@@ -884,7 +898,7 @@ void SdPageObjsTLV::Select()
     if (m_bSelectionHandlerNavigates)
         m_aRowActivatedHdl.Call(*m_xTreeView);
 
-    if (!m_pNavigator)
+    if (!m_pNavigator || get_cursor_id().startsWith("ofd-nav:"))
     {
         m_xHelper.clear();
         return;
@@ -936,6 +950,9 @@ OUString SdPageObjsTLV::GetObjectName(
     if ( pObject )
     {
         aRet = pObject->GetName();
+        if (m_pNavigator && aRet.startsWith("OFD destination ")
+            && pObject->GetTitle().startsWith("OFD "))
+            return {};
 
         if (aRet.isEmpty())
             if (auto pOleObj = dynamic_cast<const SdrOle2Obj* >(pObject))
@@ -1293,6 +1310,89 @@ void SdPageObjsTLV::AddShapeList (
 /**
  * Fill TreeLB with pages and objects
  */
+bool SdPageObjsTLV::ActivateOfdNavigation(sd::DrawDocShell& rShell) const
+{
+    const auto id = get_cursor_id();
+    if (!id.startsWith("ofd-nav:"))
+        return false;
+    const auto index = id.copy(8).toInt32();
+    if (index > 0 && size_t(index) <= m_aOfdNavigationLinks.size())
+    {
+        const auto& link = m_aOfdNavigationLinks[index - 1];
+        if (!link.Target.isEmpty())
+            rShell.GotoBookmark(link.Target);
+        else if (!link.Uri.isEmpty())
+            rShell.OpenBookmark(link.Uri);
+    }
+    return true;
+}
+
+void SdPageObjsTLV::InsertOfdNavigation()
+{
+    m_aOfdNavigationLinks.clear();
+    if (!m_pNavigator || !m_pDoc->GetDocSh())
+        return;
+    const auto docProperties = m_pDoc->GetDocSh()->getDocProperties();
+    uno::Reference<beans::XPropertySet> properties(docProperties->getUserDefinedProperties(),
+                                                  uno::UNO_QUERY);
+    if (!properties || !properties->getPropertySetInfo()->hasPropertyByName(sd::OFD_NAVIGATION_PROPERTY))
+        return;
+    OUString json;
+    properties->getPropertyValue(sd::OFD_NAVIGATION_PROPERTY) >>= json;
+    if (json.isEmpty())
+        return;
+
+    boost::property_tree::ptree parsed;
+    try
+    {
+        std::istringstream input(OUStringToOString(json, RTL_TEXTENCODING_UTF8).getStr());
+        boost::property_tree::read_json(input, parsed);
+    }
+    catch (const boost::property_tree::json_parser_error&)
+    {
+        return;
+    }
+    const auto entries = parsed.get_child_optional("entries");
+    if (!entries)
+        return;
+    std::unique_ptr<weld::TreeIter> outline, bookmarks;
+    std::vector<std::unique_ptr<weld::TreeIter>> parents;
+    const auto category = [&](std::unique_ptr<weld::TreeIter>& row, const OUString& label) {
+        if (!row)
+        {
+            const OUString id(u"ofd-nav:0"_ustr);
+            row = m_xTreeView->make_iterator();
+            m_xTreeView->insert(nullptr, -1, &label, &id, nullptr, nullptr, false, row.get());
+        }
+    };
+    for (const auto& [key, entry] : *entries)
+    {
+        const bool bookmark = entry.get("bookmark", false);
+        const auto depth = entry.get<size_t>("depth", 0);
+        if (!bookmark && (depth > parents.size() || depth >= 64))
+            continue;
+        auto& root = bookmark ? bookmarks : outline;
+        category(root, bookmark ? SdResId(STR_NAVIGATOR_OFD_BOOKMARKS)
+                                : SdResId(STR_NAVIGATOR_OFD_OUTLINE));
+        auto row = m_xTreeView->make_iterator();
+        const auto title = OUString::fromUtf8(entry.get<std::string>("title", ""));
+        m_aOfdNavigationLinks.push_back({OUString::fromUtf8(entry.get<std::string>("target", "")),
+                                         OUString::fromUtf8(entry.get<std::string>("uri", ""))});
+        const OUString id = u"ofd-nav:"_ustr + OUString::number(m_aOfdNavigationLinks.size());
+        m_xTreeView->insert(bookmark || depth == 0 ? root.get() : parents[depth - 1].get(),
+                            -1, &title, &id, nullptr, nullptr, false, row.get());
+        if (!bookmark)
+        {
+            parents.resize(depth);
+            parents.push_back(std::move(row));
+        }
+    }
+    if (outline)
+        m_xTreeView->expand_row(*outline);
+    if (bookmarks)
+        m_xTreeView->expand_row(*bookmarks);
+}
+
 void SdPageObjsTLV::Fill(const SdDrawDocument* pInDoc, bool bAllPages, const OUString& rDocName)
 {
     // record collapsed page/slide name entries to reset after the tree is refilled
@@ -1315,7 +1415,9 @@ void SdPageObjsTLV::Fill(const SdDrawDocument* pInDoc, bool bAllPages, const OUS
     m_bShowAllPages = bAllPages;
     m_pMedium = nullptr;
 
-    // first insert all pages including objects
+    InsertOfdNavigation();
+
+    // insert all pages including objects
     sal_uInt16 nPage = 0;
     const sal_uInt16 nMaxPages = m_pDoc->GetPageCount();
 

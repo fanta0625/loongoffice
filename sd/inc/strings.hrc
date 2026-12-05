@@ -35,6 +35,8 @@
 #define STR_SLIDE_SORTER_MODE                           NC_("STR_SLIDE_SORTER_MODE", "Slide Sorter")
 #define STR_NORMAL_MODE                                 NC_("STR_NORMAL_MODE", "Normal")
 #define STR_SLIDE_MASTER_MODE                           NC_("STR_SLIDE_MASTER_MODE", "Master Slide")
+#define STR_NAVIGATOR_OFD_OUTLINE                       NC_("STR_NAVIGATOR_OFD_OUTLINE", "Document Outline")
+#define STR_NAVIGATOR_OFD_BOOKMARKS                     NC_("STR_NAVIGATOR_OFD_BOOKMARKS", "Bookmarks")
 #define STR_OUTLINE_MODE                                NC_("STR_OUTLINE_MODE", "Outline")
 #define STR_NOTES_MODE                                  NC_("STR_NOTES_MODE", "Notes")
 #define STR_NOTES_MASTER_MODE                           NC_("STR_NOTES_MASTER_MODE", "Master Notes")

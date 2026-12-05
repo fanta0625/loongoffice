@@ -49,9 +49,28 @@ struct OfdRect { int32_t x, y, width, height; };
 
 void moduleAnchor() {}
 
+const osl::Module& ofdModule()
+{
+    // GdkPixbuf registers types for the lifetime of the process. Keep its
+    // loader resident across OFD documents.
+    static osl::Module module;
+    static const bool loaded = [] {
+#if defined(_WIN32)
+        constexpr auto library = "libofd.dll";
+#else
+        constexpr auto library = SAL_MODULENAME_WITH_VERSION("ofd", "0");
+#endif
+        if (module.loadRelative(&moduleAnchor, library))
+            return true;
+        SAL_WARN("sd.ofd", "Unable to load " << library);
+        return false;
+    }();
+    (void)loaded;
+    return module;
+}
+
 class OfdSource
 {
-    osl::Module mModule;
     ofd_document* mDocument = nullptr;
     void (*mClose)(ofd_document*) = nullptr;
     int32_t (*mCount)(const ofd_document*) = nullptr;
@@ -127,7 +146,7 @@ class OfdSource
 
     template<typename Function> bool resolve(Function& function, const char* name)
     {
-        function = reinterpret_cast<Function>(mModule.getFunctionSymbol(name));
+        function = reinterpret_cast<Function>(ofdModule().getFunctionSymbol(name));
         return function != nullptr;
     }
 
@@ -155,16 +174,8 @@ public:
 
     bool open(const OUString& path)
     {
-#if defined(_WIN32)
-        constexpr auto library = "libofd.dll";
-#else
-        constexpr auto library = SAL_MODULENAME_WITH_VERSION("ofd", "0");
-#endif
-        if (!mModule.loadRelative(&moduleAnchor, library))
-        {
-            SAL_WARN("sd.ofd", "Unable to load " << library);
+        if (!ofdModule().is())
             return false;
-        }
         uint32_t (*version)() = nullptr;
         int32_t (*openFile)(const char*, ofd_document**) = nullptr;
         if (!resolve(version, "ofd_abi_version") || version() != 2

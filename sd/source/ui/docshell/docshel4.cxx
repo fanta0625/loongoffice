@@ -46,6 +46,17 @@
 #include <svtools/ctrltool.hxx>
 #include <comphelper/classids.hxx>
 #include <comphelper/scopeguard.hxx>
+#include <comphelper/base64.hxx>
+#include <com/sun/star/beans/XPropertyContainer.hpp>
+#include <com/sun/star/beans/XPropertySet.hpp>
+#include <com/sun/star/document/XDocumentProperties.hpp>
+#include <tools/stream.hxx>
+#include <config_features.h>
+#if HAVE_FEATURE_AVMEDIA
+#include <avmedia/mediawindow.hxx>
+#include <avmedia/mediaplayer.hxx>
+#include <avmedia/mediaitem.hxx>
+#endif
 #include <sot/formats.hxx>
 #include <sfx2/viewfrm.hxx>
 #include <vcl/syswin.hxx>
@@ -87,6 +98,8 @@
 #include <o3tl/string_view.hxx>
 
 #include <Window.hxx>
+#include <algorithm>
+#include <cmath>
 #include <svl/intitem.hxx>
 #include <DrawController.hxx>
 #include <ResourceId.hxx>
@@ -569,6 +582,11 @@ bool DrawDocShell::ConvertFrom( SfxMedium& rMedium )
         mpDoc->StopWorkStartupDelay();
         bRet = SdCGMFilter( rMedium, *this ).Import();
     }
+    else if (aFilterName == "draw_ofd_edit")
+    {
+        mpDoc->StopWorkStartupDelay();
+        bRet = sd::ImportOfdForEditing(rMedium, *mpDoc);
+    }
     else if (aFilterName == "draw_ofd_import")
     {
         mpDoc->StopWorkStartupDelay();
@@ -845,6 +863,8 @@ SfxStyleSheetBasePool* DrawDocShell::GetStyleSheetPool()
 
 void DrawDocShell::GotoBookmark(std::u16string_view rBookmark)
 {
+    if (o3tl::starts_with(rBookmark, u"OFD action ") && ExecuteOfdAction(rBookmark))
+        return;
     auto pDrawViewShell = dynamic_cast<DrawViewShell *>( mpViewShell );
     if (!pDrawViewShell)
         return;
@@ -984,12 +1004,62 @@ void DrawDocShell::GotoBookmark(std::u16string_view rBookmark)
             pDrawViewShell->GetView()->UnmarkAll();
             if (pObj != nullptr)
             {
-                // show and select object
-                if (vcl::Window* pWindow = pDrawViewShell->GetActiveWindow())
-                    pDrawViewShell->MakeVisible(pObj->GetSnapRect(), *pWindow);
-                pDrawViewShell->GetView()->MarkObj(
-                    pObj,
-                    pDrawViewShell->GetView()->GetSdrPageView());
+                auto* pWindow = pDrawViewShell->GetActiveWindow();
+                const auto& rTitle = pObj->GetTitle();
+                const auto& rBounds = pObj->GetSnapRect();
+                const bool bOfdDestination
+                    = pWindow && pObj->GetName().startsWith("OFD destination ");
+                if (bOfdDestination && rTitle == "OFD Fit")
+                {
+                    pDrawViewShell->SetZoomRect(tools::Rectangle(Point(), pPage->GetSize()));
+                }
+                else if (bOfdDestination && (rTitle == "OFD FitH" || rTitle == "OFD FitV"))
+                {
+                    const bool bFitWidth = rTitle == "OFD FitH";
+                    const auto aPageSize = pPage->GetSize();
+                    const auto aWindowSize = pWindow->PixelToLogic(pWindow->GetOutputSizePixel());
+                    const auto nPageLength = bFitWidth ? aPageSize.Width() : aPageSize.Height();
+                    const auto nWindowLength = bFitWidth ? aWindowSize.Width() : aWindowSize.Height();
+                    if (nPageLength > 0 && nWindowLength > 0)
+                    {
+                        const auto nZoom = std::lround(double(pWindow->GetZoom()) * nWindowLength
+                                                      / nPageLength);
+                        pDrawViewShell->SetZoom(std::clamp<tools::Long>(
+                            nZoom, pWindow->GetMinZoom(), pWindow->GetMaxZoom()));
+                    }
+                    const auto aVisible = pWindow->PixelToLogic(pWindow->GetOutputSizePixel());
+                    const Point aPageOffset(
+                        bFitWidth ? (aPageSize.Width() - aVisible.Width()) / 2 : rBounds.Left(),
+                        bFitWidth ? rBounds.Top() : (aPageSize.Height() - aVisible.Height()) / 2);
+                    pDrawViewShell->SetWinViewPos(pWindow->GetViewOrigin() + aPageOffset);
+                }
+                else if (bOfdDestination && rTitle == "OFD FitR")
+                {
+                    pDrawViewShell->SetZoomRect(rBounds);
+                }
+                else if (bOfdDestination && rTitle.startsWith("OFD XYZ "))
+                {
+                    sal_Int32 nToken = 8;
+                    const auto nFlags = rTitle.getToken(0, ' ', nToken).toInt32();
+                    const double fZoom = nToken >= 0 ? rTitle.copy(nToken).toDouble() : 0;
+                    if ((nFlags & 4) && fZoom > 0 && fZoom <= 1000000)
+                        pDrawViewShell->SetZoom(std::clamp<tools::Long>(
+                            std::lround(fZoom * 100), pWindow->GetMinZoom(), pWindow->GetMaxZoom()));
+                    auto aPosition = pWindow->GetWinViewPos();
+                    const auto aVisible = pWindow->PixelToLogic(Point());
+                    if (nFlags & 1)
+                        aPosition.AdjustX(rBounds.Left() - aVisible.X());
+                    if (nFlags & 2)
+                        aPosition.AdjustY(rBounds.Top() - aVisible.Y());
+                    pDrawViewShell->SetWinViewPos(aPosition);
+                }
+                else
+                {
+                    if (pWindow)
+                        pDrawViewShell->MakeVisible(rBounds, *pWindow);
+                    pDrawViewShell->GetView()->MarkObj(
+                        pObj, pDrawViewShell->GetView()->GetSdrPageView());
+                }
             }
         }
     }
@@ -1104,6 +1174,110 @@ OutputDevice* DrawDocShell::GetDocumentRefDev()
 
 /** executes the SID_OPENDOC slot to let the framework open a document
     with the given URL and this document as a referer */
+bool DrawDocShell::ExecuteOfdAction(std::u16string_view name)
+{
+    auto* view = GetViewShell();
+    if (!view || !view->GetViewFrame())
+        return false;
+    try
+    {
+        Reference<beans::XPropertySet> properties(getDocProperties()->getUserDefinedProperties(),
+                                                   UNO_QUERY);
+        const OUString property = u"LoongOffice "_ustr + name;
+        if (!properties || !properties->getPropertySetInfo()->hasPropertyByName(property))
+            return false;
+        OUString descriptor;
+        properties->getPropertyValue(property) >>= descriptor;
+        sal_Int32 index = 0;
+        const auto type = descriptor.getToken(0, '\n', index).toInt32();
+        const auto extension = descriptor.getToken(0, '\n', index);
+        const auto operation = descriptor.getToken(0, '\n', index);
+        const auto volume = descriptor.getToken(0, '\n', index).toInt32();
+        const bool repeat = descriptor.getToken(0, '\n', index) == "1";
+        const auto resource = descriptor.getToken(0, '\n', index);
+        if (type < 1 || type > 3 || !resource.startsWith("LoongOffice OFD resource ")
+            || extension.getLength() > 12)
+            return false;
+        for (auto ch : std::u16string_view(extension))
+            if (!(ch >= 'a' && ch <= 'z') && !(ch >= 'A' && ch <= 'Z')
+                && !(ch >= '0' && ch <= '9'))
+                return false;
+
+        auto file = maOfdActionFiles.find(resource);
+        if (file == maOfdActionFiles.end())
+        {
+            OUString encoded;
+            properties->getPropertyValue(resource) >>= encoded;
+            if (encoded.isEmpty())
+                return false;
+            Sequence<sal_Int8> bytes;
+            comphelper::Base64::decode(bytes, encoded);
+            const OUString suffix = extension.isEmpty() ? OUString() : u"."_ustr + extension;
+            auto temp = std::make_unique<utl::TempFileNamed>(u"ofd-resource", true, suffix);
+            temp->EnableKillingFile(true);
+            auto* stream = temp->GetStream(StreamMode::WRITE);
+            if (!stream || stream->WriteBytes(bytes.getConstArray(), bytes.getLength())
+                               != size_t(bytes.getLength()))
+                return false;
+            temp->CloseStream();
+            file = maOfdActionFiles.emplace(resource, std::move(temp)).first;
+        }
+        const auto url = file->second->GetURL();
+        if (type == 1)
+        {
+            SfxStringItem fileName(SID_FILE_NAME, url);
+            SfxStringItem target(SID_TARGETNAME, operation == "NewWindow" ? u"_blank"_ustr
+                                                                          : u"_default"_ustr);
+            view->GetViewFrame()->GetDispatcher()->ExecuteList(
+                SID_OPENDOC, SfxCallMode::SYNCHRON, { &fileName, &target });
+        }
+#if HAVE_FEATURE_AVMEDIA
+        else if (type == 2)
+        {
+            auto& player = maOfdPlayers[resource];
+            if (!player.is())
+                player = avmedia::MediaWindow::createPlayer(url, u""_ustr);
+            if (!player.is())
+                return false;
+            player->stop();
+            player->setMediaTime(0);
+            player->setPlaybackLoop(repeat);
+            player->setMute(volume <= 0);
+            player->setVolumeDB(static_cast<sal_Int16>(
+                std::lround(20 * std::log10(std::clamp(volume, 1, 100) / 100.0))));
+            player->start();
+        }
+        else if (operation.isEmpty() || operation.equalsIgnoreAsciiCase("Play"))
+        {
+            auto* frame = view->GetViewFrame();
+            const auto id = avmedia::MediaPlayer::GetChildWindowId();
+            if (!frame->HasChildWindow(id))
+                frame->ToggleChildWindow(id);
+            if (auto* player = avmedia::getMediaFloater())
+            {
+                player->controlPlayback(url, avmedia::MediaState::Stop);
+                player->setURL(url, u""_ustr, true);
+            }
+        }
+        else if (auto* player = avmedia::getMediaFloater())
+        {
+            if (operation.equalsIgnoreAsciiCase("Pause"))
+                player->controlPlayback(url, avmedia::MediaState::Pause);
+            else if (operation.equalsIgnoreAsciiCase("Stop"))
+                player->controlPlayback(url, avmedia::MediaState::Stop);
+            else if (operation.equalsIgnoreAsciiCase("Resume"))
+                player->controlPlayback(url, avmedia::MediaState::Play);
+        }
+#endif
+        return true;
+    }
+    catch (const uno::Exception&)
+    {
+        SAL_WARN("sd.ofd", "Unable to run embedded OFD action");
+        return false;
+    }
+}
+
 void DrawDocShell::OpenBookmark( const OUString& rBookmarkURL )
 {
     SfxStringItem   aStrItem( SID_FILE_NAME, rBookmarkURL );

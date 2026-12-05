@@ -4,10 +4,14 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 #pragma once
 
+#include <rtl/ustring.hxx>
+
 class SfxMedium;
 class SdDrawDocument;
 
 namespace sd
 {
 bool ImportOfd(SfxMedium& medium, SdDrawDocument& document);
+inline constexpr OUStringLiteral OFD_NAVIGATION_PROPERTY = u"LoongOffice OFD Navigation";
+bool ImportOfdForEditing(SfxMedium& medium, SdDrawDocument& document);
 }

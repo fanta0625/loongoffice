@@ -37,6 +37,7 @@ public:
 };
 
 class MediaWindow;
+enum class MediaState;
 
 class AVMEDIA_DLLPUBLIC MediaFloater final : public SfxDockingWindow
 {
@@ -47,6 +48,7 @@ public:
     virtual void            dispose() override;
 
     void                    setURL( const OUString& rURL, const OUString& rReferer, bool bPlayImmediately );
+    bool                    controlPlayback( const OUString& rURL, MediaState eState );
 
     void                    dispatchCurrentURL();
 

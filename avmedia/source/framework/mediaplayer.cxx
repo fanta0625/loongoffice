@@ -125,6 +125,19 @@ void MediaFloater::setURL( const OUString& rURL, const OUString& rReferer, bool 
 }
 
 
+bool MediaFloater::controlPlayback( const OUString& rURL, MediaState eState )
+{
+    if (!mpMediaWindow || !mpMediaWindow->isValid() || mpMediaWindow->getURL() != rURL)
+        return false;
+
+    MediaItem aItem;
+    aItem.setState(eState);
+    if (eState == MediaState::Stop)
+        aItem.setTime(0);
+    mpMediaWindow->executeMediaItem(aItem);
+    return true;
+}
+
 void MediaFloater::dispatchCurrentURL()
 {
     SfxDispatcher* pDispatcher = GetBindings().GetDispatcher();

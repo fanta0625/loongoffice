@@ -19,9 +19,12 @@
 
 #include <sdr/contact/viewcontactofgroup.hxx>
 #include <svx/svdogrp.hxx>
+#include <svx/svddef.hxx>
 #include <svx/sdr/contact/viewobjectcontact.hxx>
 #include <sdr/contact/viewobjectcontactofgroup.hxx>
 #include <drawinglayer/primitive2d/sdrdecompositiontools2d.hxx>
+#include <drawinglayer/primitive2d/groupprimitive2d.hxx>
+#include <editeng/xmlcnitm.hxx>
 #include <tools/debug.hxx>
 #include <vcl/canvastools.hxx>
 
@@ -47,9 +50,32 @@ namespace sdr::contact
         {
         }
 
+        OUString ViewContactOfGroup::getBlendMode() const
+        {
+            if (GetObjectCount() != 2)
+                return {};
+            const auto* pFallback = GetSdrObjGroup().GetSubList()->GetObj(1);
+            const auto& rAttributes = pFallback->GetMergedItem(SDRATTR_XMLATTRIBUTES);
+            for (sal_uInt16 i = 0; i < rAttributes.GetAttrCount(); ++i)
+                if (rAttributes.GetAttrLName(i) == "ofd-blend-mode"
+                    && rAttributes.GetAttrNamespace(i) == "urn:loongoffice:ofd:1.0")
+                    return rAttributes.GetAttrValue(i);
+            return {};
+        }
+
         void ViewContactOfGroup::createViewIndependentPrimitive2DSequence(drawinglayer::primitive2d::Primitive2DDecompositionVisitor& rVisitor) const
         {
             const sal_uInt32 nObjectCount(GetObjectCount());
+            if (auto aMode = getBlendMode(); !aMode.isEmpty())
+            {
+                using namespace drawinglayer::primitive2d;
+                Primitive2DContainer aSource, aFallback;
+                GetViewContact(0).getViewIndependentPrimitive2DContainer(aSource);
+                GetViewContact(1).getViewIndependentPrimitive2DContainer(aFallback);
+                rVisitor.visit(Primitive2DReference(new BlendPrimitive2D(
+                    std::move(aSource), std::move(aFallback), std::move(aMode))));
+                return;
+            }
 
             if(nObjectCount)
             {

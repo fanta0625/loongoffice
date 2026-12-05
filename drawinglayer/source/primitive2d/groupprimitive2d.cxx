@@ -19,6 +19,7 @@
 
 #include <drawinglayer/primitive2d/groupprimitive2d.hxx>
 #include <drawinglayer/primitive2d/drawinglayer_primitivetypes2d.hxx>
+#include <basegfx/range/b2drange.hxx>
 
 
 using namespace com::sun::star;
@@ -68,6 +69,35 @@ namespace drawinglayer::primitive2d
         sal_uInt32 GroupPrimitive2D::getPrimitive2DID() const
         {
             return PRIMITIVE2D_ID_GROUPPRIMITIVE2D;
+        }
+
+        BlendPrimitive2D::BlendPrimitive2D(Primitive2DContainer&& rSource,
+                                           Primitive2DContainer&& rFallback, OUString aMode)
+            : GroupPrimitive2D(std::move(rFallback))
+            , maSource(std::move(rSource))
+            , maMode(std::move(aMode))
+        {
+        }
+
+        bool BlendPrimitive2D::operator==(const BasePrimitive2D& rPrimitive) const
+        {
+            if (!GroupPrimitive2D::operator==(rPrimitive))
+                return false;
+            const auto& rOther = static_cast<const BlendPrimitive2D&>(rPrimitive);
+            return maMode == rOther.maMode && maSource == rOther.maSource;
+        }
+
+        basegfx::B2DRange BlendPrimitive2D::getB2DRange(
+            const geometry::ViewInformation2D& rView) const
+        {
+            auto aRange = maSource.getB2DRange(rView);
+            aRange.expand(getChildren().getB2DRange(rView));
+            return aRange;
+        }
+
+        sal_uInt32 BlendPrimitive2D::getPrimitive2DID() const
+        {
+            return PRIMITIVE2D_ID_BLENDPRIMITIVE2D;
         }
 
 } // end of namespace

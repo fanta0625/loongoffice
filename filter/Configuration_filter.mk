@@ -591,6 +591,7 @@ $(eval $(call filter_Configuration_add_filters,fcfg_langpack,fcfg_draw_filters.x
 	draw_StarOffice_XML_Draw_Template \
 	draw_pdf_Export \
 	draw_ofd_import \
+	draw_ofd_edit \
 	draw8 \
 	draw8_template \
 	WordPerfectGraphics \

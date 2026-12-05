@@ -77,6 +77,9 @@ private:
     std::unique_ptr<::svt::AcceleratorExecute> m_xAccel;
     SdNavigatorWin* m_pNavigator;
     const SdDrawDocument* m_pDoc;
+    struct OfdNavigationLink { OUString Target, Uri; };
+    std::vector<OfdNavigationLink> m_aOfdNavigationLinks;
+    void InsertOfdNavigation();
     SdDrawDocument* m_pBookmarkDoc;
     SfxMedium* m_pMedium;
     SfxMedium* m_pOwnMedium;
@@ -169,6 +172,7 @@ public:
 
     SD_DLLPUBLIC SdPageObjsTLV(std::unique_ptr<weld::TreeView> xTreeview);
     SD_DLLPUBLIC ~SdPageObjsTLV();
+    bool ActivateOfdNavigation(sd::DrawDocShell& rShell) const;
 
     void hide()
     {

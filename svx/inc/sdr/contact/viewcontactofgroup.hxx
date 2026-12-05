@@ -32,6 +32,7 @@ namespace sdr::contact
             // basic constructor, used from SdrObject.
             explicit ViewContactOfGroup(SdrObjGroup& rGroup);
             virtual ~ViewContactOfGroup() override;
+            OUString getBlendMode() const;
 
         private:
             // Create an Object-Specific ViewObjectContact, set ViewContact and

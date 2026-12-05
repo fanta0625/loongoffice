@@ -19,6 +19,8 @@
 
 
 #include <sdr/contact/viewobjectcontactofgroup.hxx>
+#include <sdr/contact/viewcontactofgroup.hxx>
+#include <drawinglayer/primitive2d/groupprimitive2d.hxx>
 #include <svx/sdr/contact/displayinfo.hxx>
 #include <svx/sdr/contact/objectcontact.hxx>
 #include <svx/sdr/contact/viewcontact.hxx>
@@ -60,8 +62,20 @@ namespace sdr::contact
                     rDisplayInfo.ClearGhostedDrawMode();
                 }
 
-                // visit object hierarchy
-                getPrimitive2DSequenceSubHierarchy(rDisplayInfo, primitiveSequence);
+                auto& rGroup = static_cast<ViewContactOfGroup&>(GetViewContact());
+                if (auto aMode = rGroup.getBlendMode(); !aMode.isEmpty())
+                {
+                    using namespace drawinglayer::primitive2d;
+                    Primitive2DContainer aSource, aFallback;
+                    rGroup.getPrimitive2DSequenceHierarchyOfIndex(0, rDisplayInfo,
+                                                                  GetObjectContact(), aSource);
+                    rGroup.getPrimitive2DSequenceHierarchyOfIndex(1, rDisplayInfo,
+                                                                  GetObjectContact(), aFallback);
+                    primitiveSequence.push_back(Primitive2DReference(new BlendPrimitive2D(
+                        std::move(aSource), std::move(aFallback), std::move(aMode))));
+                }
+                else
+                    getPrimitive2DSequenceSubHierarchy(rDisplayInfo, primitiveSequence);
 
                 if(bDoGhostedDisplaying)
                 {

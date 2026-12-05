@@ -1,0 +1,4 @@
+{
+    global: lo_ofd_edit_*;
+    local: *;
+};

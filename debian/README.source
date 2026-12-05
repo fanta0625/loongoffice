@@ -201,3 +201,9 @@ The package builds the pinned ofd-engine sources in vendor/ofd-engine and
 installs libofd.so.0 in the program directory. Opt in to native reading for .ofd files by setting LOONGOFFICE_NATIVE_OFD=1 for an office process.
 
     LOONGOFFICE_NATIVE_OFD=1 /opt/loongoffice/program/soffice sample.ofd
+
+The editable OFD import filter uses LoongOffice's private libloongofdedit.so.0.
+Debian packaging builds it from the pinned source using the patch in
+sd/source/filter/ofd and installs it beside libofd.so.0.
+
+    /opt/loongoffice/program/soffice --headless --infilter=draw_ofd_edit --convert-to odg sample.ofd

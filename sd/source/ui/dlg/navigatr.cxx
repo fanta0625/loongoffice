@@ -354,6 +354,8 @@ IMPL_LINK_NOARG(SdNavigatorWin, ClickObjectHdl, weld::TreeView&, bool)
                 sd::DrawDocShell* pDocShell = pInfo->mpDocShell;
                 if (!pDocShell)
                     return false;
+                if (mxTlbObjects->ActivateOfdNavigation(*pDocShell))
+                    return true;
                 sd::ViewShell* pViewShell = pDocShell->GetViewShell();
                 if (!pViewShell)
                     return false;
