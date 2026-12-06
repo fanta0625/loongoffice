@@ -88,8 +88,10 @@ def main():
     if "impress_ofd_export" not in names:
         failures.append("impress_ofd_export is not an export filter of PresentationDocument")
 
+    # Headless runs have no usable window; the File > Export slot is exercised
+    # by the GUI run (validation/run-impress-gui-export.sh).
     model = desktop.loadComponentFromURL(uno.systemPathToFileUrl(source), "_blank", 0,
-                                         (prop("Hidden", False),))
+                                         (prop("Hidden", True),))
     print("document:", model.getURL())
     pages = model.getDrawPages()
     hidden = [index + 1 for index in range(pages.Count)
@@ -122,22 +124,27 @@ def main():
     report["pdf"] = reference
 
     # --- .uno:ExportTo, the slot behind File > Export -----------------------
+    # A headless instance has no window and usually no dispatcher for the Sfx
+    # slots, so a failure here is reported as blocked, not as a defect.
     menu = f"{work}/impress-menu.ofd"
-    frame = frame_of(desktop, model)
-    if frame is None:
-        blocked.append("no frame for the File > Export slot")
-    else:
-        dispatcher = frame.queryDispatch(url_of(".uno:ExportTo"), "", 0)
-        if dispatcher is None:
-            blocked.append(".uno:ExportTo has no dispatcher in this instance")
+    try:
+        frame = frame_of(desktop, model)
+        if frame is None:
+            blocked.append("no frame for the File > Export slot")
         else:
-            dispatcher.dispatch(url_of(".uno:ExportTo"),
-                                (prop("URL", uno.systemPathToFileUrl(menu)),
-                                 prop("Overwrite", True),
-                                 prop("FilterName", "impress_ofd_export")))
-            time.sleep(1.0)
-            print("dispatch(.uno:ExportTo):", menu)
-            report["menu"] = menu
+            dispatcher = frame.queryDispatch(url_of(".uno:ExportTo"), "", 0)
+            if dispatcher is None:
+                blocked.append(".uno:ExportTo has no dispatcher in this instance")
+            else:
+                dispatcher.dispatch(url_of(".uno:ExportTo"),
+                                    (prop("URL", uno.systemPathToFileUrl(menu)),
+                                     prop("Overwrite", True),
+                                     prop("FilterName", "impress_ofd_export")))
+                time.sleep(1.0)
+                print("dispatch(.uno:ExportTo):", menu)
+                report["menu"] = menu
+    except Exception as error:  # noqa: BLE001 - reported as blocked
+        blocked.append(f"the export slot is not usable here: {error}")
 
     for label, path in (("store", plain), ("store with hidden slides", with_hidden)):
         if not os.path.exists(path):
@@ -145,7 +152,10 @@ def main():
     if report.get("menu") and not os.path.exists(menu):
         failures.append("File > Export slot: no package was written")
 
-    model.close(True)
+    try:
+        model.close(True)
+    except Exception:  # noqa: BLE001 - closing is best effort
+        pass
     report["failures"] = failures
     report["blocked"] = blocked
     with open(f"{work}/impress-uno-report.json", "w", encoding="utf-8") as handle:

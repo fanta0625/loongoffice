@@ -193,6 +193,21 @@ validation/run-writer-ofd-export.sh /tmp/writer-mixed.odt /tmp/writer-accept
 # Draw 阅读会话导出与按需编辑会话导出（10 页齐全、编辑内容保留、第 9 页空心字仍为轮廓）
 validation/run-ofd-uno-acceptance.sh /tmp/uno "/path/10页.ofd" /tmp/writer-mixed.odt
 
+# Impress 端到端：命令行导出 + storeToURL（含 ExportHiddenSlides）+ 原生 PDF 参考，
+# 逐页比对页数、页序（SLIDE-<n> 标记）、PhysicalBox 与渲染差异；样本含三个母版、
+# 页面级背景、隐藏页、逐页不同纸张尺寸、文字/矢量/渐变/图片，备注页必须不出现
+validation/run-impress-ofd-acceptance.sh /tmp/impress-accept
+# 同一份 UNO 侧入口（过滤器列表、storeToURL、.uno:ExportTo）单独运行
+validation/make-impress-sample.py <uno-port> /tmp/sample.odp
+validation/impress-ofd-acceptance.py <uno-port> /tmp /tmp/sample.odp
+validation/check-impress-ofd.py /tmp/sample.ofd /tmp/sample.pdf /tmp/check \
+    --manifest /tmp/sample.odp.json
+
+# Impress 真实菜单验收：本轮构建 + 独立用户配置 + Xvfb 交互会话（VCL 后端 gen），
+# 用 xdotool 点击「文件 → 导出」，在对话框的文件类型里输入 ofd 选中
+# 「OFD - Open Fixed-layout Document (LoongOffice)」并保存，逐步截图
+validation/run-impress-gui-export.sh /tmp/impress-accept/sample.odp /tmp/impress-gui 97
+
 # 独立阅读器（ofdrw）读取与渲染
 validation/ofdcheck/run.sh inspect /tmp/accept/cli/in.ofd
 validation/ofdcheck/run.sh text    /tmp/accept/cli/in.ofd 4

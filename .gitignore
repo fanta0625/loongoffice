@@ -203,3 +203,4 @@ gdbtrace.log
 
 # Java Language Server / Eclipse build output
 /qadevOOo/bin/
+.acceptance-images/
