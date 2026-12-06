@@ -213,6 +213,9 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     OUString aTargetURL;
     uno::Reference<io::XOutputStream> xOutStream;
     uno::Reference<task::XStatusIndicator> xStatusIndicator;
+    // A presentation keeps hidden slides in the page sequence; like the PDF
+    // export they stay out of the output unless the caller asks for them.
+    bool bExportHiddenSlides = false;
     for (const auto& rValue : rDescriptor)
     {
         if (rValue.Name == "FileName" || rValue.Name == "URL")
@@ -221,6 +224,8 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
             rValue.Value >>= xOutStream;
         else if (rValue.Name == "StatusIndicator")
             rValue.Value >>= xStatusIndicator;
+        else if (rValue.Name == "ExportHiddenSlides")
+            rValue.Value >>= bExportHiddenSlides;
     }
     if (aTargetURL.isEmpty() && !xOutStream.is())
         return fail(u"arguments"_ustr, 0, u"No target file was given for the OFD export"_ustr);
@@ -260,6 +265,12 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
         // pages, so every page of the pagination is exported.  Writer reads the
         // PDF export option name.
         comphelper::makePropertyValue(u"IsSkipEmptyPages"_ustr, false),
+        // Every page of a fixed-layout document keeps its own paper size, which
+        // is what the page reports as its PhysicalBox.
+        comphelper::makePropertyValue(u"PerPageSize"_ustr, true),
+        // Presentations draw hidden slides only when this option is set; the
+        // exporter also uses it to select the pages of the output.
+        comphelper::makePropertyValue(u"ExportHiddenSlides"_ustr, bExportHiddenSlides),
     };
     uno::Sequence<beans::PropertyValue> aRenderOptions
         = comphelper::containerToSequence(aRenderOptionsVector);
@@ -305,6 +316,9 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     });
 
     sal_Int32 nMappedPages = 0;
+    // Pages of the output, which can be fewer than the renderers: hidden slides
+    // and, on request, empty pages are not part of the package.
+    sal_Int32 nExportedPages = 0;
     for (sal_Int32 nPage = 0; nPage < nPageCount; ++nPage)
     {
         if (mbCancelled)
@@ -326,13 +340,24 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
             return fail(u"page-geometry"_ustr, nPage + 1, errorText(rError));
         }
         awt::Size aPageSize;
+        // A module can mark a page as excluded from a normal export (a hidden
+        // slide of a presentation).  Modules that do not report the property
+        // have no such pages.
+        bool bExcluded = false;
         for (const auto& rProperty : aRenderer)
         {
             if (rProperty.Name == "PageSize")
-            {
                 rProperty.Value >>= aPageSize;
-                break;
-            }
+            else if (rProperty.Name == "IsExcluded")
+                rProperty.Value >>= bExcluded;
+        }
+        if (bExcluded && !bExportHiddenSlides)
+        {
+            debugLog(u"ofd-export: page "_ustr + OUString::number(nPage + 1) + u"/"_ustr
+                     + OUString::number(nPageCount) + u" is hidden and not exported"_ustr);
+            if (xStatusIndicator.is())
+                xStatusIndicator->setValue(nPage + 1);
+            continue;
         }
         if (aPageSize.Width <= 0 || aPageSize.Height <= 0)
             return fail(u"page-geometry"_ustr, nPage + 1,
@@ -384,14 +409,16 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
                 bPageOpen = false;
                 aPackage.endPage();
             });
-            MetaFileMapper aMapper(aPackage, nPage, nWidthMM, nHeightMM);
+            MetaFileMapper aMapper(aPackage, nExportedPages, nWidthMM, nHeightMM);
             nObjects = aMapper.map(aMetaFile);
             bPageOpen = false;
             aPackage.endPage();
         }
         ++nMappedPages;
+        ++nExportedPages;
         debugLog(u"ofd-export: page "_ustr + OUString::number(nPage + 1) + u"/"_ustr
-                 + OUString::number(nPageCount) + u" "_ustr
+                 + OUString::number(nPageCount) + u" -> "_ustr
+                 + OUString::number(nExportedPages) + u", "_ustr
                  + OUString::number(sal_Int32(std::lround(nWidthMM * 100.0)))
                  + u" x "_ustr
                  + OUString::number(sal_Int32(std::lround(nHeightMM * 100.0)))
@@ -406,6 +433,12 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     if (mbCancelled)
         return fail(u"cancel"_ustr, nMappedPages,
                     u"The export was cancelled after the last page was mapped"_ustr);
+
+    // A document whose every page was skipped has no package to write; an OFD
+    // without pages would be rejected by readers.
+    if (nExportedPages == 0)
+        return fail(u"page-count"_ustr, 0,
+                    u"Every page of the document was skipped, there is nothing to export"_ustr);
 
     aPackage.setCreator(u"LoongOffice"_ustr);
 

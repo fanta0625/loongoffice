@@ -1,6 +1,6 @@
 # 原生 OFD 导出
 
-本文说明 LoongOffice 的 OFD 导出链路：分页接口、绘制操作到 OFD 图元的映射、包写入与交付语义、已知限制和验证入口。Draw 与 Writer 已接入，分页与写入部分与模块无关；Impress、Calc 与字体嵌入留待后续阶段。
+本文说明 LoongOffice 的 OFD 导出链路：分页接口、绘制操作到 OFD 图元的映射、包写入与交付语义、已知限制和验证入口。Draw、Writer 与 Impress 已接入，分页与写入部分与模块无关；Calc 与字体嵌入留待后续阶段。
 
 ## 入口
 
@@ -8,6 +8,7 @@
 |---|---|---|
 | Draw 导出（GUI 文件 → 导出、命令行） | `draw_ofd_export` | `filter/source/ofd/ofdexport.cxx`，服务 `com.sun.star.document.OFDFilter` |
 | Writer 导出（GUI 文件 → 导出、命令行） | `writer_ofd_export` | 同上；文档服务 `com.sun.star.text.TextDocument` |
+| Impress 导出（GUI 文件 → 导出、命令行） | `impress_ofd_export` | 同上；文档服务 `com.sun.star.presentation.PresentationDocument` |
 | 绘制操作映射 | — | `filter/source/ofd/metafilemapper.cxx` |
 | 包写入（OFD.xml、文档/页面 XML、资源） | — | `filter/source/ofd/ofdpackage.cxx`，接口 `include/filter/ofd/OfdPackage.hxx` |
 | 预览页物化 | — | `sd::OfdFastDocument::PrepareForExport()`（`sd/source/filter/ofd/sdofdedit.cxx`） |
@@ -18,8 +19,9 @@
 |---|---|---|
 | `draw_ofd_export.xcu` | `draw_ofd_export` | `com.sun.star.drawing.DrawingDocument` |
 | `writer_ofd_export.xcu` | `writer_ofd_export` | `com.sun.star.text.TextDocument` |
+| `impress_ofd_export.xcu` | `impress_ofd_export` | `com.sun.star.presentation.PresentationDocument` |
 
-两者的注册属性相同：
+三者的注册属性相同：
 
 - Type：`ofd_NativeReading`（与 OFD 类型关联，扩展名 `.ofd`，不新增类型以免影响类型探测）
 - Flags：`EXPORT ALIEN 3RDPARTYFILTER`（`3RDPARTYFILTER` 即 `SfxFilterFlags::STARONEFILTER`，`SfxObjectShell::SaveTo_Impl` 因此走 `ExportTo` 调用本过滤器）
@@ -29,11 +31,12 @@
 命令行：
 
 ```sh
-soffice --headless --convert-to 'ofd:draw_ofd_export'   --outdir out doc.odg
-soffice --headless --convert-to 'ofd:writer_ofd_export' --outdir out doc.odt
+soffice --headless --convert-to 'ofd:draw_ofd_export'    --outdir out doc.odg
+soffice --headless --convert-to 'ofd:writer_ofd_export'  --outdir out doc.odt
+soffice --headless --convert-to 'ofd:impress_ofd_export' --outdir out doc.odp
 ```
 
-GUI：对应模块的「文件 → 导出」列表里出现上面 UIName 的条目。`validation/check-export-filters.py` 会把 `DrawingDocument` 的导出过滤器打印出来用于核对；Writer 的同一列表由 `validation/ofd-uno-acceptance.py` 打印（`FilterFactory` 的 `EXPORT` 项即导出对话框的数据来源）。
+GUI：对应模块的「文件 → 导出」列表里出现上面 UIName 的条目。`validation/check-export-filters.py` 会把 `DrawingDocument` 的导出过滤器打印出来用于核对；Writer 与 Impress 的同一列表由 `validation/ofd-uno-acceptance.py` 打印（`FilterFactory` 的 `EXPORT` 项即导出对话框的数据来源）。
 
 ## 分页与绘制操作
 
@@ -52,8 +55,22 @@ GUI：对应模块的「文件 → 导出」列表里出现上面 UIName 的条�
 | `MaterializeDeferredPages` | `true` | sd 的 OFD 阅读会话只持有预览页，导出前需物化（`OfdFastDocument::PrepareForExport()`） |
 | `IsFirstPage` / `IsLastPage` | 逐页设置 | 与 PDF 导出相同：Writer 在第一页准备文档、在最后一页释放临时视图状态 |
 | `IsSkipEmptyPages` | `false` | Writer 会为左右页样式插入空白页，跳过会改变页序；这与 PDF 导出的默认值一致 |
+| `PerPageSize` | `true` | 让 sd 的 `getRenderer()` 报告**该页自身**的纸张尺寸（OFD 的 `PhysicalBox`）。sd 默认报告整份文档的打印区域（`VisArea(MSOLE_DOCPRINT)`），PDF 导出一直用这个值作页面尺寸，改成逐页会改变既有 PDF 输出（`testPdfFastUnchangedPageExport` 的 tagged/untagged 像素对比会失败），所以逐页尺寸必须显式请求 |
+| `ExportHiddenSlides` | 由 FilterData 决定 | 演示文稿的隐藏页是否绘制（`render()` 默认跳过 `IsExcluded` 的页） |
 
-因此任何实现了 `XRenderable` 的模块都能复用这条链路（Impress/Calc 后续接入只需注册各自的过滤器条目）。
+因此任何实现了 `XRenderable` 的模块都能复用这条链路（Impress 接入只需注册过滤器条目，见下节）。
+
+### FilterData 选项
+
+| 选项 | 默认 | 作用 |
+|---|---|---|
+| `ExportHiddenSlides` | `false` | 演示文稿的隐藏幻灯片（`SdPage::IsExcluded()`）是否进入输出。默认与 Impress 的 PDF 导出一致：隐藏页**不渲染也不写出**，页序因此从可见页重排。设为 `true` 时隐藏页按原位置输出，并把同名渲染选项传给 `render()`。 |
+
+跳过的页不占位：输出页码始终从 1 连续编号（实际写出的页）。全部页都被跳过时导出以 `page-count` 阶段失败，不产生空包。没有内容的页（例如只有背景）仍然会写出：OFD 是固定版式格式，页面的存在就是文档结构的一部分，这与 PDF 导出的 `IsSkipEmptyPages=true` 默认值不同。
+
+### Impress 的分页器属性
+
+sd 的 `getRenderer()` 除了 `PageSize` 还报告 `IsExcluded`（该页是否为隐藏幻灯片，`getRendererCount()` 的页数包含隐藏页）。过滤器只对同时报告 `IsExcluded` 与 `ExportHiddenSlides` 的模块做跳页，其他模块没有这个属性，行为不变。sd 的 `render()` 收到 `ExportHiddenSlides = true` 时才会绘制隐藏页（PDF 导出把同一决定放在 `PDFExtOutDevData::GetIsExportHiddenSlides()` 里）。
 
 ## 映射规则
 
@@ -139,6 +156,8 @@ Doc_0/Res/image_N.png
   - `PUSH`/`POP` 按记录顺序整体恢复映射状态；记录的 `PushFlags` 只决定 VCL 恢复哪些项，这里一律全部恢复。
 - 没有首选尺寸或首选单位是像素/相对的组走栅格化，并记录 `transparency-group` 降级。
 - Writer 的页眉页脚、分页、空白页与横竖混排来自 `getRenderer()` 的 `PageSize` 和 `IsFirstPage`/`IsLastPage`/`IsSkipEmptyPages` 选项，与 PDF 导出一致；Writer 专有的对象（表单域、批注、链接）仍只输出静态外观。
+- Impress 的母版与页面背景由 `render()` 的页面重绘给出（与 PDF 导出同一路径），因此效果与本地打印/PDF 一致；演示文稿专有的对象（动画、切换效果、交互、链接、演讲者备注）只输出静态外观或完全不输出。
+- **备注页不进入 OFD 输出。** 过滤器始终以 `ExportNotesPages = false` 调用渲染器，页序是普通幻灯片序列（隐藏页按上一节的规则处理）；需要备注页时应另外接入。
 - 渐变填充、阴影、纹理填充、图案遮罩、`ARC/PIE/CHORD` 走局部栅格化（矢量性丢失，但范围受限）。
 - 虚线由 VCL 记录为逐段折线，导出后是多个描边段而非 `DashPattern`。
 - 填充规则按非零环绕输出（OFD 默认），显式的 even-odd 空心形状可能表现为实心。

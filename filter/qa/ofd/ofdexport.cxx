@@ -11,6 +11,8 @@
 
 #include "ofdexport.hxx"
 
+#include "zipreader.hxx"
+
 #include <com/sun/star/awt/Size.hpp>
 #include <com/sun/star/awt/XDevice.hpp>
 #include <com/sun/star/awt/XGraphics.hpp>
@@ -38,6 +40,7 @@
 #include <cppunit/extensions/HelperMacros.h>
 #include <cppunit/plugin/TestPlugIn.h>
 
+#include <algorithm>
 #include <functional>
 #include <string>
 #include <vector>
@@ -140,6 +143,14 @@ public:
 
     std::function<void()> maOnRender;
     sal_Int32 mnRenderCalls = 0;
+    /// Pages the document declares as excluded (a hidden slide), 0 based.
+    std::vector<sal_Int32> maExcludedPages;
+    /// Pages that draw nothing at all (an empty page), 0 based.
+    std::vector<sal_Int32> maEmptyPages;
+    /// Renderer indices that were rendered, in the order of the calls.
+    std::vector<sal_Int32> maRenderedPages;
+    /// Value of the ExportHiddenSlides option of the last render call.
+    bool mbExportHiddenSlides = false;
 
     sal_Int32 SAL_CALL getRendererCount(const uno::Any&,
                                         const uno::Sequence<beans::PropertyValue>&) override
@@ -148,19 +159,29 @@ public:
     }
 
     uno::Sequence<beans::PropertyValue> SAL_CALL
-    getRenderer(sal_Int32, const uno::Any&,
+    getRenderer(sal_Int32 nIndex, const uno::Any&,
                 const uno::Sequence<beans::PropertyValue>&) override
     {
-        return { comphelper::makePropertyValue(u"PageSize"_ustr, awt::Size(21000, 29700)) };
+        // Reporting the property for every page keeps the shape of the answer
+        // the same as in sd, which always knows whether a page is hidden.
+        const bool bExcluded = std::find(maExcludedPages.begin(), maExcludedPages.end(), nIndex)
+                               != maExcludedPages.end();
+        return { comphelper::makePropertyValue(u"PageSize"_ustr, awt::Size(21000, 29700)),
+                 comphelper::makePropertyValue(u"IsExcluded"_ustr, bExcluded) };
     }
 
     void SAL_CALL render(sal_Int32 nIndex, const uno::Any&,
                          const uno::Sequence<beans::PropertyValue>& rOptions) override
     {
         ++mnRenderCalls;
+        maRenderedPages.push_back(nIndex);
+        for (const auto& rOption : rOptions)
+            if (rOption.Name == "ExportHiddenSlides")
+                rOption.Value >>= mbExportHiddenSlides;
         // Draw part of the page before anything can go wrong, so that a failed
         // page already holds recorded drawing operations.
-        draw(rOptions, nIndex);
+        if (std::find(maEmptyPages.begin(), maEmptyPages.end(), nIndex) == maEmptyPages.end())
+            draw(rOptions, nIndex);
         if (nIndex + 1 == mnCancelPage && maOnRender)
             maOnRender();
         if (nIndex + 1 == mnFailPage)
@@ -223,6 +244,9 @@ public:
     void testPackageFailureDeliversNothingToStream();
     void testCancelDeliversNothingToStream();
     void testDeliveryFailureKeepsExistingTarget();
+    void testHiddenPageIsSkippedByDefault();
+    void testHiddenPageExportedOnRequest();
+    void testAllPagesHiddenCreatesNoTarget();
 
     CPPUNIT_TEST_SUITE(ExportFilterTest);
     CPPUNIT_TEST(testRenderFailureKeepsExistingTarget);
@@ -238,6 +262,9 @@ public:
     CPPUNIT_TEST(testPackageFailureDeliversNothingToStream);
     CPPUNIT_TEST(testCancelDeliversNothingToStream);
     CPPUNIT_TEST(testDeliveryFailureKeepsExistingTarget);
+    CPPUNIT_TEST(testHiddenPageIsSkippedByDefault);
+    CPPUNIT_TEST(testHiddenPageExportedOnRequest);
+    CPPUNIT_TEST(testAllPagesHiddenCreatesNoTarget);
     CPPUNIT_TEST_SUITE_END();
 
 private:
@@ -535,6 +562,78 @@ void ExportFilterTest::testDeliveryFailureKeepsExistingTarget()
     CPPUNIT_ASSERT_EQUAL(u"delivery"_ustr, xFilter->getFailureStage());
     CPPUNIT_ASSERT(xFilter->getFailureMessage().indexOf(u"missing"_ustr) != -1);
     CPPUNIT_ASSERT(readFileBytes(aURL).empty());
+}
+
+void ExportFilterTest::testHiddenPageIsSkippedByDefault()
+{
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+    const OUString aURL = aTarget.GetURL();
+
+    // Three renderers, the second one is a hidden slide.
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(3, -1, -1));
+    xDocument->maExcludedPages = { 1 };
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    CPPUNIT_ASSERT(xFilter->filter(descriptor(aURL)));
+    // The hidden page is not even rendered.
+    CPPUNIT_ASSERT(xDocument->maRenderedPages == std::vector<sal_Int32>({ 0, 2 }));
+    CPPUNIT_ASSERT(!xDocument->mbExportHiddenSlides);
+
+    std::string aZip;
+    CPPUNIT_ASSERT(ofdtest::readAll(aURL, aZip));
+    std::string aContent;
+    // Two pages: the third renderer becomes the second page of the package.
+    CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "Doc_0/Pages/Page_1/Content.xml", aContent));
+    CPPUNIT_ASSERT(!ofdtest::readEntry(aZip, "Doc_0/Pages/Page_2/Content.xml", aContent));
+}
+
+void ExportFilterTest::testHiddenPageExportedOnRequest()
+{
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(3, -1, -1));
+    xDocument->maExcludedPages = { 1 };
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    std::vector<beans::PropertyValue> aDescriptor{
+        comphelper::makePropertyValue(u"FileName"_ustr, aTarget.GetURL()),
+        comphelper::makePropertyValue(u"ExportHiddenSlides"_ustr, true),
+    };
+    CPPUNIT_ASSERT(xFilter->filter(comphelper::containerToSequence(aDescriptor)));
+    // Every page is rendered, in the order of the document.
+    CPPUNIT_ASSERT(xDocument->maRenderedPages == std::vector<sal_Int32>({ 0, 1, 2 }));
+    // The renderer is told to draw the hidden page as well.
+    CPPUNIT_ASSERT(xDocument->mbExportHiddenSlides);
+
+    std::string aZip;
+    CPPUNIT_ASSERT(ofdtest::readAll(aTarget.GetURL(), aZip));
+    std::string aContent;
+    CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "Doc_0/Pages/Page_2/Content.xml", aContent));
+    CPPUNIT_ASSERT(!ofdtest::readEntry(aZip, "Doc_0/Pages/Page_3/Content.xml", aContent));
+}
+
+void ExportFilterTest::testAllPagesHiddenCreatesNoTarget()
+{
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+    const OUString aURL = aTarget.GetURL();
+    CPPUNIT_ASSERT_EQUAL(osl::File::E_None, osl::File::remove(aURL));
+
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(2, -1, -1));
+    xDocument->maExcludedPages = { 0, 1 };
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    // A package without pages would not be a valid OFD, so the export fails and
+    // writes nothing instead of an unreadable document.
+    CPPUNIT_ASSERT(!xFilter->filter(descriptor(aURL)));
+    CPPUNIT_ASSERT_EQUAL(u"page-count"_ustr, xFilter->getFailureStage());
+    CPPUNIT_ASSERT(readFileBytes(aURL).empty());
+    CPPUNIT_ASSERT(xDocument->maRenderedPages.empty());
 }
 
 CPPUNIT_TEST_SUITE_REGISTRATION(ExportFilterTest);

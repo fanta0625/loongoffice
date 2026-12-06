@@ -648,6 +648,7 @@ $(eval $(call filter_Configuration_add_filters,fcfg_langpack,fcfg_impress_filter
 	StarOffice_XML__Impress_ \
 	impress_StarOffice_XML_Impress_Template \
 	impress_pdf_Export \
+	impress_ofd_export \
 	impress8 \
 	impress8_template \
 	impress8_draw \

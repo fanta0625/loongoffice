@@ -3142,10 +3142,16 @@ uno::Sequence< beans::PropertyValue > SAL_CALL SdXImpressDocument::getRenderer( 
     prepareDeferredPagesForExport(*mpDoc, rxOptions);
 
     bool bExportNotesPages = false;
+    // The PDF export has always used the print area of the whole document as
+    // the page size, so a fixed-layout exporter that writes one sheet per page
+    // at the page's own size (OFD) has to ask for the per page size explicitly.
+    bool bPerPageSize = false;
     for( const auto& rOption : rxOptions )
     {
         if ( rOption.Name == "ExportNotesPages" )
             rOption.Value >>= bExportNotesPages;
+        else if ( rOption.Name == "PerPageSize" )
+            rOption.Value >>= bPerPageSize;
     }
     uno::Sequence< beans::PropertyValue > aRenderer;
     if (mpDocShell)
@@ -3158,20 +3164,30 @@ uno::Sequence< beans::PropertyValue > SAL_CALL SdXImpressDocument::getRenderer( 
         }
         else
         {
-            // Paper sizes can differ per page, so report the size of the page
-            // that is actually exported.
+            // Paper sizes can differ per page; the exporter decides whether it
+            // wants the size of the page or the print area of the document.
             const sal_Int32 nPageCount = mpDoc->GetSdPageCount( PageKind::Standard );
             if( nRenderer >= 0 && nRenderer < nPageCount )
             {
                 const SdPage* pPage = mpDoc->GetSdPage( sal::static_int_cast<sal_uInt16>( nRenderer ), PageKind::Standard );
-                const Size aSize = pPage->GetSize();
-                aPageSize = awt::Size( aSize.Width(), aSize.Height() );
+                if( bPerPageSize )
+                {
+                    const Size aSize = pPage->GetSize();
+                    aPageSize = awt::Size( aSize.Width(), aSize.Height() );
+                }
+                else
+                {
+                    const ::tools::Rectangle aVisArea( mpDocShell->GetVisArea( embed::Aspects::MSOLE_DOCPRINT ) );
+                    aPageSize = awt::Size( aVisArea.GetWidth(), aVisArea.GetHeight() );
+                }
+                // A hidden slide is part of the page sequence but is not drawn by
+                // render() unless the export asks for it.  Exporters that would
+                // otherwise write a blank page (OFD) can skip it beforehand.
+                return { comphelper::makePropertyValue(u"PageSize"_ustr, aPageSize),
+                         comphelper::makePropertyValue(u"IsExcluded"_ustr, pPage->IsExcluded()) };
             }
-            else
-            {
-                const ::tools::Rectangle aVisArea( mpDocShell->GetVisArea( embed::Aspects::MSOLE_DOCPRINT ) );
-                aPageSize = awt::Size( aVisArea.GetWidth(), aVisArea.GetHeight() );
-            }
+            const ::tools::Rectangle aVisArea( mpDocShell->GetVisArea( embed::Aspects::MSOLE_DOCPRINT ) );
+            aPageSize = awt::Size( aVisArea.GetWidth(), aVisArea.GetHeight() );
         }
         aRenderer = { comphelper::makePropertyValue(u"PageSize"_ustr, aPageSize) };
     }
@@ -3561,6 +3577,9 @@ void SAL_CALL SdXImpressDocument::render( sal_Int32 nRenderer, const uno::Any& r
     const sal_Int32                 nPageNumber = nRenderer + 1;
     PageKind                        ePageKind = PageKind::Standard;
     bool                        bExportNotesPages = false;
+    // A presentation draws hidden slides only when the exporter asks for them.
+    // The PDF export carries the same decision in its PDFExtOutDevData.
+    bool                        bExportHiddenSlides = false;
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
     bool bPdfFastRequireNativeTags = false;
 #endif
@@ -3575,6 +3594,8 @@ void SAL_CALL SdXImpressDocument::render( sal_Int32 nRenderer, const uno::Any& r
             if ( bExportNotesPages )
                 ePageKind = PageKind::Notes;
         }
+        else if ( rOption.Name == "ExportHiddenSlides" )
+            rOption.Value >>= bExportHiddenSlides;
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
         else if (rOption.Name == "PdfFastRequireNativeTags")
             rOption.Value >>= bPdfFastRequireNativeTags;
@@ -3593,6 +3614,7 @@ void SAL_CALL SdXImpressDocument::render( sal_Int32 nRenderer, const uno::Any& r
     vcl::PDFExtOutDevData* pPDFExtOutDevData = dynamic_cast<vcl::PDFExtOutDevData* >( pOut->GetExtOutDevData() );
 
     if ( mpDoc->GetSdPage(static_cast<sal_Int16>(nPageNumber)-1, PageKind::Standard)->IsExcluded() &&
+        !bExportHiddenSlides &&
         !(pPDFExtOutDevData && pPDFExtOutDevData->GetIsExportHiddenSlides()) )
         return;
 

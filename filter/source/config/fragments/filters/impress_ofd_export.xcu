@@ -1,0 +1,13 @@
+<!-- This file is subject to the Mozilla Public License, v. 2.0. -->
+    <node oor:name="impress_ofd_export" oor:op="replace">
+        <prop oor:name="Flags"><value>EXPORT ALIEN 3RDPARTYFILTER</value></prop>
+        <prop oor:name="FilterService"><value>com.sun.star.document.OFDFilter</value></prop>
+        <prop oor:name="UserData"><value></value></prop>
+        <prop oor:name="UIName">
+            <value xml:lang="x-default">OFD - Open Fixed-layout Document (LoongOffice)</value>
+        </prop>
+        <prop oor:name="FileFormatVersion"><value>0</value></prop>
+        <prop oor:name="Type"><value>ofd_NativeReading</value></prop>
+        <prop oor:name="TemplateName"/>
+        <prop oor:name="DocumentService"><value>com.sun.star.presentation.PresentationDocument</value></prop>
+    </node>

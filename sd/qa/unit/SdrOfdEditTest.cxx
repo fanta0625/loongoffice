@@ -209,7 +209,9 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testExportMaterializesDeferredPages)
     uno::Any aSelection;
     aSelection <<= mxComponent;
     const uno::Sequence<beans::PropertyValue> aOptions{
-        comphelper::makePropertyValue(u"MaterializeDeferredPages"_ustr, true)
+        comphelper::makePropertyValue(u"MaterializeDeferredPages"_ustr, true),
+        // Exporters write one sheet per page at the page's own size.
+        comphelper::makePropertyValue(u"PerPageSize"_ustr, true)
     };
     CPPUNIT_ASSERT_EQUAL(sal_Int32(count), xRenderable->getRendererCount(aSelection, aOptions));
     CPPUNIT_ASSERT_EQUAL(sal_uInt16(0), controller->GetPendingPageCount());
@@ -224,6 +226,27 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testExportMaterializesDeferredPages)
                 rValue.Value >>= aSize;
         CPPUNIT_ASSERT_EQUAL(sal_Int32(page->GetSize().Width()), aSize.Width);
         CPPUNIT_ASSERT_EQUAL(sal_Int32(page->GetSize().Height()), aSize.Height);
+    }
+    // Without the request every page reports the print area of the document,
+    // which is what the PDF export has always used as its page size.  Changing
+    // that would change existing PDF output, so the per page size stays opt-in.
+    const uno::Sequence<beans::PropertyValue> aDefaultOptions{
+        comphelper::makePropertyValue(u"MaterializeDeferredPages"_ustr, true)
+    };
+    awt::Size aDocumentSize;
+    for (sal_Int32 index = 0; index < count; ++index)
+    {
+        awt::Size aSize;
+        for (const auto& rValue : xRenderable->getRenderer(index, aSelection, aDefaultOptions))
+            if (rValue.Name == "PageSize")
+                rValue.Value >>= aSize;
+        if (index == 0)
+            aDocumentSize = aSize;
+        else
+        {
+            CPPUNIT_ASSERT_EQUAL(aDocumentSize.Width, aSize.Width);
+            CPPUNIT_ASSERT_EQUAL(aDocumentSize.Height, aSize.Height);
+        }
     }
     // Exporting does not count as saving the document.
     CPPUNIT_ASSERT(!shell->IsModified());
