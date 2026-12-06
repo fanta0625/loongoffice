@@ -24,7 +24,11 @@ import zlib
 import uno
 from com.sun.star.awt import Point, Size
 from com.sun.star.beans import PropertyValue
-from com.sun.star.drawing import FillStyle, LineStyle
+
+# Numeric values of com.sun.star.drawing.FillStyle / LineStyle: the enums are
+# only importable once the office is up.
+FILL_NONE, FILL_SOLID, FILL_GRADIENT = 0, 1, 2
+LINE_NONE, LINE_SOLID = 0, 1
 
 # 16:9 slides, one A4 portrait slide and one small square slide.
 SIZES = [
@@ -52,12 +56,23 @@ def prop(name, value):
     return item
 
 
-def connect(port):
+def connect(port, timeout=90.0):
+    """Connects, retrying while the office is still finishing its startup."""
+    import time
+
     local = uno.getComponentContext()
     resolver = local.ServiceManager.createInstanceWithContext(
         "com.sun.star.bridge.UnoUrlResolver", local)
-    return resolver.resolve(
-        f"uno:socket,host=127.0.0.1,port={port};urp;StarOffice.ComponentContext")
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        try:
+            return resolver.resolve(
+                f"uno:socket,host=127.0.0.1,port={port};urp;StarOffice.ComponentContext")
+        except Exception as error:  # noqa: BLE001 - the office may still be starting
+            last = error
+            time.sleep(0.5)
+    raise RuntimeError(f"cannot connect to the office: {last}")
 
 
 def write_png(path, width, height):
@@ -110,7 +125,7 @@ def add_rect(doc, page, x, y, width, height, fill, line=None, gradient=False):
     shape.setSize(Size(width, height))
     page.add(shape)
     if gradient:
-        shape.setPropertyValue("FillStyle", FillStyle.GRADIENT)
+        shape.setPropertyValue("FillStyle", FILL_GRADIENT)
         gradient_struct = shape.getPropertyValue("FillGradient")
         gradient_struct.StartColor = 0x3060C0
         gradient_struct.EndColor = 0x00C0A0
@@ -118,12 +133,12 @@ def add_rect(doc, page, x, y, width, height, fill, line=None, gradient=False):
         gradient_struct.Angle = 600
         shape.setPropertyValue("FillGradient", gradient_struct)
     else:
-        shape.setPropertyValue("FillStyle", FillStyle.SOLID)
+        shape.setPropertyValue("FillStyle", FILL_SOLID)
         shape.setPropertyValue("FillColor", fill)
     if line is None:
-        shape.setPropertyValue("LineStyle", LineStyle.NONE)
+        shape.setPropertyValue("LineStyle", LINE_NONE)
     else:
-        shape.setPropertyValue("LineStyle", LineStyle.SOLID)
+        shape.setPropertyValue("LineStyle", LINE_SOLID)
         shape.setPropertyValue("LineColor", line)
         shape.setPropertyValue("LineWidth", 40)
     return shape
@@ -134,12 +149,12 @@ def add_ellipse(doc, page, x, y, width, height, fill, line=None):
     shape.setPosition(Point(x, y))
     shape.setSize(Size(width, height))
     page.add(shape)
-    shape.setPropertyValue("FillStyle", FillStyle.SOLID)
+    shape.setPropertyValue("FillStyle", FILL_SOLID)
     shape.setPropertyValue("FillColor", fill)
     if line is None:
-        shape.setPropertyValue("LineStyle", LineStyle.NONE)
+        shape.setPropertyValue("LineStyle", LINE_NONE)
     else:
-        shape.setPropertyValue("LineStyle", LineStyle.SOLID)
+        shape.setPropertyValue("LineStyle", LINE_SOLID)
         shape.setPropertyValue("LineColor", line)
         shape.setPropertyValue("LineWidth", 60)
     return shape
@@ -151,9 +166,9 @@ def add_polygon(doc, page, points, fill, line):
     shape.setSize(Size(28000, 15750))
     page.add(shape)
     shape.setPropertyValue("PolyPolygon", (tuple(Point(x, y) for x, y in points),))
-    shape.setPropertyValue("FillStyle", FillStyle.SOLID)
+    shape.setPropertyValue("FillStyle", FILL_SOLID)
     shape.setPropertyValue("FillColor", fill)
-    shape.setPropertyValue("LineStyle", LineStyle.SOLID)
+    shape.setPropertyValue("LineStyle", LINE_SOLID)
     shape.setPropertyValue("LineColor", line)
     shape.setPropertyValue("LineWidth", 30)
     return shape
@@ -164,7 +179,7 @@ def add_line(doc, page, start, end, color, width=40):
     shape.setPosition(Point(*start))
     shape.setSize(Size(abs(end[0] - start[0]), abs(end[1] - start[1])))
     page.add(shape)
-    shape.setPropertyValue("LineStyle", LineStyle.SOLID)
+    shape.setPropertyValue("LineStyle", LINE_SOLID)
     shape.setPropertyValue("LineColor", color)
     shape.setPropertyValue("LineWidth", width)
     return shape
@@ -195,22 +210,34 @@ def create_master(doc, index):
     master.setPropertyValue("Name", f"OFD-Master-{index + 1}")
     if index == 0:
         # Plain white background, dark footer band drawn as an object.
-        set_background(master, FillStyle.SOLID, 0xFFFFFF)
+        set_background(master, FILL_SOLID, 0xFFFFFF)
         add_master_text(doc, master, "OFD 验收 · Master 1", 1200, 13800, 12, 0x606060)
     elif index == 1:
         # Dark master with white text and a coloured bar object.
-        set_background(master, FillStyle.SOLID, 0x1E2A44)
+        set_background(master, FILL_SOLID, 0x1E2A44)
         add_rect(doc, master, 0, 0, 28000, 900, 0xE8B04B)
         add_master_text(doc, master, "OFD 验收 · Master 2", 1200, 13800, 12, 0xFFFFFF)
     else:
         # Coloured master, used by the last slide only.
-        set_background(master, FillStyle.SOLID, 0xE8F4E2)
+        set_background(master, FILL_SOLID, 0xE8F4E2)
         add_rect(doc, master, 0, 11400, 20000, 600, 0x2E7D32)
     return master
 
 
 def main():
     port, target = sys.argv[1], sys.argv[2]
+    # The first start of a fresh profile restarts the office and disposes the
+    # bridge that was offered before, so the whole run is retried once.
+    try:
+        return create(port, target)
+    except Exception as error:  # noqa: BLE001 - see above
+        print(f"retrying after: {error}", flush=True)
+        import time
+        time.sleep(5)
+        return create(port, target)
+
+
+def create(port, target):
     ctx = connect(port)
     desktop = ctx.ServiceManager.createInstanceWithContext(
         "com.sun.star.frame.Desktop", ctx)
@@ -250,7 +277,7 @@ def main():
 
     # --- slide 3: page level background override ----------------------------
     page = pages.getByIndex(2)
-    set_background(page, FillStyle.SOLID, 0xFFF4C2)
+    set_background(page, FILL_SOLID, 0xFFF4C2)
     add_text(doc, page, "SLIDE-3 页面级背景", 2000, 2000, 24000, 3000, size=32, bold=True)
     add_polygon(doc, page, [(2000, 9000), (9000, 6000), (16000, 12000), (4000, 13000)],
                 0x88C0E0, 0x204060)
@@ -289,7 +316,7 @@ def main():
 
     # --- slide 8: coloured master, own page size ----------------------------
     page = pages.getByIndex(7)
-    set_background(page, FillStyle.SOLID, 0xFDFDF0)
+    set_background(page, FILL_SOLID, 0xFDFDF0)
     add_text(doc, page, "SLIDE-8 自定义页面尺寸", 1200, 1200, 17600, 2500, size=26, bold=True)
     add_rect(doc, page, 1200, 5000, 8000, 3500, 0x2E7D32, 0x000000)
     add_ellipse(doc, page, 10500, 5000, 8000, 3500, 0xC8E6C9, 0x2E7D32)

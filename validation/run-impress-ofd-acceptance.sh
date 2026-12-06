@@ -37,9 +37,12 @@ cleanup() {
 trap cleanup EXIT
 
 # The profile has to exist before the bridge is offered: the first start
-# restarts the office and would invalidate the socket.
-"$PROGRAM/soffice" -env:UserInstallation="$PROFILE" --headless --norestore \
-    --terminate_after_init >>"$WORK/office.log" 2>&1 || true
+# restarts the office and would invalidate the socket.  Two runs make sure the
+# profile is complete even when the first start only created it.
+for _ in 1 2; do
+    "$PROGRAM/soffice" -env:UserInstallation="$PROFILE" --headless --norestore \
+        --terminate_after_init >>"$WORK/office.log" 2>&1 || true
+done
 
 "$PROGRAM/soffice" -env:UserInstallation="$PROFILE" --headless --norestore \
     --nologo --nofirststartwizard \
@@ -68,6 +71,9 @@ if [ "$ready" -ne 1 ]; then
     tail -20 "$WORK/office.log"
     exit 1
 fi
+
+# The office finishes its startup after the socket is offered.
+sleep "${SETTLE_SECONDS:-10}"
 
 STATUS=0
 python3 "$HERE/make-impress-sample.py" "$PORT" "$SAMPLE" || STATUS=1
