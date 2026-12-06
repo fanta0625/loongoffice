@@ -260,6 +260,66 @@ sal_uInt8 maskTransparency(const ::Color& rColor, sal_uInt16 nIntensity)
     return sal_uInt8(std::lround(double(rColor.GetLuminance()) * nIntensity / 100.0));
 }
 
+/** Map mode that replays the content metafile of a float transparency group in
+    page coordinates.
+
+    GDIMetaFile::Play(rOut, rPos, rSize) - the way VCL plays the content of a
+    MetaFloatTransparentAction - maps the preferred origin of the metafile onto
+    the target origin and its preferred size onto the target size; the preferred
+    scale is not part of that mapping, because the preferred size is scaled as a
+    whole.  Expressing the same mapping as a map mode keeps every recorded
+    drawing operation of the group in its own coordinate system, including font
+    sizes, line widths and the clip areas of the group.
+
+    Returns false when the mapping is not available, for example for a metafile
+    that only has a pixel based preferred size. */
+bool groupMapMode(const GDIMetaFile& rMetaFile, const tools::Rectangle& rTarget,
+                  const MapMode& rPageMode, MapMode& rResult)
+{
+    const MapMode aPrefMapMode(rMetaFile.GetPrefMapMode());
+    const MapUnit eUnit = aPrefMapMode.GetMapUnit();
+    // Page pixels are not defined here, and a relative unit has no size of its
+    // own; both cannot be mapped to a page position.
+    if (eUnit == MapUnit::MapPixel || eUnit == MapUnit::MapRelative)
+        return false;
+
+    const Size aPrefSize = rMetaFile.GetPrefSize();
+    if (aPrefSize.Width() <= 0 || aPrefSize.Height() <= 0)
+        return false;
+
+    const basegfx::B2DRange aTarget = toMM(rTarget, rPageMode);
+    if (!isUsable(aTarget) || aTarget.getWidth() <= 0.0 || aTarget.getHeight() <= 0.0)
+        return false;
+
+    // Millimetres per logical unit of the preferred map mode at scale 1.  The
+    // preferred scale of the metafile is deliberately not used, see above.
+    const MapMode aUnitMode(eUnit, Point(), Fraction(1), Fraction(1));
+    const double nMMPerUnitX = toMM(1, aUnitMode, false);
+    const double nMMPerUnitY = toMM(1, aUnitMode, true);
+    if (nMMPerUnitX <= 0.0 || nMMPerUnitY <= 0.0)
+        return false;
+
+    // Millimetres that one logical unit of the group covers once its preferred
+    // size is scaled onto the target rectangle.
+    const double nGroupMMPerUnitX = aTarget.getWidth() / aPrefSize.Width();
+    const double nGroupMMPerUnitY = aTarget.getHeight() / aPrefSize.Height();
+
+    // The origin of a map mode is expressed in its own logical units, so the
+    // target origin is converted back and the preferred origin removed.  It is
+    // an integer, which keeps the position within half a logical unit of the
+    // group (0.01 mm for the usual 1/100 mm coordinates).
+    const Point aPrefOrigin = aPrefMapMode.GetOrigin();
+    const double nOriginX = aTarget.getMinX() / nGroupMMPerUnitX - aPrefOrigin.X();
+    const double nOriginY = aTarget.getMinY() / nGroupMMPerUnitY - aPrefOrigin.Y();
+
+    rResult = MapMode(eUnit,
+                      Point(tools::Long(std::lround(nOriginX)),
+                            tools::Long(std::lround(nOriginY))),
+                      Fraction(nGroupMMPerUnitX / nMMPerUnitX),
+                      Fraction(nGroupMMPerUnitY / nMMPerUnitY));
+    return true;
+}
+
 /// True when two objects of a transparency group cover each other, so that
 /// blending them one by one would differ from blending the group.
 bool anyOverlap(const std::vector<basegfx::B2DRange>& rRanges)
@@ -831,11 +891,20 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
             ++skipped;
             return;
         case MetaActionType::LINECOLOR:
-            rState.lineColor = static_cast<const MetaLineColorAction&>(rAction).GetColor();
+        {
+            // OutputDevice::SetLineColor() without a colour records "no line"
+            // with a black placeholder colour; the flag, not the colour,
+            // decides whether the line is painted.
+            const auto& rLine = static_cast<const MetaLineColorAction&>(rAction);
+            rState.lineColor = rLine.IsSetting() ? rLine.GetColor() : COL_TRANSPARENT;
             return;
+        }
         case MetaActionType::FILLCOLOR:
-            rState.fillColor = static_cast<const MetaFillColorAction&>(rAction).GetColor();
+        {
+            const auto& rFill = static_cast<const MetaFillColorAction&>(rAction);
+            rState.fillColor = rFill.IsSetting() ? rFill.GetColor() : COL_TRANSPARENT;
             return;
+        }
         case MetaActionType::TEXTCOLOR:
             rState.textColor = static_cast<const MetaTextColorAction&>(rAction).GetColor();
             return;
@@ -1129,17 +1198,29 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
                 = maskTransparency(rGradient.GetStartColor(), rGradient.GetStartIntensity());
             const sal_uInt8 nEndTransparency
                 = maskTransparency(rGradient.GetEndColor(), rGradient.GetEndIntensity());
-            const basegfx::B2DRange aGroupRange
-                = toMM(tools::Rectangle(rTransparent.GetPoint(), rTransparent.GetSize()),
-                       rState.mapMode);
+            const tools::Rectangle aTarget(rTransparent.GetPoint(), rTransparent.GetSize());
+            const basegfx::B2DRange aGroupRange = toMM(aTarget, rState.mapMode);
             const bool bUniform = nStartTransparency == nEndTransparency
                                   && !rTransparent.getSVGTransparencyColorStops();
             if (bUniform)
             {
+                MapMode aGroupMapMode;
+                if (!groupMapMode(rTransparent.GetGDIMetaFile(), aTarget, rState.mapMode,
+                                  aGroupMapMode))
+                {
+                    degrade(u"transparency-group"_ustr,
+                            u"the transparent group has no preferred size that could be scaled "
+                            u"onto its target rectangle, so it is rasterised"_ustr);
+                    rasterizeAction(rAction, aGroupRange, rState, u"transparency-fallback"_ustr);
+                    return;
+                }
+
                 // Count the objects of the group and find out whether they
                 // overlap: a uniform mask applied to every object gives the same
                 // result as the group composite as long as they do not cover
-                // each other, and keeps the group as vector objects.
+                // each other, and keeps the group as vector objects.  The probe
+                // uses the same map mode as the real pass, so the ranges are the
+                // page ranges the objects will really cover.
                 const sal_Int32 nMappedBefore = mapped;
                 const sal_Int32 nSkippedBefore = skipped;
                 const bool bWasDryRun = dryRun;
@@ -1148,6 +1229,7 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
                 dryRun = true;
                 {
                     MapperState aProbe(rState);
+                    aProbe.mapMode = aGroupMapMode;
                     processActions(rTransparent.GetGDIMetaFile(), aProbe, nDepth + 1);
                 }
                 std::vector<basegfx::B2DRange> aRanges;
@@ -1160,6 +1242,11 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
                 if (!aRanges.empty() && !anyOverlap(aRanges))
                 {
                     MapperState aInner(rState);
+                    aInner.mapMode = aGroupMapMode;
+                    // The clip areas of the outer recording are page
+                    // coordinates; the group content is clipped in the same
+                    // space, and a clip recorded inside the group is converted
+                    // with the map mode of the group.
                     aInner.alpha
                         = rState.alpha * (1.0 - double(nStartTransparency) / 255.0);
                     processActions(rTransparent.GetGDIMetaFile(), aInner, nDepth + 1);

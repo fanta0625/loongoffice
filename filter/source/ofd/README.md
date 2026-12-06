@@ -1,41 +1,59 @@
 # 原生 OFD 导出
 
-本文说明 LoongOffice 的 OFD 导出链路：分页接口、绘制操作到 OFD 图元的映射、包写入与交付语义、已知限制和验证入口。第一阶段接入 Draw，分页与写入部分与模块无关。
+本文说明 LoongOffice 的 OFD 导出链路：分页接口、绘制操作到 OFD 图元的映射、包写入与交付语义、已知限制和验证入口。Draw 与 Writer 已接入，分页与写入部分与模块无关；Impress、Calc 与字体嵌入留待后续阶段。
 
 ## 入口
 
 | 场景 | 过滤器 | 代码 |
 |---|---|---|
-| 导出（GUI 文件 → 导出、命令行） | `draw_ofd_export` | `filter/source/ofd/ofdexport.cxx`，服务 `com.sun.star.document.OFDFilter` |
+| Draw 导出（GUI 文件 → 导出、命令行） | `draw_ofd_export` | `filter/source/ofd/ofdexport.cxx`，服务 `com.sun.star.document.OFDFilter` |
+| Writer 导出（GUI 文件 → 导出、命令行） | `writer_ofd_export` | 同上；文档服务 `com.sun.star.text.TextDocument` |
 | 绘制操作映射 | — | `filter/source/ofd/metafilemapper.cxx` |
 | 包写入（OFD.xml、文档/页面 XML、资源） | — | `filter/source/ofd/ofdpackage.cxx`，接口 `include/filter/ofd/OfdPackage.hxx` |
 | 预览页物化 | — | `sd::OfdFastDocument::PrepareForExport()`（`sd/source/filter/ofd/sdofdedit.cxx`） |
 
-过滤器在 `filter/source/config/fragments/filters/draw_ofd_export.xcu` 注册：
+过滤器在 `filter/source/config/fragments/filters/` 下按模块注册，两者共用同一个服务：
+
+| 文件 | 过滤器 | DocumentService |
+|---|---|---|
+| `draw_ofd_export.xcu` | `draw_ofd_export` | `com.sun.star.drawing.DrawingDocument` |
+| `writer_ofd_export.xcu` | `writer_ofd_export` | `com.sun.star.text.TextDocument` |
+
+两者的注册属性相同：
 
 - Type：`ofd_NativeReading`（与 OFD 类型关联，扩展名 `.ofd`，不新增类型以免影响类型探测）
 - Flags：`EXPORT ALIEN 3RDPARTYFILTER`（`3RDPARTYFILTER` 即 `SfxFilterFlags::STARONEFILTER`，`SfxObjectShell::SaveTo_Impl` 因此走 `ExportTo` 调用本过滤器）
 - UIName：`OFD - Open Fixed-layout Document (LoongOffice)`
-- FilterService：`com.sun.star.document.OFDFilter`
+- FilterService：`com.sun.star.document.OFDFilter`（模块由 `DocumentService` 与 `XRenderable` 决定，过滤器实现本身不分模块）
 
 命令行：
 
 ```sh
-soffice --headless --convert-to 'ofd:draw_ofd_export' --outdir out doc.odg
+soffice --headless --convert-to 'ofd:draw_ofd_export'   --outdir out doc.odg
+soffice --headless --convert-to 'ofd:writer_ofd_export' --outdir out doc.odt
 ```
 
-GUI：Draw 的「文件 → 导出」列表里出现上面 UIName 的条目。`validation/check-export-filters.py` 会把 `DrawingDocument` 的导出过滤器打印出来用于核对。
+GUI：对应模块的「文件 → 导出」列表里出现上面 UIName 的条目。`validation/check-export-filters.py` 会把 `DrawingDocument` 的导出过滤器打印出来用于核对；Writer 的同一列表由 `validation/ofd-uno-acceptance.py` 打印（`FilterFactory` 的 `EXPORT` 项即导出对话框的数据来源）。
 
 ## 分页与绘制操作
 
 与 `filter/source/pdf/pdfexport.cxx` 相同的 `com.sun.star.view.XRenderable` 链路：
 
-1. `getRendererCount()` 取页数（每页一个 renderer）。
-2. `getRenderer(i)` 取该页的 `PageSize`（1/100 mm）。sd 现在返回**该页自身**的纸张尺寸，混合纸张尺寸的文档因此逐页正确（`SdXImpressDocument::getRenderer`）。
-3. 通过 `RenderDevice` 传入一个 `VirtualDevice`，在其上 `GDIMetaFile::Record()` 后再 `render(i)`。模块实际绘制到该设备，`VclMetafileProcessor2D` 把 drawinglayer 图元记录为 VCL metafile 动作，单位跟随 `SdXImpressDocument::render` 设置的 `MapUnit::Map100thMM`。
-4. 逐页把 metafile 动作映射为 OFD 对象，交给 `filter::ofd::Package`。
+1. `RenderDevice` 从一开始就在渲染选项里：Writer 用它准备分页布局，sd 用它物化按需转换的 OFD 阅读页。
+2. `getRendererCount()` 取页数（每页一个 renderer）。
+3. `getRenderer(i)` 取该页的 `PageSize`（1/100 mm）。sd 返回**该页自身**的纸张尺寸，Writer 返回 `SwViewShell::GetPageSize()`，因此混合纸张尺寸/横竖混排的文档逐页正确。
+4. 在同一个 `VirtualDevice` 上 `GDIMetaFile::Record()` 后再 `render(i)`。模块实际绘制到该设备，`VclMetafileProcessor2D` 把 drawinglayer 图元记录为 VCL metafile 动作，单位跟随模块设置的 `MapUnit::Map100thMM`（Writer 走 `SwViewShell::InitPrt()`，单位是 twip，映射器按 metafile 里的 `MAPMODE` 动作换算）。
+5. 逐页把 metafile 动作映射为 OFD 对象，交给 `filter::ofd::Package`。
 
-因此任何实现了 `XRenderable` 的模块都能复用这条链路（Writer/Impress/Calc 后续接入只需注册各自的过滤器条目）。
+除 `RenderDevice`、`ExportNotesPages=false` 外，渲染选项按模块补齐，通用映射仍留在共享后端：
+
+| 选项 | 值 | 原因 |
+|---|---|---|
+| `MaterializeDeferredPages` | `true` | sd 的 OFD 阅读会话只持有预览页，导出前需物化（`OfdFastDocument::PrepareForExport()`） |
+| `IsFirstPage` / `IsLastPage` | 逐页设置 | 与 PDF 导出相同：Writer 在第一页准备文档、在最后一页释放临时视图状态 |
+| `IsSkipEmptyPages` | `false` | Writer 会为左右页样式插入空白页，跳过会改变页序；这与 PDF 导出的默认值一致 |
+
+因此任何实现了 `XRenderable` 的模块都能复用这条链路（Impress/Calc 后续接入只需注册各自的过滤器条目）。
 
 ## 映射规则
 
@@ -50,10 +68,11 @@ GUI：Draw 的「文件 → 导出」列表里出现上面 UIName 的条目。`v
 | `WALLPAPER`（纯色） | `PathObject` | 页面底色 |
 | `CLIPREGION` / `ISECTRECTCLIPREGION` / `ISECTREGIONCLIPREGION` / `MOVECLIPREGION` | `Clips` | 裁剪在页面坐标维护，写对象时反变换到对象局部坐标；覆盖整个对象或整页的裁剪不写出 |
 | `Transparent`（单多边形 + 百分比） | `PathObject` + `Alpha` | 透明度可表达 |
-| `FLOATTRANSPARENT` + 均匀遮罩 | 子对象 + `Alpha` | 遮罩按 VCL 语义取灰度的亮度（亮度×强度 = 透明度），对象互不重叠时逐对象写 `Alpha`，合成结果与组一致 |
+| `FLOATTRANSPARENT` + 均匀遮罩 | 子对象 + `Alpha` | 遮罩按 VCL 语义取灰度的亮度（亮度×强度 = 透明度）。组的坐标按 `GDIMetaFile::Play(rOut, rPos, rSize)` 的语义换算：内部 metafile 的首选原点落到外层目标矩形左上角，首选尺寸缩放到目标矩形（首选 scale 不参与，`GDIMetaFile::Play()` 缩放的是整个首选尺寸）。该映射写成组内 `MAPMODE`，因此文字大小、线宽、内部裁剪与几何一起换算，重叠判定与实际写出使用同一套变换，外层裁剪仍在页面坐标下应用。对象互不重叠时逐对象写 `Alpha`，合成结果与组一致 |
 | `FLOATTRANSPARENT` + 对象重叠 | 组级合成的 `ImageObject` | 重叠对象逐对象混合会多叠加一次，因此先把整组按 VCL 绘制到带 alpha 的设备再写出，`Alpha` 直接取自实际渲染 |
 | `FLOATTRANSPARENT` + 非均匀遮罩（渐变） | 重放整条动作的 `ImageObject` | 用 `MetaFloatTransparentAction::Execute()` 在 300 dpi 的 alpha 设备上重放内部 metafile、外层遮罩、位置与尺寸，像素 alpha 即 VCL 的遮罩结果 |
 | `GRADIENT` / `GRADIENTEX` / `HATCH` / `MASK*` / `EPS` / `ARC` / `PIE` / `CHORD` | 局部栅格化 `ImageObject` | 只把受影响区域（与当前裁剪的交集）在 300 dpi（上限 2048×2048 像素）栅格化，原样执行记录的动作，不影响页面其余部分 |
+| `LINECOLOR` / `FILLCOLOR` | 状态 | `OutputDevice::SetLineColor()` / `SetFillColor()` 不带颜色时记录的是黑色占位值，必须看动作的 `IsSetting()`：非设置态表示“无线条/无填充”，否则 Writer 的页面背景会被写成整页黑矩形 |
 | `COMMENT` / `TEXTLINECOLOR` / `TEXTALIGN` / `LAYOUTMODE` / `TEXTLANGUAGE` / `REFPOINT` / `PIXEL` / `POINT` | 忽略 | 无 OFD 对应或仅为设备状态 |
 
 对象顺序即记录顺序，图层顺序因此与页面绘制顺序一致。
@@ -94,7 +113,16 @@ Doc_0/Res/image_N.png
 1. 每页渲染用作用域清理保证 `GDIMetaFile::Stop()`、`VirtualDevice::Pop()` 与进度条 `end()` 一定执行；渲染完成后才映射该页。
 2. 包先完整写入临时文件（`Package::store()` 内部再写 `<target>.ofdpartN` 并原子替换临时文件），之后才回读并交付。
 3. 提交点（commit point）在最后：`OutputStream`（sfx2 的 `SfxObjectShell::ExportTo` 临时介质）只在包完整时一次性写入，否则**一个字节都不写**；URL 路径用 `osl::File::replace()` 原子替换。已有目标在失败、取消时保持字节不变，新目标不会被创建。
-4. `cancel()` 只对本次导出有效：`filter()` 开始时清空取消标志，同一过滤器实例可以在取消后重试。
+4. `cancel()` 只对本次导出有效：`filter()` 开始时清空取消标志，同一过滤器实例可以在取消后重试；渲染失败、交付失败后同样可以重试。
+
+### 调用方提供的流的交付契约
+
+`OutputStream` 由调用方提供，过滤器无法回滚它：
+
+1. 渲染失败（`page-render`）、取消（`cancel`）、`getRendererCount()`/`getRenderer()` 失败与组包失败（`package`）都发生在提交点之前，此时调用方的流**一个字节都收不到**。
+2. 交付阶段先 `writeBytes()` 再 `flush()`/`closeOutput()`。若 `writeBytes()` 已返回而 `flush()` 抛异常，导出返回失败、`getFailureStage()` 为 `delivery`，但**流里可能已经有完整或部分的包**。因此调用方必须在失败时丢弃该次输出（Sfx 的临时介质由 `SfxObjectShell` 丢弃，不会写出目标）。
+3. 经 URL 写出时使用 `osl::File::replace()`：包先完整写入临时文件，替换失败时 `delivery` 阶段失败且已有目标内容保持不变。
+4. 交付错误消息会说明流可能已收到数据（含 `discard` 字样）并带上原始错误文本。
 
 ## 按需编辑会话（OFD 阅读模式）的导出
 
@@ -104,6 +132,8 @@ Doc_0/Res/image_N.png
 
 - **字体不嵌入。** `PublicRes` 只写字体族名，读取端用自己的字体渲染，字形与原文档内嵌字体不同（渲染比较中文字页约 1–5% 像素差异，无文字页 0.0–0.5%）。`FontFile` 需要 VCL 暴露字体文件路径（`PrintFontManager` 目前是 `vcl/inc/unx/` 私有头），留待后续阶段。
 - 组透明度：对象不重叠时按对象 `Alpha` 写出（与组合成等价）；对象重叠时整组栅格化为一张带 alpha 的图，保证组级合成语义；两种情况都不再产生“按对象近似”的偏差。渐变透明遮罩必须栅格化，会记录 `transparency-gradient` 降级。
+- 透明组的坐标映射用组内 `MAPMODE` 表达，原点是整数逻辑单位（1/100 mm 坐标下误差 ≤0.01 mm）；内部 metafile 若自带 `MAPMODE` 动作会像 VCL 重放一样覆盖这套映射。没有首选尺寸或首选单位是像素/相对的组走栅格化，并记录 `transparency-group` 降级。
+- Writer 的页眉页脚、分页、空白页与横竖混排来自 `getRenderer()` 的 `PageSize` 和 `IsFirstPage`/`IsLastPage`/`IsSkipEmptyPages` 选项，与 PDF 导出一致；Writer 专有的对象（表单域、批注、链接）仍只输出静态外观。
 - 渐变填充、阴影、纹理填充、图案遮罩、`ARC/PIE/CHORD` 走局部栅格化（矢量性丢失，但范围受限）。
 - 虚线由 VCL 记录为逐段折线，导出后是多个描边段而非 `DashPattern`。
 - 填充规则按非零环绕输出（OFD 默认），显式的 even-odd 空心形状可能表现为实心。
@@ -116,7 +146,9 @@ Doc_0/Res/image_N.png
 # 包写入、渲染失败/取消的回归、透明组映射
 #   OfdPackageTest          页尺寸、资源复用、原子写入、失败保留目标
 #   ExportFilterTest        渲染失败终止导出、取消的三个时机、取消后重试、流交付
-#   TransparencyTest        均匀遮罩（矢量/组合成）、渐变遮罩方向、偏移与裁剪
+#                           （flush/writeBytes 抛异常的流、失败后重试、交付失败保留目标）
+#   TransparencyTest        均匀遮罩（矢量/组合成）、按内层首选尺寸/原点缩放平移后的
+#                           位置尺寸（以 VCL 重放为参考）、渐变遮罩方向、偏移与裁剪
 make CppunitTest_filter_ofd
 
 # 预览页物化 + 每页纸张尺寸（新增 testExportMaterializesDeferredPages）
@@ -124,6 +156,16 @@ make CppunitTest_sd_ofd_edit_test
 
 # 端到端：OFD → ODG → OFD，结构、逐页 PhysicalBox、渲染比较
 validation/run-ofd-export-acceptance.sh /path/in.ofd /tmp/accept
+
+# Writer 端到端：命令行导出 + 原生 PDF 作为版式参考，逐页比对页数/纸张尺寸，
+# 并核对页眉页脚、跨页表格行号连续性、图片/路径对象与渲染差异
+validation/make-writer-mixed.py /tmp/writer-mixed.fodt
+soffice --headless --convert-to odt --outdir /tmp /tmp/writer-mixed.fodt
+validation/run-writer-ofd-export.sh /tmp/writer-mixed.odt /tmp/writer-accept
+
+# UNO 入口：Writer 的 storeToURL(writer_ofd_export) 与「文件 → 导出」槽，
+# Draw 阅读会话导出与按需编辑会话导出（10 页齐全、编辑内容保留、第 9 页空心字仍为轮廓）
+validation/run-ofd-uno-acceptance.sh /tmp/uno "/path/10页.ofd" /tmp/writer-mixed.odt
 
 # 独立阅读器（ofdrw）读取与渲染
 validation/ofdcheck/run.sh inspect /tmp/accept/cli/in.ofd

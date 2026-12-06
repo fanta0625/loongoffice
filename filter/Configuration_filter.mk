@@ -393,6 +393,7 @@ $(eval $(call filter_Configuration_add_filters,fcfg_langpack,fcfg_writer_filters
 	writer_MIZI_Hwp_97 \
 	writer_StarOffice_XML_Writer_Template \
 	writer_pdf_Export\
+	writer_ofd_export \
 	writer8\
 	writer8_template \
 	MS_Word_2007_XML \

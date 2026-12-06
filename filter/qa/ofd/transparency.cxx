@@ -23,6 +23,7 @@
 #include <vcl/gdimtf.hxx>
 #include <vcl/gradient.hxx>
 #include <vcl/metaact.hxx>
+#include <vcl/virdev.hxx>
 
 #include <test/bootstrapfixture.hxx>
 
@@ -103,12 +104,14 @@ class TransparencyTest : public test::BootstrapFixture
 {
 public:
     void testUniformMaskKeepsVectorObjects();
+    void testUniformMaskScalesInnerMetafile();
     void testUniformMaskCompositesOverlappingObjects();
     void testGradientMaskIsReplayed();
     void testOffsetAndClipOfTransparentGroup();
 
     CPPUNIT_TEST_SUITE(TransparencyTest);
     CPPUNIT_TEST(testUniformMaskKeepsVectorObjects);
+    CPPUNIT_TEST(testUniformMaskScalesInnerMetafile);
     CPPUNIT_TEST(testUniformMaskCompositesOverlappingObjects);
     CPPUNIT_TEST(testGradientMaskIsReplayed);
     CPPUNIT_TEST(testOffsetAndClipOfTransparentGroup);
@@ -162,6 +165,111 @@ void TransparencyTest::testUniformMaskKeepsVectorObjects()
     CPPUNIT_ASSERT(aPageXml.find("Value=\"255 0 0\"") != std::string::npos);
     // Nothing was degraded.
     CPPUNIT_ASSERT(aWarnings.empty());
+}
+
+void TransparencyTest::testUniformMaskScalesInnerMetafile()
+{
+    // The content metafile has its own preferred size and coordinate system: its
+    // preferred origin is (1000, 2000) and its preferred size is 2000 x 1000,
+    // while the group is drawn at (5000, 4000) with 4000 x 2000.  VCL maps the
+    // preferred size onto the target size and the preferred origin onto the
+    // target origin, so the content is moved and scaled at once.
+    const tools::Rectangle aTarget(Point(5000, 4000), Size(4000, 2000));
+    GDIMetaFile aContent;
+    aContent.SetPrefMapMode(
+        MapMode(MapUnit::Map100thMM, Point(1000, 2000), Fraction(1), Fraction(1)));
+    aContent.SetPrefSize(Size(2000, 1000));
+    // Two objects that do not cover each other inside the group: they may keep
+    // the group compositing semantics as vector objects.
+    aContent.AddAction(new MetaFillColorAction(aRed, true));
+    aContent.AddAction(new MetaRectAction(tools::Rectangle(Point(1000, 2000), Size(800, 1000))));
+    aContent.AddAction(new MetaFillColorAction(aBlue, true));
+    aContent.AddAction(new MetaRectAction(tools::Rectangle(Point(2000, 2500), Size(1000, 400))));
+
+    GDIMetaFile aPage = pageWithGroup(aContent, aTarget, uniformMask(128));
+
+    std::vector<filter::ofd::Package::Warning> aWarnings;
+    const std::string aPageXml = mapPage(aPage, &aWarnings);
+
+    // Both objects stay vector objects, scaled to twice their recorded size and
+    // moved to the target rectangle.
+    const size_t nFirst = aPageXml.find("<ofd:PathObject");
+    CPPUNIT_ASSERT(nFirst != std::string::npos);
+    CPPUNIT_ASSERT(aPageXml.find("<ofd:PathObject", nFirst + 1) != std::string::npos);
+    CPPUNIT_ASSERT(aPageXml.find("<ofd:ImageObject") == std::string::npos);
+    // (1000, 2000) with 800 x 1000 becomes (5000, 4000) with 1600 x 2000.
+    CPPUNIT_ASSERT(aPageXml.find("Boundary=\"50 40 16 20\"") != std::string::npos);
+    // (2000, 2500) with 1000 x 400 becomes (7000, 5000) with 2000 x 800.
+    CPPUNIT_ASSERT(aPageXml.find("Boundary=\"70 50 20 8\"") != std::string::npos);
+    CPPUNIT_ASSERT(aPageXml.find("Alpha=\"127\"") != std::string::npos);
+    CPPUNIT_ASSERT(aPageXml.find("Value=\"255 0 0\"") != std::string::npos);
+    CPPUNIT_ASSERT(aPageXml.find("Value=\"0 0 255\"") != std::string::npos);
+    CPPUNIT_ASSERT(aWarnings.empty());
+
+    // The VCL replay of the same action is the reference: VCL maps the preferred
+    // size of the content metafile onto the target rectangle and its preferred
+    // origin onto the target origin.  The device has one pixel per millimetre,
+    // so the painted pixels can be compared with the OFD boundaries.
+    ScopedVclPtrInstance<VirtualDevice> aDevice(DeviceFormat::WITH_ALPHA);
+    const Size aPixels(210, 297);
+    aDevice->SetOutputSizePixel(aPixels);
+    const Fraction aPixelScale(2540, 100 * aDevice->GetDPIX());
+    aDevice->SetMapMode(MapMode(MapUnit::Map100thMM, Point(), aPixelScale, aPixelScale));
+    aDevice->Erase();
+    aPage.WindStart();
+    aPage.Play(*aDevice);
+    // GetBitmap() takes logical units, which are the page units again.
+    aDevice->SetMapMode(MapMode(MapUnit::MapPixel));
+    const Bitmap aReplay = aDevice->GetBitmap(Point(0, 0), aPixels);
+    CPPUNIT_ASSERT(aReplay.HasAlpha());
+
+    // The group is composited onto the white device background, so the mask of
+    // the group shows up as a colour mixed with white.
+    auto matchesReplayColor = [](const ::Color& rPixel, bool bRed) {
+        if (bRed)
+            return rPixel.GetRed() > 200 && rPixel.GetGreen() < 180
+                   && rPixel.GetBlue() < 180;
+        return rPixel.GetBlue() > 200 && rPixel.GetRed() < 180 && rPixel.GetGreen() < 180;
+    };
+    auto replayBox = [&aReplay, &aPixels, &matchesReplayColor](bool bRed) {
+        tools::Rectangle aBox;
+        for (sal_Int32 y = 0; y < aPixels.Height(); ++y)
+        {
+            for (sal_Int32 x = 0; x < aPixels.Width(); ++x)
+            {
+                if (!matchesReplayColor(aReplay.GetPixelColor(x, y), bRed))
+                    continue;
+                const tools::Rectangle aPixel(Point(x, y), Size(1, 1));
+                aBox = aBox.IsEmpty() ? aPixel : aBox.Union(aPixel);
+            }
+        }
+        return aBox;
+    };
+
+    const tools::Rectangle aRedBox = replayBox(true);
+    const tools::Rectangle aBlueBox = replayBox(false);
+    // The red object covers (50, 40) with 16 x 20 mm, the blue one (70, 50) with
+    // 20 x 8 mm; allow one pixel for the antialiased edge.
+    CPPUNIT_ASSERT(!aRedBox.IsEmpty());
+    CPPUNIT_ASSERT(!aBlueBox.IsEmpty());
+    CPPUNIT_ASSERT_LESS(tools::Long(2), std::abs(aRedBox.Left() - 50));
+    CPPUNIT_ASSERT_LESS(tools::Long(2), std::abs(aRedBox.Top() - 40));
+    CPPUNIT_ASSERT_LESS(tools::Long(3), std::abs(aRedBox.GetWidth() - 16));
+    CPPUNIT_ASSERT_LESS(tools::Long(3), std::abs(aRedBox.GetHeight() - 20));
+    CPPUNIT_ASSERT_LESS(tools::Long(2), std::abs(aBlueBox.Left() - 70));
+    CPPUNIT_ASSERT_LESS(tools::Long(2), std::abs(aBlueBox.Top() - 50));
+    CPPUNIT_ASSERT_LESS(tools::Long(3), std::abs(aBlueBox.GetWidth() - 20));
+    CPPUNIT_ASSERT_LESS(tools::Long(3), std::abs(aBlueBox.GetHeight() - 8));
+
+    // Nothing was painted outside the group: neither in the gap between the two
+    // objects, nor at the recorded coordinates of the content, nor beside the
+    // target rectangle.
+    CPPUNIT_ASSERT(!matchesReplayColor(aReplay.GetPixelColor(68, 50), true));
+    CPPUNIT_ASSERT(!matchesReplayColor(aReplay.GetPixelColor(68, 50), false));
+    CPPUNIT_ASSERT(!matchesReplayColor(aReplay.GetPixelColor(15, 25), true));
+    CPPUNIT_ASSERT(!matchesReplayColor(aReplay.GetPixelColor(15, 25), false));
+    CPPUNIT_ASSERT(!matchesReplayColor(aReplay.GetPixelColor(95, 45), true));
+    CPPUNIT_ASSERT(!matchesReplayColor(aReplay.GetPixelColor(55, 75), false));
 }
 
 void TransparencyTest::testUniformMaskCompositesOverlappingObjects()

@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <vector>
 
 using namespace css;
@@ -71,6 +72,41 @@ bool readFile(const OUString& rURL, std::vector<sal_uInt8>& rContent)
     return true;
 }
 
+/** Message of an exception of any type, so that every failure can be reported
+    with its original error text. */
+OUString errorText(const uno::Exception& rError)
+{
+    return rError.Message.isEmpty() ? u"unspecified UNO exception"_ustr : rError.Message;
+}
+
+/** Replaces the value of an already present rendering option. */
+void setOptionValue(uno::Sequence<beans::PropertyValue>& rOptions, const OUString& rName,
+                    const uno::Any& rValue)
+{
+    auto* pOptions = rOptions.getArray();
+    for (sal_Int32 i = 0; i < rOptions.getLength(); ++i)
+    {
+        if (pOptions[i].Name == rName)
+        {
+            pOptions[i].Value = rValue;
+            return;
+        }
+    }
+}
+
+void reportStreamError(const OUString& rReason)
+{
+    SAL_WARN("filter.ofd", "Unable to deliver the OFD package: " << rReason);
+    debugLog(u"ofd-export: writing the package failed: "_ustr + rReason);
+}
+
+/** Hands the complete package to the stream of the caller.
+
+    The stream is owned by the caller and cannot be rolled back: when
+    writeBytes() has returned and a later call fails, the stream may already
+    hold the complete package, and a caller that cannot discard the stream has
+    to throw the output away.  Nothing is written before the package exists, so
+    a stream never receives data for a render, cancel or packaging failure. */
 bool writeStream(const uno::Reference<io::XOutputStream>& rStream,
                  const std::vector<sal_uInt8>& rContent)
 {
@@ -86,18 +122,21 @@ bool writeStream(const uno::Reference<io::XOutputStream>& rStream,
     }
     catch (const uno::Exception& rError)
     {
-        SAL_WARN("filter.ofd", "Unable to deliver the OFD package: " << rError.Message);
-        debugLog(u"ofd-export: writing the package failed: "_ustr + rError.Message);
-        return false;
+        reportStreamError(errorText(rError));
     }
+    catch (const std::exception& rError)
+    {
+        reportStreamError(OUString::createFromAscii(rError.what()));
+    }
+    catch (...)
+    {
+        reportStreamError(u"unknown error while writing the output stream"_ustr);
+    }
+    debugLog(u"ofd-export: the output stream may already hold data, "
+             u"the caller has to discard it"_ustr);
+    return false;
 }
 
-/** Message of an exception of any type, so that every failure can be reported
-    with its original error text. */
-OUString errorText(const uno::Exception& rError)
-{
-    return rError.Message.isEmpty() ? u"unspecified UNO exception"_ustr : rError.Message;
-}
 }
 
 ExportFilter::ExportFilter(uno::Reference<uno::XComponentContext> xContext)
@@ -194,11 +233,33 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     uno::Any aSelection;
     aSelection <<= mxDocument;
 
+    // The recording device receives the drawing operations of every page.  It
+    // is part of the render options from the first call on, because the modules
+    // use it while they prepare the pagination: Writer adapts its layout to the
+    // render device and sd materialises deferred OFD reader pages.
+    ScopedVclPtrInstance<VirtualDevice> aDevice(DeviceFormat::WITHOUT_ALPHA);
+    aDevice->SetMapMode(MapMode(MapUnit::Map100thMM));
+    aDevice->EnableOutput(false);
+    rtl::Reference<VCLXDevice> xDevice(new VCLXDevice);
+    xDevice->SetOutputDevice(aDevice.get());
+
     std::vector<beans::PropertyValue> aRenderOptionsVector{
+        comphelper::makePropertyValue(u"RenderDevice"_ustr,
+                                      uno::Reference<awt::XDevice>(xDevice)),
         comphelper::makePropertyValue(u"ExportNotesPages"_ustr, false),
         // Deferred page materialisation: a document that still shows reader
         // previews must deliver the current document content.
         comphelper::makePropertyValue(u"MaterializeDeferredPages"_ustr, true),
+        // Writer marks the first and the last page of an export the same way the
+        // PDF export does: it prepares the document while the first page is
+        // rendered and releases the temporary view state after the last one.
+        comphelper::makePropertyValue(u"IsFirstPage"_ustr, true),
+        comphelper::makePropertyValue(u"IsLastPage"_ustr, false),
+        // Empty pages of Writer are part of the page sequence (a page style can
+        // insert them for left/right pages); skipping them would renumber the
+        // pages, so every page of the pagination is exported.  Writer reads the
+        // PDF export option name.
+        comphelper::makePropertyValue(u"IsSkipEmptyPages"_ustr, false),
     };
     uno::Sequence<beans::PropertyValue> aRenderOptions
         = comphelper::containerToSequence(aRenderOptionsVector);
@@ -220,16 +281,6 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     }
     if (nPageCount <= 0)
         return fail(u"page-count"_ustr, 0, u"The document has no page to export"_ustr);
-
-    // The recording device receives the drawing operations of every page.
-    ScopedVclPtrInstance<VirtualDevice> aDevice(DeviceFormat::WITHOUT_ALPHA);
-    aDevice->SetMapMode(MapMode(MapUnit::Map100thMM));
-    aDevice->EnableOutput(false);
-    rtl::Reference<VCLXDevice> xDevice(new VCLXDevice);
-    xDevice->SetOutputDevice(aDevice.get());
-    aRenderOptionsVector.push_back(
-        comphelper::makePropertyValue(u"RenderDevice"_ustr, uno::Reference<awt::XDevice>(xDevice)));
-    aRenderOptions = comphelper::containerToSequence(aRenderOptionsVector);
 
     // The package is collected in memory and only written to a temporary file
     // once every page could be rendered and mapped.
@@ -259,6 +310,11 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
         if (mbCancelled)
             return fail(u"cancel"_ustr, nPage + 1,
                         u"The export was cancelled before the page was rendered"_ustr);
+
+        // Writer keeps a rendering scope open across the pages of one export.
+        setOptionValue(aRenderOptions, u"IsFirstPage"_ustr, uno::Any(nPage == 0));
+        setOptionValue(aRenderOptions, u"IsLastPage"_ustr,
+                       uno::Any(nPage + 1 == nPageCount));
 
         uno::Sequence<beans::PropertyValue> aRenderer;
         try
@@ -397,7 +453,10 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     }
     if (!bDelivered)
         return fail(u"delivery"_ustr, 0,
-                    u"Unable to deliver the OFD package to "_ustr + aTargetURL);
+                    xOutStream.is()
+                        ? u"Unable to write the OFD package to the output stream; the stream may "
+                          u"already hold data and the caller has to discard it"_ustr
+                        : u"Unable to deliver the OFD package to "_ustr + aTargetURL);
     debugLog(u"ofd-export: delivered "_ustr + OUString::number(aContent.size())
              + u" byte(s), stream "_ustr + (xOutStream.is() ? u"yes"_ustr : u"no"_ustr));
 

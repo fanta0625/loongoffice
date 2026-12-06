@@ -16,6 +16,7 @@
 #include <com/sun/star/awt/XGraphics.hpp>
 #include <com/sun/star/beans/PropertyValue.hpp>
 #include <com/sun/star/document/XFilter.hpp>
+#include <com/sun/star/io/IOException.hpp>
 #include <com/sun/star/io/XOutputStream.hpp>
 #include <com/sun/star/lang/XComponent.hpp>
 #include <com/sun/star/task/XStatusIndicator.hpp>
@@ -23,9 +24,11 @@
 #include <com/sun/star/view/XRenderable.hpp>
 
 #include <comphelper/propertyvalue.hxx>
+#include <comphelper/scopeguard.hxx>
 #include <comphelper/sequence.hxx>
 #include <cppuhelper/implbase.hxx>
 #include <osl/file.hxx>
+#include <osl/process.h>
 #include <rtl/ref.hxx>
 #include <tools/stream.hxx>
 #include <unotools/tempfile.hxx>
@@ -65,6 +68,37 @@ public:
     void SAL_CALL writeBytes(const uno::Sequence<sal_Int8>& rData) override
     {
         maContent.insert(maContent.end(), rData.begin(), rData.end());
+    }
+    void SAL_CALL flush() override {}
+    void SAL_CALL closeOutput() override {}
+};
+
+/** Stream of the caller that accepts the data and fails afterwards, in
+    flush().  The package therefore already reached the stream when the export
+    reports the failure, which is what the caller has to cope with. */
+class FailingFlushStream final : public cppu::WeakImplHelper<io::XOutputStream>
+{
+public:
+    std::vector<sal_Int8> maContent;
+
+    void SAL_CALL writeBytes(const uno::Sequence<sal_Int8>& rData) override
+    {
+        maContent.insert(maContent.end(), rData.begin(), rData.end());
+    }
+    void SAL_CALL flush() override
+    {
+        throw io::IOException(u"flush of the output stream failed"_ustr, nullptr);
+    }
+    void SAL_CALL closeOutput() override {}
+};
+
+/// Stream of the caller that already rejects the data.
+class FailingWriteStream final : public cppu::WeakImplHelper<io::XOutputStream>
+{
+public:
+    void SAL_CALL writeBytes(const uno::Sequence<sal_Int8>&) override
+    {
+        throw io::IOException(u"write to the output stream failed"_ustr, nullptr);
     }
     void SAL_CALL flush() override {}
     void SAL_CALL closeOutput() override {}
@@ -183,6 +217,12 @@ public:
     void testCancelAfterPackageBeforeDelivery();
     void testRetryAfterCancel();
     void testSuccessfulExportThroughStream();
+    void testStreamFailureAfterWriteIsADeliveryFailure();
+    void testStreamFailureInWriteIsADeliveryFailure();
+    void testRetryAfterStreamFailure();
+    void testPackageFailureDeliversNothingToStream();
+    void testCancelDeliversNothingToStream();
+    void testDeliveryFailureKeepsExistingTarget();
 
     CPPUNIT_TEST_SUITE(ExportFilterTest);
     CPPUNIT_TEST(testRenderFailureKeepsExistingTarget);
@@ -192,6 +232,12 @@ public:
     CPPUNIT_TEST(testCancelAfterPackageBeforeDelivery);
     CPPUNIT_TEST(testRetryAfterCancel);
     CPPUNIT_TEST(testSuccessfulExportThroughStream);
+    CPPUNIT_TEST(testStreamFailureAfterWriteIsADeliveryFailure);
+    CPPUNIT_TEST(testStreamFailureInWriteIsADeliveryFailure);
+    CPPUNIT_TEST(testRetryAfterStreamFailure);
+    CPPUNIT_TEST(testPackageFailureDeliversNothingToStream);
+    CPPUNIT_TEST(testCancelDeliversNothingToStream);
+    CPPUNIT_TEST(testDeliveryFailureKeepsExistingTarget);
     CPPUNIT_TEST_SUITE_END();
 
 private:
@@ -383,6 +429,112 @@ void ExportFilterTest::testSuccessfulExportThroughStream()
     CPPUNIT_ASSERT(aContent.compare(0, 4, "PK\x03\x04") == 0);
     CPPUNIT_ASSERT(aContent.find("Doc_0/Pages/Page_0/Content.xml") != std::string::npos);
     CPPUNIT_ASSERT(aContent.find("Doc_0/Pages/Page_1/Content.xml") != std::string::npos);
+}
+
+void ExportFilterTest::testStreamFailureAfterWriteIsADeliveryFailure()
+{
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(2, -1, -1));
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    rtl::Reference<FailingFlushStream> xStream(new FailingFlushStream);
+    CPPUNIT_ASSERT(!xFilter->filter(
+        descriptor(u"file:///nonexistent/ofd-export.ofd"_ustr, xStream.get())));
+    // The package could be built, only the delivery to the stream failed.
+    CPPUNIT_ASSERT_EQUAL(u"delivery"_ustr, xFilter->getFailureStage());
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(0), xFilter->getFailurePage());
+    CPPUNIT_ASSERT(xFilter->getFailureMessage().indexOf(u"discard"_ustr) != -1);
+    // The stream of the caller already received the whole package; a caller that
+    // cannot roll it back has to discard it.
+    CPPUNIT_ASSERT(!xStream->maContent.empty());
+    const std::string aContent(reinterpret_cast<const char*>(xStream->maContent.data()),
+                               xStream->maContent.size());
+    CPPUNIT_ASSERT(aContent.compare(0, 4, "PK\x03\x04") == 0);
+}
+
+void ExportFilterTest::testStreamFailureInWriteIsADeliveryFailure()
+{
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(1, -1, -1));
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    rtl::Reference<FailingWriteStream> xStream(new FailingWriteStream);
+    CPPUNIT_ASSERT(!xFilter->filter(
+        descriptor(u"file:///nonexistent/ofd-export.ofd"_ustr, xStream.get())));
+    CPPUNIT_ASSERT_EQUAL(u"delivery"_ustr, xFilter->getFailureStage());
+    CPPUNIT_ASSERT(!xFilter->getFailureMessage().isEmpty());
+}
+
+void ExportFilterTest::testRetryAfterStreamFailure()
+{
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(1, -1, -1));
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    rtl::Reference<FailingFlushStream> xFailing(new FailingFlushStream);
+    CPPUNIT_ASSERT(!xFilter->filter(
+        descriptor(u"file:///nonexistent/ofd-export.ofd"_ustr, xFailing.get())));
+    CPPUNIT_ASSERT_EQUAL(u"delivery"_ustr, xFilter->getFailureStage());
+
+    // The same filter instance can deliver the next export.
+    rtl::Reference<MemoryStream> xStream(new MemoryStream);
+    CPPUNIT_ASSERT(xFilter->filter(
+        descriptor(u"file:///nonexistent/ofd-export.ofd"_ustr, xStream.get())));
+    CPPUNIT_ASSERT(xFilter->getFailureStage().isEmpty());
+    const std::string aContent(reinterpret_cast<const char*>(xStream->maContent.data()),
+                               xStream->maContent.size());
+    CPPUNIT_ASSERT(aContent.find("Doc_0/Pages/Page_0/Content.xml") != std::string::npos);
+}
+
+void ExportFilterTest::testPackageFailureDeliversNothingToStream()
+{
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(2, -1, -1));
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    static constexpr OUString sVar(u"LO_OFD_FAIL_EXPORT"_ustr);
+    CPPUNIT_ASSERT_EQUAL(osl_Process_E_None,
+                         osl_setEnvironment(sVar.pData, u"1"_ustr.pData));
+    comphelper::ScopeGuard aEnvGuard([] { osl_clearEnvironment(sVar.pData); });
+
+    rtl::Reference<MemoryStream> xStream(new MemoryStream);
+    CPPUNIT_ASSERT(!xFilter->filter(
+        descriptor(u"file:///nonexistent/ofd-export.ofd"_ustr, xStream.get())));
+    CPPUNIT_ASSERT_EQUAL(u"package"_ustr, xFilter->getFailureStage());
+    // A packaging failure happens before the commit point of the delivery.
+    CPPUNIT_ASSERT(xStream->maContent.empty());
+}
+
+void ExportFilterTest::testCancelDeliversNothingToStream()
+{
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(2, -1, 2));
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+    xDocument->maOnRender = [&xFilter] { xFilter->cancel(); };
+
+    rtl::Reference<MemoryStream> xStream(new MemoryStream);
+    CPPUNIT_ASSERT(!xFilter->filter(
+        descriptor(u"file:///nonexistent/ofd-export.ofd"_ustr, xStream.get())));
+    CPPUNIT_ASSERT_EQUAL(u"cancel"_ustr, xFilter->getFailureStage());
+    CPPUNIT_ASSERT(xStream->maContent.empty());
+}
+
+void ExportFilterTest::testDeliveryFailureKeepsExistingTarget()
+{
+    utl::TempFileNamed aDirectory;
+    aDirectory.EnableKillingFile();
+    // A target inside a directory that does not exist: the package is complete,
+    // the replacement of the target fails and the existing target stays.
+    const OUString aURL = aDirectory.GetURL() + u"/missing/ofd-export.ofd"_ustr;
+
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(1, -1, -1));
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    CPPUNIT_ASSERT(!xFilter->filter(descriptor(aURL)));
+    CPPUNIT_ASSERT_EQUAL(u"delivery"_ustr, xFilter->getFailureStage());
+    CPPUNIT_ASSERT(xFilter->getFailureMessage().indexOf(u"missing"_ustr) != -1);
+    CPPUNIT_ASSERT(readFileBytes(aURL).empty());
 }
 
 CPPUNIT_TEST_SUITE_REGISTRATION(ExportFilterTest);
