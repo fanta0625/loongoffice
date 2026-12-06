@@ -151,10 +151,13 @@ public:
     std::vector<sal_Int32> maRenderedPages;
     /// Value of the ExportHiddenSlides option of the last render call.
     bool mbExportHiddenSlides = false;
+    /// Selection the pagination was requested with, last call.
+    uno::Any maSelection;
 
-    sal_Int32 SAL_CALL getRendererCount(const uno::Any&,
+    sal_Int32 SAL_CALL getRendererCount(const uno::Any& rSelection,
                                         const uno::Sequence<beans::PropertyValue>&) override
     {
+        maSelection = rSelection;
         return mnPages;
     }
 
@@ -247,6 +250,8 @@ public:
     void testHiddenPageIsSkippedByDefault();
     void testHiddenPageExportedOnRequest();
     void testAllPagesHiddenCreatesNoTarget();
+    void testDocumentIsTheDefaultSelection();
+    void testSelectionIsForwarded();
 
     CPPUNIT_TEST_SUITE(ExportFilterTest);
     CPPUNIT_TEST(testRenderFailureKeepsExistingTarget);
@@ -265,6 +270,8 @@ public:
     CPPUNIT_TEST(testHiddenPageIsSkippedByDefault);
     CPPUNIT_TEST(testHiddenPageExportedOnRequest);
     CPPUNIT_TEST(testAllPagesHiddenCreatesNoTarget);
+    CPPUNIT_TEST(testDocumentIsTheDefaultSelection);
+    CPPUNIT_TEST(testSelectionIsForwarded);
     CPPUNIT_TEST_SUITE_END();
 
 private:
@@ -634,6 +641,50 @@ void ExportFilterTest::testAllPagesHiddenCreatesNoTarget()
     CPPUNIT_ASSERT_EQUAL(u"page-count"_ustr, xFilter->getFailureStage());
     CPPUNIT_ASSERT(readFileBytes(aURL).empty());
     CPPUNIT_ASSERT(xDocument->maRenderedPages.empty());
+}
+
+void ExportFilterTest::testDocumentIsTheDefaultSelection()
+{
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(1, -1, -1));
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    // Without an explicit selection the whole document is paginated, which is
+    // what every module expects and what the PDF export does.
+    CPPUNIT_ASSERT(xFilter->filter(descriptor(aTarget.GetURL())));
+    uno::Reference<view::XRenderable> xSelection;
+    CPPUNIT_ASSERT(xDocument->maSelection >>= xSelection);
+    CPPUNIT_ASSERT(xSelection == uno::Reference<view::XRenderable>(xDocument.get()));
+}
+
+void ExportFilterTest::testSelectionIsForwarded()
+{
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(2, -1, -1));
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    // A cell range object of a spreadsheet is an arbitrary UNO object for the
+    // filter: it only has to reach the pagination.  A string stands in for it.
+    std::vector<beans::PropertyValue> aFilterData{
+        comphelper::makePropertyValue(u"Selection"_ustr, uno::Any(u"calc-selection"_ustr)),
+    };
+    std::vector<beans::PropertyValue> aDescriptor{
+        comphelper::makePropertyValue(u"FileName"_ustr, aTarget.GetURL()),
+        comphelper::makePropertyValue(u"FilterData"_ustr,
+                                      comphelper::containerToSequence(aFilterData)),
+    };
+    CPPUNIT_ASSERT(xFilter->filter(comphelper::containerToSequence(aDescriptor)));
+
+    OUString aSelection;
+    CPPUNIT_ASSERT(xDocument->maSelection >>= aSelection);
+    CPPUNIT_ASSERT_EQUAL(u"calc-selection"_ustr, aSelection);
+    CPPUNIT_ASSERT(!readFileBytes(aTarget.GetURL()).empty());
 }
 
 CPPUNIT_TEST_SUITE_REGISTRATION(ExportFilterTest);

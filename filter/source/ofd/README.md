@@ -1,6 +1,6 @@
 # 原生 OFD 导出
 
-本文说明 LoongOffice 的 OFD 导出链路：分页接口、绘制操作到 OFD 图元的映射、包写入与交付语义、已知限制和验证入口。Draw、Writer 与 Impress 已接入，分页与写入部分与模块无关；Calc 与字体嵌入留待后续阶段。
+本文说明 LoongOffice 的 OFD 导出链路：分页接口、绘制操作到 OFD 图元的映射、包写入与交付语义、已知限制和验证入口。Draw、Writer、Impress 与 Calc 已接入，分页与写入部分与模块无关；字体嵌入留待后续阶段。
 
 ## 入口
 
@@ -9,6 +9,7 @@
 | Draw 导出（GUI 文件 → 导出、命令行） | `draw_ofd_export` | `filter/source/ofd/ofdexport.cxx`，服务 `com.sun.star.document.OFDFilter` |
 | Writer 导出（GUI 文件 → 导出、命令行） | `writer_ofd_export` | 同上；文档服务 `com.sun.star.text.TextDocument` |
 | Impress 导出（GUI 文件 → 导出、命令行） | `impress_ofd_export` | 同上；文档服务 `com.sun.star.presentation.PresentationDocument` |
+| Calc 导出（GUI 文件 → 导出、命令行） | `calc_ofd_export` | 同上；文档服务 `com.sun.star.sheet.SpreadsheetDocument` |
 | 绘制操作映射 | — | `filter/source/ofd/metafilemapper.cxx` |
 | 包写入（OFD.xml、文档/页面 XML、资源） | — | `filter/source/ofd/ofdpackage.cxx`，接口 `include/filter/ofd/OfdPackage.hxx` |
 | 预览页物化 | — | `sd::OfdFastDocument::PrepareForExport()`（`sd/source/filter/ofd/sdofdedit.cxx`） |
@@ -20,8 +21,9 @@
 | `draw_ofd_export.xcu` | `draw_ofd_export` | `com.sun.star.drawing.DrawingDocument` |
 | `writer_ofd_export.xcu` | `writer_ofd_export` | `com.sun.star.text.TextDocument` |
 | `impress_ofd_export.xcu` | `impress_ofd_export` | `com.sun.star.presentation.PresentationDocument` |
+| `calc_ofd_export.xcu` | `calc_ofd_export` | `com.sun.star.sheet.SpreadsheetDocument` |
 
-三者的注册属性相同：
+四者的注册属性相同：
 
 - Type：`ofd_NativeReading`（与 OFD 类型关联，扩展名 `.ofd`，不新增类型以免影响类型探测）
 - Flags：`EXPORT ALIEN 3RDPARTYFILTER`（`3RDPARTYFILTER` 即 `SfxFilterFlags::STARONEFILTER`，`SfxObjectShell::SaveTo_Impl` 因此走 `ExportTo` 调用本过滤器）
@@ -34,9 +36,10 @@
 soffice --headless --convert-to 'ofd:draw_ofd_export'    --outdir out doc.odg
 soffice --headless --convert-to 'ofd:writer_ofd_export'  --outdir out doc.odt
 soffice --headless --convert-to 'ofd:impress_ofd_export' --outdir out doc.odp
+soffice --headless --convert-to 'ofd:calc_ofd_export'    --outdir out doc.ods
 ```
 
-GUI：对应模块的「文件 → 导出」列表里出现上面 UIName 的条目。`validation/check-export-filters.py` 会把 `DrawingDocument` 的导出过滤器打印出来用于核对；Writer 与 Impress 的同一列表由 `validation/ofd-uno-acceptance.py` 打印（`FilterFactory` 的 `EXPORT` 项即导出对话框的数据来源）。
+GUI：对应模块的「文件 → 导出」列表里出现上面 UIName 的条目。`validation/check-export-filters.py` 会把 `DrawingDocument` 的导出过滤器打印出来用于核对；Writer 与 Impress 的同一列表由 `validation/ofd-uno-acceptance.py` 打印，Calc 的由 `validation/calc-ofd-acceptance.py` 打印（`FilterFactory` 的 `EXPORT` 项即导出对话框的数据来源）。
 
 ## 分页与绘制操作
 
@@ -65,12 +68,42 @@ GUI：对应模块的「文件 → 导出」列表里出现上面 UIName 的条�
 | 选项 | 默认 | 作用 |
 |---|---|---|
 | `ExportHiddenSlides` | `false` | 演示文稿的隐藏幻灯片（`SdPage::IsExcluded()`）是否进入输出。默认与 Impress 的 PDF 导出一致：隐藏页**不渲染也不写出**，页序因此从可见页重排。设为 `true` 时隐藏页按原位置输出，并把同名渲染选项传给 `render()`。 |
+| `Selection` | 文档本身 | 传给分页器的选择对象，与 PDF 导出的同名 FilterData 相同。Calc 用它导出单元格区域、单张表或隐藏表；缺省是整份文档。 |
 
-跳过的页不占位：输出页码始终从 1 连续编号（实际写出的页）。全部页都被跳过时导出以 `page-count` 阶段失败，不产生空包。没有内容的页（例如只有背景）仍然会写出：OFD 是固定版式格式，页面的存在就是文档结构的一部分，这与 PDF 导出的 `IsSkipEmptyPages=true` 默认值不同。
+跳过的页不占位：输出页码始终从 1 连续编号（实际写出的页）。全部页都被跳过时导出以 `page-count` 阶段失败，不产生空包。没有内容的页（例如只有背景）仍然会写出：OFD 是固定版式格式，页面的存在就是文档结构的一部分，这与 PDF 导出的 `IsSkipEmptyPages=true` 默认值不同。Calc 的空白页由 Calc 的分页决定（见下一节），不经过这个跳过规则。
 
 ### Impress 的分页器属性
 
 sd 的 `getRenderer()` 除了 `PageSize` 还报告 `IsExcluded`（该页是否为隐藏幻灯片，`getRendererCount()` 的页数包含隐藏页）。过滤器只对同时报告 `IsExcluded` 与 `ExportHiddenSlides` 的模块做跳页，其他模块没有这个属性，行为不变。sd 的 `render()` 收到 `ExportHiddenSlides = true` 时才会绘制隐藏页（PDF 导出把同一决定放在 `PDFExtOutDevData::GetIsExportHiddenSlides()` 里）。
+
+### Calc 的分页与打印选项
+
+Calc 的 `ScModelObj` 实现同一套 `XRenderable`，过滤器对它的调用与 `filter/source/pdf/pdfexport.cxx` 相同：`getRendererCount()` 决定页数，`getRenderer(i)` 给出该页的 `PageSize`，`render(i)` 把一页画到同一个 `VirtualDevice` 上。
+
+| 选项 | Calc 的行为 | 过滤器 |
+|---|---|---|
+| `RenderDevice` | 打印布局与绘制使用的输出设备（`lcl_GetRenderDevice()`），同时决定记录的 `MapMode` | 传 1/100 mm 记录设备 |
+| `PerPageSize` | Calc 不读取该选项：`getRenderer()` 始终返回该页页面样式的纸张尺寸（`ScPrintFunc::GetPageSize()`），所以 A4 纵向、A4 横向与 A3 横向混排时逐页 `PhysicalBox` 直接来自页面样式，而不是整份文档打印区域的尺寸 | 传 `true`（sd 需要；对 Calc 无影响，也不改变 PDF 输出） |
+| `IsFirstPage` / `IsLastPage` | 只用于标记 tagged PDF 的 workbook 结构起止 | 逐页设置，与 PDF 相同 |
+| `IsSuppressEmptyPages` | 是否跳过空白页，缺省 `true`（`ScModule` 的 `SkipEmpty` 缺省值相同） | 不传，与 PDF 的缺省一致 |
+| `IsSkipEmptyPages` | Calc 不读取（Writer 的选项） | 传 `false`，对 Calc 无影响 |
+| `PrintContent` / `IsOnlySelectedSheets` / `PageRange` / `PrintRange` / `EvenOdd` / `SinglePageSheets` | 打印内容、页范围、奇偶页与"每表一页" | 不传，即全部工作表、全部页面，与 PDF 的缺省一致 |
+| `Selection` | 替换整份文档作为分页对象（`FillRenderMarkData()`）；可以是单元格区域、对象或模型 | 由调用方通过 FilterData 提供，缺省为文档 |
+
+Calc 的原生打印语义因此原样保留（与 PDF 导出走同一条路径）：
+
+- **打印区域**：每张表的 `table:print-ranges`（可多个）决定分页范围；没有打印区域的可见表按使用区域打印。
+- **页面样式、纸张与方向**：每张表的页面样式决定纸张、方向、页边距、页眉页脚与缩放，`getRenderer()` 逐页报告这些值。
+- **缩放与分页模式**：`ScaleToPages`（缩放到 N 页）以及 `ScaleToPagesX/Y`（横向/纵向页数）由 `ScPrintFunc` 计算，页序与 PDF 相同。
+- **多工作表的页序**：按工作表顺序、表内按页面顺序；页脚中的页码字段按表重新计数（与 PDF 相同）。
+- **重复标题行与标题列**：`table:table-header-rows` / `table:table-header-columns` 由 Calc 在每一页重绘，包括横向分页时的右半页，OFD 侧不需要额外处理。
+- **空白页与空白工作表**：
+  - 只含重复标题行/列的页不是空白页，PDF 会写出，OFD 同样写出；
+  - 完全空白的打印页由 Calc 的 `SkipEmpty` 跳过，PDF 与 OFD 都不写出；
+  - 没有任何可打印内容的可见工作表不产生页；
+  - 整份工作簿都没有内容时，Calc 的 `render()` 在 `nTotalPages == 0` 时关闭 `SkipEmpty`，PDF 与 OFD 都是 1 页（缺省纸张）。
+- **隐藏工作表**：Calc 的原生规则是"隐藏表没有打印区域就不打印，有打印区域的隐藏表照常打印"（`ScPrintFunc::Construct()`），PDF 与 OFD 都遵守。缺省的整份文档导出因此不包含隐藏表；要显式导出隐藏表，用 `Selection` 传入该表的单元格区域（见上表与「FilterData 选项」）。
+- **取消与零页**：过滤器在每页之间检查 `cancel()`；`getRendererCount()` 抛异常或返回 ≤ 0（例如传入的选择不被 Calc 接受）时以 `page-count` 阶段失败，不写出目标文件。
 
 ## 映射规则
 
@@ -158,6 +191,8 @@ Doc_0/Res/image_N.png
 - Writer 的页眉页脚、分页、空白页与横竖混排来自 `getRenderer()` 的 `PageSize` 和 `IsFirstPage`/`IsLastPage`/`IsSkipEmptyPages` 选项，与 PDF 导出一致；Writer 专有的对象（表单域、批注、链接）仍只输出静态外观。
 - Impress 的母版与页面背景由 `render()` 的页面重绘给出（与 PDF 导出同一路径），因此效果与本地打印/PDF 一致；演示文稿专有的对象（动画、切换效果、交互、链接、演讲者备注）只输出静态外观或完全不输出。
 - **备注页不进入 OFD 输出。** 过滤器始终以 `ExportNotesPages = false` 调用渲染器，页序是普通幻灯片序列（隐藏页按上一节的规则处理）；需要备注页时应另外接入。
+- Calc 的打印选项（`IsSuppressEmptyPages`、`PrintContent`、`PageRange`、`EvenOdd` 等）没有接入 FilterData，输出固定使用 Calc 原生 PDF 导出的缺省值，保证两种格式的页数与页序一致；要改变空白页或页面范围应修改文档的打印区域/页面样式，或用 `Selection` 导出指定范围。
+- Calc 与 PDF 导出一样只输出静态页面内容：批注（默认不打印）、超链接、表单控件、数据有效性提示等没有交互语义；图表与嵌入对象按 Calc 的打印结果输出。
 - 渐变填充、阴影、纹理填充、图案遮罩、`ARC/PIE/CHORD` 走局部栅格化（矢量性丢失，但范围受限）。
 - 虚线由 VCL 记录为逐段折线，导出后是多个描边段而非 `DashPattern`。
 - 填充规则按非零环绕输出（OFD 默认），显式的 even-odd 空心形状可能表现为实心。
@@ -207,6 +242,16 @@ validation/check-impress-ofd.py /tmp/sample.ofd /tmp/sample.pdf /tmp/check \
 # 用 xdotool 点击「文件 → 导出」，在对话框的文件类型里输入 ofd 选中
 # 「OFD - Open Fixed-layout Document (LoongOffice)」并保存，逐步截图
 validation/run-impress-gui-export.sh /tmp/impress-accept/sample.odp /tmp/impress-gui 97
+
+# Calc 端到端：命令行导出两次 + storeToURL（含 FilterData、隐藏表 Selection）+ 原生 PDF 参考，
+# 逐页比对页数/页序/PhysicalBox/页样式/页脚页码/表格行/重复标题行与列/合并单元格/图片/中文/合计；
+# 命令行产物逐页渲染比较；隐藏表带打印区域时与 PDF 一致（13 页，含隐藏表页）
+validation/run-calc-ofd-acceptance.sh /tmp/calc-accept
+
+# Calc 真实菜单验收：本轮构建 + 独立用户配置 + Xvfb 交互会话（VCL 后端 gen），
+# 点「文件 → 导出」，在文件类型里输入 ofd 选中
+#   OFD - Open Fixed-layout Document (LoongOffice) 并保存，逐步截图
+validation/run-calc-gui-export.sh /tmp/calc-accept/sample.ods /tmp/calc-gui 98
 
 # 独立阅读器（ofdrw）读取与渲染
 validation/ofdcheck/run.sh inspect /tmp/accept/cli/in.ofd

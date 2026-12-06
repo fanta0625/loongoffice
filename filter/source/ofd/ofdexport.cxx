@@ -254,6 +254,10 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     // A presentation keeps hidden slides in the page sequence; like the PDF
     // export they stay out of the output unless the caller asks for them.
     bool bExportHiddenSlides = false;
+    // An explicit selection replaces the whole document, exactly like the PDF
+    // export.  A spreadsheet uses it to export cells, a sheet or a hidden sheet
+    // that the default pagination leaves out.
+    uno::Any aSelectedContent;
     std::vector<beans::PropertyValue> aArguments;
     collectArguments(rDescriptor, aArguments);
     if (debugEnabled())
@@ -279,6 +283,8 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
             rValue.Value >>= xStatusIndicator;
         else if (rValue.Name == "ExportHiddenSlides")
             rValue.Value >>= bExportHiddenSlides;
+        else if (rValue.Name == "Selection")
+            aSelectedContent = rValue.Value;
     }
     if (aTargetURL.isEmpty() && !xOutStream.is())
         return fail(u"arguments"_ustr, 0, u"No target file was given for the OFD export"_ustr);
@@ -288,8 +294,13 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
         return fail(u"document"_ustr, 0,
                     u"The document does not support XRenderable, cannot export OFD"_ustr);
 
+    // Without an explicit selection the pagination covers the whole document:
+    // every sheet of a spreadsheet, every page of a text document.
     uno::Any aSelection;
-    aSelection <<= mxDocument;
+    if (aSelectedContent.hasValue())
+        aSelection = aSelectedContent;
+    else
+        aSelection <<= mxDocument;
 
     // The recording device receives the drawing operations of every page.  It
     // is part of the render options from the first call on, because the modules
