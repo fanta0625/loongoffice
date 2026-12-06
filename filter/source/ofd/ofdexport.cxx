@@ -187,17 +187,55 @@ sal_Bool SAL_CALL ExportFilter::filter(const uno::Sequence<beans::PropertyValue>
     SolarMutexGuard aGuard;
     debugLog(u"ofd-export: start, "_ustr + OUString::number(rDescriptor.getLength())
              + u" argument(s)"_ustr);
-    for (const auto& rValue : rDescriptor)
-    {
-        OUString aText;
-        if (rValue.Value >>= aText)
-            debugLog(u"ofd-export:   "_ustr + rValue.Name + u" = "_ustr + aText);
-        else
-            debugLog(u"ofd-export:   "_ustr + rValue.Name + u" = <object>"_ustr);
-    }
     const bool bResult = exportDocument(rDescriptor);
     debugLog(u"ofd-export: finished: "_ustr + (bResult ? u"success"_ustr : u"failure"_ustr));
     return bResult;
+}
+
+/** Filter arguments, flattened.
+
+    A caller of XStorable::storeToURL() passes its FilterData as one argument
+    named "FilterData", while the command line hands the same values over as
+    individual arguments.  Both describe the same options, so they are collected
+    into one sequence. */
+void collectArguments(const uno::Sequence<beans::PropertyValue>& rDescriptor,
+                      std::vector<beans::PropertyValue>& rArguments)
+{
+    for (const auto& rValue : rDescriptor)
+    {
+        if (rValue.Name == "FilterData")
+        {
+            uno::Sequence<beans::PropertyValue> aNested;
+            if (rValue.Value >>= aNested)
+            {
+                collectArguments(aNested, rArguments);
+                continue;
+            }
+            // Scripting languages pass the sequence without its element type.
+            uno::Sequence<uno::Any> aUntyped;
+            if (rValue.Value >>= aUntyped)
+            {
+                bool bConverted = true;
+                std::vector<beans::PropertyValue> aValues;
+                for (const auto& rEntry : aUntyped)
+                {
+                    beans::PropertyValue aValue;
+                    if (!(rEntry >>= aValue))
+                    {
+                        bConverted = false;
+                        break;
+                    }
+                    aValues.push_back(aValue);
+                }
+                if (bConverted)
+                {
+                    rArguments.insert(rArguments.end(), aValues.begin(), aValues.end());
+                    continue;
+                }
+            }
+        }
+        rArguments.push_back(rValue);
+    }
 }
 
 bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDescriptor)
@@ -216,7 +254,22 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     // A presentation keeps hidden slides in the page sequence; like the PDF
     // export they stay out of the output unless the caller asks for them.
     bool bExportHiddenSlides = false;
-    for (const auto& rValue : rDescriptor)
+    std::vector<beans::PropertyValue> aArguments;
+    collectArguments(rDescriptor, aArguments);
+    if (debugEnabled())
+    {
+        debugLog(u"ofd-export: arguments after flattening: "_ustr
+                 + OUString::number(aArguments.size()));
+        for (const auto& rValue : aArguments)
+        {
+            OUString aText;
+            if (rValue.Value >>= aText)
+                debugLog(u"ofd-export:   "_ustr + rValue.Name + u" = "_ustr + aText);
+            else
+                debugLog(u"ofd-export:   "_ustr + rValue.Name + u" = <object>"_ustr);
+        }
+    }
+    for (const auto& rValue : aArguments)
     {
         if (rValue.Name == "FileName" || rValue.Name == "URL")
             rValue.Value >>= aTargetURL;

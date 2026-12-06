@@ -109,7 +109,8 @@ def main():
     with_hidden = f"{work}/impress-store-hidden.ofd"
     model.storeToURL(uno.systemPathToFileUrl(with_hidden),
                      (prop("FilterName", "impress_ofd_export"), prop("Overwrite", True),
-                      prop("FilterData", (prop("ExportHiddenSlides", True),))))
+                      prop("FilterData", uno.Any("[]com.sun.star.beans.PropertyValue",
+                                                 (prop("ExportHiddenSlides", True),)))))
     print("storeToURL(impress_ofd_export, ExportHiddenSlides):", with_hidden)
     report["storeHidden"] = with_hidden
 

@@ -2,18 +2,28 @@
 """Compares the native OFD export of a presentation with the native PDF export.
 
 The PDF of the same build and the same input is the reference: page count, page
-order (the ``SLIDE-<n>`` markers), page geometry per page and the rendered
-pages.  The OFD side is read as a package (zip) and, for the rendering
-comparison, through the independent ofdrw reader of ``ofdcheck``.
+order (the ``SLIDE-<n>`` markers), page geometry and the rendered pages.  The
+OFD side is read as a package (zip) and, for the rendering comparison, through
+the independent ofdrw reader of ``ofdcheck``.
+
+Two properties of the reference limit what it can prove:
+
+* the PDF export uses the print area of the document as the page size, so a
+  deck whose slides use different master page sizes comes out at one size.  The
+  ``--manifest`` written by ``make-impress-sample.py`` therefore carries the
+  expected PhysicalBox of every exported page, and the PDF size is only
+  compared where it matches the slide size.
+* hidden slides are not exported by the default PDF export either, so a
+  manifest that lists a hidden slide only matches an OFD export made with
+  ``ExportHiddenSlides`` when the hidden page is skipped on both sides.
 
     check-impress-ofd.py <file.ofd> <reference.pdf> <work-dir>
+                         [--manifest sample.odp.json]
                          [--expect-hidden] [--dpi 40] [--tolerance-mm 1.0]
                          [--max-difference 8.0]
-
-``--expect-hidden`` says that the export was made with ``ExportHiddenSlides``;
-the hidden slide then has to appear at its own position in the page order.
 """
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -54,13 +64,6 @@ def pdf_pages(path, work_dir, dpi):
     """Renders and reads the pages of the reference PDF."""
     from PIL import Image
 
-    prefix = os.path.join(work_dir, "pdf-page")
-    subprocess.run(["pdftoppm", "-r", str(dpi), "-png", path, prefix],
-                   check=True, capture_output=True)
-    # The PDF points of a page are its pixels at 72 dpi.
-    point_prefix = os.path.join(work_dir, "pdf-points")
-    subprocess.run(["pdftoppm", "-r", "72", "-png", path, point_prefix],
-                   check=True, capture_output=True)
     count = 0
     with subprocess.Popen(["pdfinfo", path], stdout=subprocess.PIPE,
                           text=True) as process:
@@ -69,8 +72,14 @@ def pdf_pages(path, work_dir, dpi):
                 count = int(line.split()[1])
     pages = []
     for index in range(1, count + 1):
-        rendered = f"{prefix}-{index:02d}.png"
-        points = f"{point_prefix}-{index:02d}.png"
+        rendered = os.path.join(work_dir, f"pdf-page-{index:02d}.png")
+        points = os.path.join(work_dir, f"pdf-points-{index:02d}.png")
+        # The PDF points of a page are its pixels at 72 dpi.
+        for dpi_value, target in ((dpi, rendered), (72, points)):
+            subprocess.run(["pdftoppm", "-r", str(dpi_value), "-f", str(index),
+                            "-l", str(index), "-singlefile", "-png", path,
+                            target[:-len(".png")]],
+                           check=True, capture_output=True)
         if not os.path.exists(rendered) or not os.path.exists(points):
             raise SystemExit(f"missing rendering of PDF page {index}")
         width, height = Image.open(points).size
@@ -115,6 +124,7 @@ def main():
     parser.add_argument("ofd")
     parser.add_argument("pdf")
     parser.add_argument("work")
+    parser.add_argument("--manifest")
     parser.add_argument("--expect-hidden", action="store_true")
     parser.add_argument("--dpi", type=int, default=40)
     parser.add_argument("--tolerance-mm", type=float, default=1.0)
@@ -124,45 +134,82 @@ def main():
     os.makedirs(args.work, exist_ok=True)
     failures = []
 
+    manifest = None
+    if args.manifest:
+        with open(args.manifest, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+
     ofd = objects_ofd(args.ofd)
     pdf = pdf_pages(args.pdf, args.work, args.dpi)
 
+    # The reference PDF never contains hidden slides; the OFD only does when the
+    # export asked for them.
+    reference = pdf
+    referenced = ofd
+    hidden = []
+    if args.expect_hidden:
+        hidden = list(manifest["hiddenSlides"]) if manifest else []
+        referenced = [page for page in ofd
+                      if not (page["markers"] and page["markers"][0] in hidden)]
+
     print(f"ofd: {args.ofd}")
     print(f"reference pdf: {args.pdf}")
-    print(f"pages: ofd {len(ofd)}, pdf {len(pdf)}")
-    if len(ofd) != len(pdf):
-        failures.append(f"page count: ofd {len(ofd)} != pdf {len(pdf)}")
+    print(f"pages: ofd {len(ofd)} ({len(referenced)} compared), pdf {len(pdf)}")
+    if len(referenced) != len(reference):
+        failures.append(f"page count: ofd {len(referenced)} != pdf {len(reference)}")
 
     print(f"{'page':>4} {'ofd mm':>16} {'pdf mm':>16} {'texts':>5} {'paths':>5} "
           f"{'images':>6} {'markers':>14} {'difference':>10}")
-    for index in range(min(len(ofd), len(pdf))):
-        page, reference = ofd[index], pdf[index]
-        difference_mm = max(abs(page["width"] - reference["width"]),
-                            abs(page["height"] - reference["height"]))
-        rendered_ofd = render_ofd_page(args.ofd, index + 1, args.dpi, args.work)
-        diff = difference(rendered_ofd, reference["image"])
+    for index in range(min(len(referenced), len(reference))):
+        page, pdf_page = referenced[index], reference[index]
+        expected_width = page["width"]
+        expected_height = page["height"]
+        size_note = ""
+        if manifest and index < len(manifest["pages"]):
+            entry = manifest["pages"][index]
+            expected_width = entry["width"]
+            expected_height = entry["height"]
+        size_error = max(abs(page["width"] - expected_width),
+                         abs(page["height"] - expected_height))
+        pdf_matches = max(abs(pdf_page["width"] - expected_width),
+                          abs(pdf_page["height"] - expected_height)) <= args.tolerance_mm
+        diff = None
+        if pdf_matches:
+            rendered_ofd = render_ofd_page(args.ofd, index + 1, args.dpi, args.work)
+            diff = difference(rendered_ofd, pdf_page["image"])
+        else:
+            size_note = " (the pdf uses the document print area)"
         print(f"{index + 1:>4} "
               f"{page['width']:7.2f} x {page['height']:6.2f} "
-              f"{reference['width']:7.2f} x {reference['height']:6.2f} "
+              f"{pdf_page['width']:7.2f} x {pdf_page['height']:6.2f} "
               f"{page['textObjects']:>5} {page['pathObjects']:>5} "
               f"{page['imageObjects']:>6} "
-              f"{','.join(str(m) for m in page['markers']):>14} {diff:10.2f}")
-        if difference_mm > args.tolerance_mm:
+              f"{','.join(str(m) for m in page['markers']):>14} "
+              f"{(f'{diff:10.2f}' if diff is not None else '        --')}{size_note}")
+        if size_error > args.tolerance_mm:
             failures.append(f"page {index + 1}: ofd {page['width']:.2f}x{page['height']:.2f} mm "
-                            f"but pdf {reference['width']:.2f}x{reference['height']:.2f} mm")
-        if page["markers"] != reference["markers"]:
+                            f"but {expected_width:.2f}x{expected_height:.2f} mm expected")
+        if not pdf_matches:
+            print(f"     reference size {pdf_page['width']:.2f}x{pdf_page['height']:.2f} mm "
+                  f"differs from the slide, no rendering comparison")
+        if page["markers"] != pdf_page["markers"]:
             failures.append(f"page {index + 1}: markers {page['markers']} "
-                            f"!= pdf {reference['markers']}")
-        if page["textObjects"] == 0 and reference["markers"]:
+                            f"!= pdf {pdf_page['markers']}")
+        if page["textObjects"] == 0 and pdf_page["markers"]:
             failures.append(f"page {index + 1}: the reference has text, the OFD has none")
-        if diff > args.max_difference:
+        if diff is not None and diff > args.max_difference:
             failures.append(f"page {index + 1}: rendering differs by {diff:.2f} "
                             f"(limit {args.max_difference})")
 
     order = [marker for page in ofd for marker in page["markers"]]
-    expected = list(range(1, 9))
-    if not args.expect_hidden:
-        expected.remove(7)
+    if manifest:
+        expected = [entry["marker"] for entry in manifest["pages"]]
+        if args.expect_hidden:
+            expected = sorted(expected + manifest["hiddenSlides"])
+    else:
+        expected = list(range(1, 9))
+        if not args.expect_hidden:
+            expected.remove(7)
     print(f"slide order in the OFD: {order}")
     print(f"expected slide order:   {expected}")
     if order != expected:

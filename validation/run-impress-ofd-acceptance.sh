@@ -27,7 +27,9 @@ mkdir -p "$WORK/cli"
 rm -rf "/tmp/loong-impress-ofd-$PORT"
 rm -f "$WORK"/.~lock.*# || true
 
-export SAL_USE_VCLPLUGIN=gen
+# Headless: the office uses the svp plugin.  Forcing "gen" here makes the
+# presentation app abort, because it has no display to draw its windows on.
+unset SAL_USE_VCLPLUGIN
 export LO_OFD_DEBUG=${LO_OFD_DEBUG:-1}
 
 cleanup() {
@@ -104,28 +106,29 @@ if [ -f "$CLI_OFD" ] && [ -f "$CLI_PDF" ]; then
     echo
     echo "=== command line OFD against the native PDF ==="
     python3 "$HERE/check-impress-ofd.py" "$CLI_OFD" "$CLI_PDF" "$WORK/check-cli" \
-        || STATUS=1
+        --manifest "$SAMPLE.json" || STATUS=1
 fi
 
 if [ -f "$WORK/impress-store.ofd" ] && [ -f "$WORK/impress-reference.pdf" ]; then
     echo
     echo "=== storeToURL OFD against the native PDF ==="
     python3 "$HERE/check-impress-ofd.py" "$WORK/impress-store.ofd" \
-        "$WORK/impress-reference.pdf" "$WORK/check-store" || STATUS=1
+        "$WORK/impress-reference.pdf" "$WORK/check-store" --manifest "$SAMPLE.json" || STATUS=1
 fi
 
 if [ -f "$WORK/impress-store-hidden.ofd" ]; then
     echo
     echo "=== storeToURL OFD with ExportHiddenSlides against the native PDF ==="
     python3 "$HERE/check-impress-ofd.py" "$WORK/impress-store-hidden.ofd" \
-        "$WORK/impress-reference.pdf" "$WORK/check-hidden" --expect-hidden || STATUS=1
+        "$WORK/impress-reference.pdf" "$WORK/check-hidden" --expect-hidden \
+        --manifest "$SAMPLE.json" || STATUS=1
 fi
 
 if [ -f "$WORK/impress-menu.ofd" ] && [ -f "$WORK/impress-reference.pdf" ]; then
     echo
     echo "=== File > Export slot OFD against the native PDF ==="
     python3 "$HERE/check-impress-ofd.py" "$WORK/impress-menu.ofd" \
-        "$WORK/impress-reference.pdf" "$WORK/check-menu" || STATUS=1
+        "$WORK/impress-reference.pdf" "$WORK/check-menu" --manifest "$SAMPLE.json" || STATUS=1
 fi
 
 # --- independent reader ---------------------------------------------------

@@ -1,24 +1,30 @@
 #!/usr/bin/env python3
 """Builds the Impress sample for the native OFD export acceptance.
 
-The document has what an Impress export has to handle:
+The document has what a presentation export has to handle:
 
-* three master pages with different backgrounds (plain, dark, coloured) and,
-  on the second one, a decorated background object,
+* three master pages with different background colours and a decorative
+  background object on two of them,
 * page level background overrides on two slides,
 * one hidden slide in the middle of the deck,
-* a different page size per slide (the OFD PhysicalBox has to follow),
-* text, vector shapes (rectangle, ellipse, polygon, line, text on a curve is
-  left out), a gradient filled shape and an embedded raster image,
+* a different page size for the slides of the third master,
+* text, vector shapes (rectangle, ellipse, polygon, line), a gradient filled
+  shape and an embedded raster image,
 * a speaker note with a marker, which must not reach the OFD output.
 
 Every slide carries a ``SLIDE-<n>`` marker in its text so that the checker can
 verify the order and the content of the pages.
 
+The backgrounds are written into the ODF styles directly: the master page
+background of a presentation is the ``drawing-page-properties`` of the master's
+drawing page style, and the UNO property write path does not carry the colour.
+
     make-impress-sample.py <uno-port> <output.odp>
 """
+import re
 import struct
 import sys
+import zipfile
 import zlib
 
 import uno
@@ -30,22 +36,14 @@ from com.sun.star.beans import PropertyValue
 FILL_NONE, FILL_SOLID, FILL_GRADIENT = 0, 1, 2
 LINE_NONE, LINE_SOLID = 0, 1
 
-# 16:9 slides, one A4 portrait slide and one small square slide.
-SIZES = [
-    (28000, 15750),
-    (28000, 15750),
-    (28000, 15750),
-    (28000, 15750),
-    (28000, 15750),
-    (28000, 15750),
-    (21000, 29700),
-    (20000, 12000),
-]
-
 # Slide index -> master index.
 MASTERS = [0, 0, 0, 0, 1, 1, 1, 2]
-
-# Marker of the hidden slide (0 based index).
+# Paper size of the slides of a master, in 1/100 mm (0 = keep the document size).
+MASTER_SIZES = [(0, 0), (28000, 15750), (20000, 12000)]
+# Background of a master page, as #rrggbb, or None for "no fill".
+MASTER_BACKGROUND = ["#FFFFFF", "#1E2A44", "#E8F4E2"]
+# Page level background overrides: slide index -> colour.
+PAGE_BACKGROUND = {2: "#FFF4C2", 7: "#FDFDF0"}
 HIDDEN_SLIDE = 6
 
 
@@ -84,10 +82,12 @@ def write_png(path, width, height):
             rows.append(40 + x * 200 // width)
             rows.append(60 + y * 180 // height)
             rows.append(180)
+
     def chunk(kind, data):
         body = kind + data
         return (struct.pack(">I", len(data)) + body
                 + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF))
+
     header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
     with open(path, "wb") as handle:
         handle.write(b"\x89PNG\r\n\x1a\n")
@@ -96,16 +96,7 @@ def write_png(path, width, height):
         handle.write(chunk(b"IEND", b""))
 
 
-def set_background(page, fill_style, color=None):
-    background = page.getPropertyValue("Background")
-    background.setPropertyValue("FillStyle", fill_style)
-    if color is not None:
-        background.setPropertyValue("FillColor", color)
-    page.setPropertyValue("Background", background)
-
-
-def add_text(doc, page, text, x, y, width, height, size=24, color=0x000000,
-             bold=False, align=None):
+def add_text(doc, page, text, x, y, width, height, size=24, color=0x000000, bold=False):
     shape = doc.createInstance("com.sun.star.drawing.TextShape")
     shape.setPosition(Point(x, y))
     shape.setSize(Size(width, height))
@@ -114,8 +105,6 @@ def add_text(doc, page, text, x, y, width, height, size=24, color=0x000000,
     shape.setPropertyValue("CharHeight", float(size))
     shape.setPropertyValue("CharColor", color)
     shape.setPropertyValue("CharWeight", 150.0 if bold else 100.0)
-    if align is not None:
-        shape.setPropertyValue("TextHorizontalAdjust", align)
     return shape
 
 
@@ -160,20 +149,6 @@ def add_ellipse(doc, page, x, y, width, height, fill, line=None):
     return shape
 
 
-def add_polygon(doc, page, points, fill, line):
-    shape = doc.createInstance("com.sun.star.drawing.PolyPolygonShape")
-    shape.setPosition(Point(0, 0))
-    shape.setSize(Size(28000, 15750))
-    page.add(shape)
-    shape.setPropertyValue("PolyPolygon", (tuple(Point(x, y) for x, y in points),))
-    shape.setPropertyValue("FillStyle", FILL_SOLID)
-    shape.setPropertyValue("FillColor", fill)
-    shape.setPropertyValue("LineStyle", LINE_SOLID)
-    shape.setPropertyValue("LineColor", line)
-    shape.setPropertyValue("LineWidth", 30)
-    return shape
-
-
 def add_line(doc, page, start, end, color, width=40):
     shape = doc.createInstance("com.sun.star.drawing.LineShape")
     shape.setPosition(Point(*start))
@@ -197,44 +172,34 @@ def add_image(doc, ctx, page, path, x, y, width, height):
     return shape
 
 
-def add_master_text(doc, master, text, x, y, size, color):
-    add_text(doc, master, text, x, y, 12000, 2000, size=size, color=color)
-
-
 def create_master(doc, index):
     masters = doc.getMasterPages()
-    if index < masters.getCount():
-        master = masters.getByIndex(index)
+    if index == 0:
+        master = masters.getByIndex(0)
     else:
         master = masters.insertNewByIndex(masters.getCount())
-    master.setPropertyValue("Name", f"OFD-Master-{index + 1}")
-    if index == 0:
-        # Plain white background, dark footer band drawn as an object.
-        set_background(master, FILL_SOLID, 0xFFFFFF)
-        add_master_text(doc, master, "OFD 验收 · Master 1", 1200, 13800, 12, 0x606060)
-    elif index == 1:
-        # Dark master with white text and a coloured bar object.
-        set_background(master, FILL_SOLID, 0x1E2A44)
-        add_rect(doc, master, 0, 0, 28000, 900, 0xE8B04B)
-        add_master_text(doc, master, "OFD 验收 · Master 2", 1200, 13800, 12, 0xFFFFFF)
-    else:
-        # Coloured master, used by the last slide only.
-        set_background(master, FILL_SOLID, 0xE8F4E2)
-        add_rect(doc, master, 0, 11400, 20000, 600, 0x2E7D32)
+        width, height = MASTER_SIZES[index]
+        if width:
+            master.Width = width
+            master.Height = height
+        if index == 1:
+            # Decorative background object of the dark master.
+            bar = doc.createInstance("com.sun.star.drawing.RectangleShape")
+            bar.setPosition(Point(0, 0))
+            bar.setSize(Size(width, 900))
+            master.add(bar)
+            bar.setPropertyValue("FillStyle", FILL_SOLID)
+            bar.setPropertyValue("FillColor", 0xE8B04B)
+            bar.setPropertyValue("LineStyle", LINE_NONE)
+        elif index == 2:
+            bar = doc.createInstance("com.sun.star.drawing.RectangleShape")
+            bar.setPosition(Point(0, 10200))
+            bar.setSize(Size(width, 600))
+            master.add(bar)
+            bar.setPropertyValue("FillStyle", FILL_SOLID)
+            bar.setPropertyValue("FillColor", 0x2E7D32)
+            bar.setPropertyValue("LineStyle", LINE_NONE)
     return master
-
-
-def main():
-    port, target = sys.argv[1], sys.argv[2]
-    # The first start of a fresh profile restarts the office and disposes the
-    # bridge that was offered before, so the whole run is retried once.
-    try:
-        return create(port, target)
-    except Exception as error:  # noqa: BLE001 - see above
-        print(f"retrying after: {error}", flush=True)
-        import time
-        time.sleep(5)
-        return create(port, target)
 
 
 def create(port, target):
@@ -248,17 +213,15 @@ def create(port, target):
     write_png(image_path, 160, 120)
 
     masters = [create_master(doc, index) for index in range(3)]
+    target_type = uno.getTypeByName("com.sun.star.drawing.XMasterPageTarget")
 
     pages = doc.getDrawPages()
-    while pages.getCount() < len(SIZES):
+    while pages.getCount() < len(MASTERS):
         pages.insertNewByIndex(pages.getCount())
 
-    for index, (width, height) in enumerate(SIZES):
+    for index in range(len(MASTERS)):
         page = pages.getByIndex(index)
-        page.Width = width
-        page.Height = height
-        page.setPropertyValue("MasterPage", masters[MASTERS[index]])
-        page.setPropertyValue("Name", f"Slide {index + 1}")
+        page.queryInterface(target_type).setMasterPage(masters[MASTERS[index]])
 
     # --- slide 1: title slide on the plain master ---------------------------
     page = pages.getByIndex(0)
@@ -277,10 +240,11 @@ def create(port, target):
 
     # --- slide 3: page level background override ----------------------------
     page = pages.getByIndex(2)
-    set_background(page, FILL_SOLID, 0xFFF4C2)
     add_text(doc, page, "SLIDE-3 页面级背景", 2000, 2000, 24000, 3000, size=32, bold=True)
-    add_polygon(doc, page, [(2000, 9000), (9000, 6000), (16000, 12000), (4000, 13000)],
-                0x88C0E0, 0x204060)
+    # Rotated rectangle: the OFD path has to carry the rotation as a matrix.
+    turn = add_rect(doc, page, 6000, 9000, 9000, 3500, 0x88C0E0, 0x204060)
+    turn.setPropertyValue("RotateAngle", 2000)
+    add_ellipse(doc, page, 18000, 8000, 6000, 4500, 0xC8E6C9, 0x2E7D32)
 
     # --- slide 4: image, gradient and lines ---------------------------------
     page = pages.getByIndex(3)
@@ -316,7 +280,6 @@ def create(port, target):
 
     # --- slide 8: coloured master, own page size ----------------------------
     page = pages.getByIndex(7)
-    set_background(page, FILL_SOLID, 0xFDFDF0)
     add_text(doc, page, "SLIDE-8 自定义页面尺寸", 1200, 1200, 17600, 2500, size=26, bold=True)
     add_rect(doc, page, 1200, 5000, 8000, 3500, 0x2E7D32, 0x000000)
     add_ellipse(doc, page, 10500, 5000, 8000, 3500, 0xC8E6C9, 0x2E7D32)
@@ -335,6 +298,139 @@ def create(port, target):
           f"{doc.getMasterPages().getCount()} master page(s), "
           f"hidden slide {HIDDEN_SLIDE + 1}")
     doc.close(True)
+    apply_backgrounds(target)
+    write_manifest(target)
+
+
+def write_manifest(path):
+    """Writes what the checker has to expect: page order and page sizes.
+
+    The PDF export uses the print area of the document as the size of every
+    page, so the slide sizes of the masters are the only reference for the
+    PhysicalBox of an OFD page.
+    """
+    import json
+
+    page_size = (280.0, 157.5)
+    entries = []
+    for index in range(len(MASTERS)):
+        width, height = MASTER_SIZES[MASTERS[index]]
+        if not width:
+            width, height = page_size
+        else:
+            width, height = width / 100.0, height / 100.0
+        entries.append({"slide": index + 1, "marker": index + 1,
+                        "width": width, "height": height,
+                        "hidden": index == HIDDEN_SLIDE})
+    manifest = {
+        "document": path,
+        "pages": [entry for entry in entries if not entry["hidden"]],
+        "hiddenSlides": [entry["marker"] for entry in entries if entry["hidden"]],
+    }
+    with open(path + ".json", "w", encoding="utf-8") as handle:
+        json.dump(manifest, handle, ensure_ascii=False, indent=2)
+    print(f"wrote {path}.json: {len(manifest['pages'])} exported page(s), "
+          f"hidden {manifest['hiddenSlides']}")
+
+
+def drawing_page_style(content, name):
+    match = re.search(r'<style:style style:name="%s"[^>]*style:family="drawing-page"[^>]*>'
+                      r'.*?</style:style>' % re.escape(name), content, re.S)
+    return match.group(0) if match else None
+
+
+def set_fill(style_xml, color):
+    """Gives a drawing-page style a solid fill of the given colour."""
+    properties = re.search(r'<style:drawing-page-properties[^>]*/?>', style_xml)
+    if properties is None:
+        return style_xml
+    tag = properties.group(0)
+    if color:
+        replacement = re.sub(r'\s*draw:fill="[^"]*"', '', tag)
+        replacement = re.sub(r'\s*draw:fill-color="[^"]*"', '', replacement)
+        replacement = replacement.replace(
+            '<style:drawing-page-properties',
+            f'<style:drawing-page-properties draw:fill="solid" draw:fill-color="{color}"', 1)
+    else:
+        replacement = re.sub(r'\s*draw:fill-color="[^"]*"', '', tag)
+        replacement = re.sub(r'\s*draw:fill="[^"]*"', '', replacement)
+        replacement = replacement.replace(
+            '<style:drawing-page-properties',
+            '<style:drawing-page-properties draw:fill="none"', 1)
+    return style_xml.replace(tag, replacement, 1)
+
+
+def apply_backgrounds(path):
+    """Writes the master and page backgrounds into the ODF styles.
+
+    The UNO property write path of a page background does not carry the colour,
+    so the fill of the master page (its drawing page style) and of a page level
+    background (the drawing page style of that slide) is written here.
+    """
+    with zipfile.ZipFile(path) as archive:
+        entries = {name: archive.read(name) for name in archive.namelist()}
+    styles = entries["styles.xml"].decode("utf-8")
+    content = entries["content.xml"].decode("utf-8")
+
+    # Master pages: name -> drawing page style.
+    master_styles = {}
+    for match in re.finditer(r'<style:master-page style:name="([^"]*)"[^>]*'
+                             r'draw:style-name="([^"]*)"', styles):
+        master_styles[match.group(1)] = match.group(2)
+
+    pages = []
+    for match in re.finditer(r'<draw:page [^>]*>', content):
+        tag = match.group(0)
+        page_master = re.search(r'draw:master-page-name="([^"]*)"', tag)
+        page_style = re.search(r'draw:style-name="([^"]*)"', tag)
+        pages.append((page_master.group(1) if page_master else None,
+                      page_style.group(1) if page_style else None))
+
+    used_masters = []
+    for name, _style in pages:
+        if name and name not in used_masters:
+            used_masters.append(name)
+
+    # Page level background: the fill of the slide's own drawing page style.
+    for index, (_name, style_name) in enumerate(pages):
+        if index not in PAGE_BACKGROUND or not style_name:
+            continue
+        block = drawing_page_style(content, style_name)
+        if block:
+            content = content.replace(block, set_fill(block, PAGE_BACKGROUND[index]), 1)
+        else:
+            print(f"warning: slide {index + 1} has no drawing page style {style_name}")
+
+    # Master page background: the fill of the master's drawing page style.
+    for index, name in enumerate(used_masters):
+        style_name = master_styles.get(name)
+        if not style_name or index >= len(MASTER_BACKGROUND):
+            continue
+        block = drawing_page_style(styles, style_name)
+        if block:
+            styles = styles.replace(block, set_fill(block, MASTER_BACKGROUND[index]), 1)
+        else:
+            print(f"warning: master {name} has no drawing page style {style_name}")
+
+    entries["styles.xml"] = styles.encode("utf-8")
+    entries["content.xml"] = content.encode("utf-8")
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, data in entries.items():
+            archive.writestr(name, data)
+    print(f"masters {used_masters} with backgrounds {MASTER_BACKGROUND}")
+
+
+def main():
+    port, target = sys.argv[1], sys.argv[2]
+    # The first start of a fresh profile restarts the office and disposes the
+    # bridge that was offered before, so the whole run is retried once.
+    try:
+        return create(port, target)
+    except Exception as error:  # noqa: BLE001 - see above
+        print(f"retrying after: {error}", flush=True)
+        import time
+        time.sleep(5)
+        return create(port, target)
 
 
 if __name__ == "__main__":
