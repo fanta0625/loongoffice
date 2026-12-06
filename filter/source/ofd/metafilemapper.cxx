@@ -14,9 +14,11 @@
 #include <basegfx/polygon/b2dpolypolygon.hxx>
 #include <basegfx/polygon/b2dpolypolygontools.hxx>
 #include <basegfx/range/b2drange.hxx>
+#include <o3tl/unit_conversion.hxx>
 #include <rtl/math.hxx>
 #include <sal/log.hxx>
 #include <tools/fract.hxx>
+#include <tools/mapunit.hxx>
 #include <tools/poly.hxx>
 #include <tools/stream.hxx>
 #include <vcl/bitmap.hxx>
@@ -41,6 +43,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -244,6 +247,12 @@ struct MapperState
     double alpha = 1.0;
     /// Clip areas in page millimetres; every entry further restricts the area.
     std::vector<basegfx::B2DPolyPolygon> clip;
+    /// Page millimetres of the origin of the device a float transparency group is
+    /// replayed on, unset outside of a group.  VCL draws the content of a group
+    /// into a buffer that starts at the top left corner of the target rectangle,
+    /// so an absolute map mode recorded inside the group is relative to that
+    /// corner and not to the origin of the page.
+    std::optional<basegfx::B2DPoint> groupOrigin;
 };
 
 struct Statistics
@@ -258,6 +267,30 @@ struct Statistics
 sal_uInt8 maskTransparency(const ::Color& rColor, sal_uInt16 nIntensity)
 {
     return sal_uInt8(std::lround(double(rColor.GetLuminance()) * nIntensity / 100.0));
+}
+
+/** Millimetres that one logical unit of a map mode unit covers.  Returns false
+    for units that have no size of their own: page pixels depend on the device
+    resolution, a relative unit is defined by the map mode it is applied to and
+    the system fonts depend on the system. */
+bool mapUnitToMM(MapUnit eUnit, double& rMMPerUnit)
+{
+    switch (eUnit)
+    {
+        case MapUnit::MapPixel:
+        case MapUnit::MapRelative:
+        case MapUnit::MapSysFont:
+        case MapUnit::MapAppFont:
+            return false;
+        default:
+            break;
+    }
+    const auto [nMul, nDiv]
+        = o3tl::getConversionMulDiv(MapToO3tlLength(eUnit), o3tl::Length::mm100);
+    if (nMul == 0 || nDiv == 0)
+        return false;
+    rMMPerUnit = double(nMul) / double(nDiv) * constMMPerLogical;
+    return rMMPerUnit > 0.0;
 }
 
 /** Map mode that replays the content metafile of a float transparency group in
@@ -278,9 +311,8 @@ bool groupMapMode(const GDIMetaFile& rMetaFile, const tools::Rectangle& rTarget,
 {
     const MapMode aPrefMapMode(rMetaFile.GetPrefMapMode());
     const MapUnit eUnit = aPrefMapMode.GetMapUnit();
-    // Page pixels are not defined here, and a relative unit has no size of its
-    // own; both cannot be mapped to a page position.
-    if (eUnit == MapUnit::MapPixel || eUnit == MapUnit::MapRelative)
+    double nMMPerUnit = 0.0;
+    if (!mapUnitToMM(eUnit, nMMPerUnit))
         return false;
 
     const Size aPrefSize = rMetaFile.GetPrefSize();
@@ -291,16 +323,9 @@ bool groupMapMode(const GDIMetaFile& rMetaFile, const tools::Rectangle& rTarget,
     if (!isUsable(aTarget) || aTarget.getWidth() <= 0.0 || aTarget.getHeight() <= 0.0)
         return false;
 
-    // Millimetres per logical unit of the preferred map mode at scale 1.  The
-    // preferred scale of the metafile is deliberately not used, see above.
-    const MapMode aUnitMode(eUnit, Point(), Fraction(1), Fraction(1));
-    const double nMMPerUnitX = toMM(1, aUnitMode, false);
-    const double nMMPerUnitY = toMM(1, aUnitMode, true);
-    if (nMMPerUnitX <= 0.0 || nMMPerUnitY <= 0.0)
-        return false;
-
     // Millimetres that one logical unit of the group covers once its preferred
-    // size is scaled onto the target rectangle.
+    // size is scaled onto the target rectangle.  The preferred scale of the
+    // metafile is deliberately not used, see above.
     const double nGroupMMPerUnitX = aTarget.getWidth() / aPrefSize.Width();
     const double nGroupMMPerUnitY = aTarget.getHeight() / aPrefSize.Height();
 
@@ -315,8 +340,8 @@ bool groupMapMode(const GDIMetaFile& rMetaFile, const tools::Rectangle& rTarget,
     rResult = MapMode(eUnit,
                       Point(tools::Long(std::lround(nOriginX)),
                             tools::Long(std::lround(nOriginY))),
-                      Fraction(nGroupMMPerUnitX / nMMPerUnitX),
-                      Fraction(nGroupMMPerUnitY / nMMPerUnitY));
+                      Fraction(nGroupMMPerUnitX / nMMPerUnit),
+                      Fraction(nGroupMMPerUnitY / nMMPerUnit));
     return true;
 }
 
@@ -354,6 +379,9 @@ struct MetaFileMapper::Impl
     /// ranges collected, so that the group can be mapped as one composite.
     bool dryRun = false;
     std::vector<basegfx::B2DRange> objectRanges;
+    /// Set when the map mode of a probed group cannot be resolved, so that the
+    /// group is replayed as a whole instead of mapping its objects.
+    bool groupUnmappable = false;
 
     Impl(Package& rPackage, sal_Int32 nPageIndex, double nWidth, double nHeight)
         : package(rPackage)
@@ -676,9 +704,77 @@ struct MetaFileMapper::Impl
                        const std::vector<double>& rAdvances, const MapperState& rState);
     void addGlyphOutlines(const OUString& rText, const basegfx::B2DPoint& rBaseline,
                           const MapperState& rState);
+    bool applyMapMode(const MapMode& rRecorded, MapperState& rState);
     void processActions(const GDIMetaFile& rMetaFile, MapperState& rState, int nDepth);
     void processAction(const MetaAction& rAction, MapperState& rState, int nDepth);
 };
+
+/** Applies a map mode recorded in the metafile to the state of the replay.
+
+    VCL executes MetaMapModeAction as OutputDevice::SetMapMode(), so a map mode
+    of an absolute unit replaces the map mode the replay started with.  Inside a
+    transparency group that start is the mapping of the group onto the page, but
+    the device of the group keeps its own origin, so only the scaling of the
+    group is lost - see the groupOrigin member.
+
+    A MapUnit::MapRelative map mode is relative to the current one and keeps its
+    unit: OutputDevice::SetMapMode() multiplies the scale of the current map mode
+    by the relative scale and divides the origin of the current map mode by it
+    before it adds the recorded origin.  The page position of everything drawn
+    with the current map mode is therefore the base of the relative one, and the
+    recorded coordinates become finer or coarser by its scale.
+
+    Returns false when the map mode has no usable mapping. */
+bool MetaFileMapper::Impl::applyMapMode(const MapMode& rRecorded, MapperState& rState)
+{
+    const MapUnit eUnit = rRecorded.GetMapUnit();
+    if (eUnit != MapUnit::MapRelative)
+    {
+        if (!rState.groupOrigin)
+        {
+            rState.mapMode = rRecorded;
+            return true;
+        }
+        double nMMPerUnit = 0.0;
+        const double nScaleX = static_cast<double>(rRecorded.GetScaleX());
+        const double nScaleY = static_cast<double>(rRecorded.GetScaleY());
+        if (!mapUnitToMM(eUnit, nMMPerUnit) || nScaleX == 0.0 || nScaleY == 0.0)
+            return false;
+        // The recorded origin is relative to the origin of the device the group
+        // is replayed on, which is the top left corner of its buffer in page
+        // millimetres.  The origin of a map mode is expressed in its own logical
+        // units, so the corner is converted back through the new mapping.
+        const Point aRecorded(rRecorded.GetOrigin());
+        rState.mapMode
+            = MapMode(eUnit,
+                      Point(tools::Long(std::lround(rState.groupOrigin->getX()
+                                                    / (nMMPerUnit * nScaleX)
+                                                    + aRecorded.X())),
+                            tools::Long(std::lround(rState.groupOrigin->getY()
+                                                    / (nMMPerUnit * nScaleY)
+                                                    + aRecorded.Y()))),
+                      rRecorded.GetScaleX(), rRecorded.GetScaleY());
+        return true;
+    }
+
+    const Fraction aRelativeX(rRecorded.GetScaleX());
+    const Fraction aRelativeY(rRecorded.GetScaleY());
+    if (aRelativeX.GetNumerator() == 0 || aRelativeY.GetNumerator() == 0)
+        return false;
+    const MapMode aCurrent(rState.mapMode);
+    if (aCurrent.GetMapUnit() == MapUnit::MapRelative)
+        return false;
+    const Point aOrigin(aCurrent.GetOrigin());
+    const Point aRecorded(rRecorded.GetOrigin());
+    const Fraction aOriginX = Fraction(aOrigin.X()) / aRelativeX + Fraction(aRecorded.X());
+    const Fraction aOriginY = Fraction(aOrigin.Y()) / aRelativeY + Fraction(aRecorded.Y());
+    rState.mapMode = MapMode(
+        aCurrent.GetMapUnit(),
+        Point(tools::Long(std::lround(static_cast<double>(aOriginX))),
+              tools::Long(std::lround(static_cast<double>(aOriginY)))),
+        aCurrent.GetScaleX() * aRelativeX, aCurrent.GetScaleY() * aRelativeY);
+    return true;
+}
 
 void MetaFileMapper::Impl::addGlyphOutlines(const OUString& rText,
                                             const basegfx::B2DPoint& rBaseline,
@@ -864,8 +960,20 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
     switch (rAction.GetType())
     {
         case MetaActionType::MAPMODE:
-            rState.mapMode = static_cast<const MetaMapModeAction&>(rAction).GetMapMode();
+        {
+            const auto& rMapMode = static_cast<const MetaMapModeAction&>(rAction);
+            if (!applyMapMode(rMapMode.GetMapMode(), rState))
+            {
+                if (rState.groupOrigin)
+                {
+                    groupUnmappable = true;
+                    return;
+                }
+                degrade(u"mapmode"_ustr,
+                        u"the map mode of the recording has no usable scale"_ustr);
+            }
             return;
+        }
         case MetaActionType::PUSH:
             stateStack.push_back(rState);
             return;
@@ -1215,51 +1323,82 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
                     return;
                 }
 
+                // VCL replays the content of the group on a buffer that covers the
+                // target rectangle intersected with the page and with the clip of
+                // the recording, and clips the content of the group to it.  The
+                // origin of that buffer is the corner an absolute map mode inside
+                // the group refers to, see applyMapMode().
+                basegfx::B2DRange aBuffer = toMM(aTarget, rState.mapMode);
+                const basegfx::B2DRange aVisible = clipRange(rState);
+                if (isUsable(aVisible) && !aVisible.isEmpty())
+                    aBuffer.intersect(aVisible);
+                if (!isUsable(aBuffer) || aBuffer.isEmpty())
+                    return; // nothing of the group is inside the page
+
+                // The clip areas of the outer recording are page coordinates; the
+                // group content is clipped in the same space, and a clip recorded
+                // inside the group is converted with the map mode of the group.
+                MapperState aGroup(rState);
+                aGroup.mapMode = aGroupMapMode;
+                aGroup.groupOrigin = basegfx::B2DPoint(aBuffer.getMinX(), aBuffer.getMinY());
+                {
+                    basegfx::B2DPolyPolygon aGroupClip;
+                    aGroupClip.append(basegfx::utils::createPolygonFromRect(aBuffer));
+                    aGroup.clip.push_back(std::move(aGroupClip));
+                }
+
                 // Count the objects of the group and find out whether they
                 // overlap: a uniform mask applied to every object gives the same
                 // result as the group composite as long as they do not cover
                 // each other, and keeps the group as vector objects.  The probe
-                // uses the same map mode as the real pass, so the ranges are the
+                // uses the same state as the real pass, so the ranges are the
                 // page ranges the objects will really cover.
                 const sal_Int32 nMappedBefore = mapped;
                 const sal_Int32 nSkippedBefore = skipped;
                 const bool bWasDryRun = dryRun;
+                const bool bWasUnmappable = groupUnmappable;
                 std::vector<basegfx::B2DRange> aOuterRanges;
                 aOuterRanges.swap(objectRanges);
                 dryRun = true;
+                groupUnmappable = false;
                 {
-                    MapperState aProbe(rState);
-                    aProbe.mapMode = aGroupMapMode;
+                    MapperState aProbe(aGroup);
                     processActions(rTransparent.GetGDIMetaFile(), aProbe, nDepth + 1);
                 }
                 std::vector<basegfx::B2DRange> aRanges;
                 aRanges.swap(objectRanges);
+                const bool bUnmappable = groupUnmappable;
+                groupUnmappable = bWasUnmappable;
                 dryRun = bWasDryRun;
                 objectRanges.swap(aOuterRanges);
                 mapped = nMappedBefore;
                 skipped = nSkippedBefore;
 
-                if (!aRanges.empty() && !anyOverlap(aRanges))
+                if (!bUnmappable)
                 {
-                    MapperState aInner(rState);
-                    aInner.mapMode = aGroupMapMode;
-                    // The clip areas of the outer recording are page
-                    // coordinates; the group content is clipped in the same
-                    // space, and a clip recorded inside the group is converted
-                    // with the map mode of the group.
-                    aInner.alpha
-                        = rState.alpha * (1.0 - double(nStartTransparency) / 255.0);
-                    processActions(rTransparent.GetGDIMetaFile(), aInner, nDepth + 1);
-                    return;
+                    if (aRanges.empty())
+                    {
+                        // Nothing to draw: the group did not record any object.
+                        return;
+                    }
+                    if (!anyOverlap(aRanges))
+                    {
+                        MapperState aInner(aGroup);
+                        aInner.alpha
+                            = rState.alpha * (1.0 - double(nStartTransparency) / 255.0);
+                        processActions(rTransparent.GetGDIMetaFile(), aInner, nDepth + 1);
+                        return;
+                    }
+                    degrade(u"transparency-group"_ustr,
+                            u"overlapping objects of a transparent group are composited before the "
+                            u"transparency is applied, so the group is rasterised"_ustr);
                 }
-                if (aRanges.empty())
+                else
                 {
-                    // Nothing to draw: the group did not record any object.
-                    return;
+                    degrade(u"transparency-group"_ustr,
+                            u"a map mode inside the transparent group cannot be mapped onto the "
+                            u"page, so the group is rasterised"_ustr);
                 }
-                degrade(u"transparency-group"_ustr,
-                        u"overlapping objects of a transparent group are composited before the "
-                        u"transparency is applied, so the group is rasterised"_ustr);
             }
             else
             {

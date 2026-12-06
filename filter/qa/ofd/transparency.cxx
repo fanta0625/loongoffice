@@ -14,6 +14,8 @@
 
 #include <filter/ofd/OfdPackage.hxx>
 
+#include <basegfx/range/b2drange.hxx>
+
 #include <tools/degree.hxx>
 #include <tools/fract.hxx>
 #include <tools/stream.hxx>
@@ -24,11 +26,14 @@
 #include <vcl/gradient.hxx>
 #include <vcl/metaact.hxx>
 #include <vcl/virdev.hxx>
+#include <vcl/wall.hxx>
 
 #include <test/bootstrapfixture.hxx>
 
 #include <cppunit/extensions/HelperMacros.h>
 
+#include <cmath>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -37,6 +42,9 @@ namespace
 /// A pure red, unlike the dark tools::COL_RED.
 constexpr ::Color aRed(0xff, 0x00, 0x00);
 constexpr ::Color aBlue(0x00, 0x00, 0xff);
+constexpr ::Color aGreen(0x00, 0xc8, 0x00);
+constexpr ::Color aYellow(0xff, 0xff, 0x00);
+constexpr ::Color aMagenta(0xff, 0x00, 0xff);
 
 /// One recorded page with a single float transparent group.
 GDIMetaFile pageWithGroup(const GDIMetaFile& rContent, const tools::Rectangle& rGroup,
@@ -100,11 +108,145 @@ GDIMetaFile contentMetafile(const tools::Rectangle& rGroup, const std::vector<::
     return aGradient;
 }
 
+size_t countOf(const std::string& rText, const std::string& rNeedle)
+{
+    size_t nCount = 0;
+    for (size_t nPos = rText.find(rNeedle); nPos != std::string::npos;
+         nPos = rText.find(rNeedle, nPos + 1))
+        ++nCount;
+    return nCount;
+}
+
+/// A page replayed with VCL on a device with the natural map mode of the
+/// metafile: the resolution of the device and of the buffer VCL uses for a
+/// transparency group is the same, which makes the replay the reference for the
+/// position and the size of the mapped objects.
+struct Replay
+{
+    Bitmap bitmap;
+    Size pixels;
+    double pixelsPerMM = 0.0;
+};
+
+Replay replayPage(GDIMetaFile& rPage, const Size& rPageMM)
+{
+    Replay aReplay;
+    ScopedVclPtrInstance<VirtualDevice> aDevice(DeviceFormat::WITH_ALPHA);
+    aReplay.pixelsPerMM = aDevice->GetDPIX() / 25.4;
+    aReplay.pixels = Size(std::lround(rPageMM.Width() * aReplay.pixelsPerMM),
+                          std::lround(rPageMM.Height() * aReplay.pixelsPerMM));
+    aDevice->SetOutputSizePixel(aReplay.pixels);
+    aDevice->SetMapMode(MapMode(MapUnit::Map100thMM));
+    // A group is composited onto the page, so a half transparent fill shows up
+    // as a mix with white.
+    aDevice->SetBackground(Wallpaper(COL_WHITE));
+    aDevice->Erase();
+    rPage.WindStart();
+    rPage.Play(*aDevice);
+    rPage.WindStart();
+    // GetBitmap() takes pixels, and the map mode of the replay is not needed any
+    // more.
+    aDevice->SetMapMode(MapMode(MapUnit::MapPixel));
+    aReplay.bitmap = aDevice->GetBitmap(Point(0, 0), aReplay.pixels);
+    return aReplay;
+}
+
+/// Bounding boxes of the pixels that show one of the given colours.  The
+/// rendering is scanned once for all of them.
+std::vector<tools::Rectangle> colorBoxes(const Replay& rReplay,
+                                         const std::vector<bool (*)(const ::Color&)>& rShows)
+{
+    std::vector<tools::Rectangle> aBoxes(rShows.size());
+    for (sal_Int32 y = 0; y < rReplay.pixels.Height(); ++y)
+    {
+        for (sal_Int32 x = 0; x < rReplay.pixels.Width(); ++x)
+        {
+            const ::Color aColor = rReplay.bitmap.GetPixelColor(x, y);
+            for (size_t i = 0; i < rShows.size(); ++i)
+            {
+                if (!rShows[i](aColor))
+                    continue;
+                const tools::Rectangle aPixel(Point(x, y), Size(1, 1));
+                aBoxes[i] = aBoxes[i].IsEmpty() ? aPixel : aBoxes[i].Union(aPixel);
+            }
+        }
+    }
+    return aBoxes;
+}
+
+// A colour as it appears after the half transparent mask of a group composited
+// it onto the white page: the channels of the fill keep their value.
+bool showsRed(const ::Color& rColor)
+{
+    return rColor.GetRed() > 200 && rColor.GetGreen() < 170 && rColor.GetBlue() < 170;
+}
+bool showsBlue(const ::Color& rColor)
+{
+    return rColor.GetBlue() > 200 && rColor.GetRed() < 170 && rColor.GetGreen() < 170;
+}
+bool showsGreen(const ::Color& rColor)
+{
+    return rColor.GetGreen() > 200 && rColor.GetRed() < 170 && rColor.GetBlue() < 170;
+}
+bool showsYellow(const ::Color& rColor)
+{
+    return rColor.GetRed() > 200 && rColor.GetGreen() > 200 && rColor.GetBlue() < 170;
+}
+bool showsMagenta(const ::Color& rColor)
+{
+    return rColor.GetRed() > 200 && rColor.GetBlue() > 200 && rColor.GetGreen() < 170;
+}
+
+/// Compares a box measured on the VCL replay with a box of the page in
+/// millimetres.  The edge of a fill is antialiased and the replay device
+/// quantises to its pixels, so a millimetre of tolerance is allowed.
+void checkBoxNear(const tools::Rectangle& rMeasured, double nPixelsPerMM, double nX, double nY,
+                  double nWidth, double nHeight, const char* pWhat)
+{
+    const double nTolerance = 1.0;
+    CPPUNIT_ASSERT_MESSAGE(std::string(pWhat) + ": nothing was painted", !rMeasured.IsEmpty());
+    const basegfx::B2DRange aMeasured(rMeasured.Left() / nPixelsPerMM,
+                                     rMeasured.Top() / nPixelsPerMM,
+                                     (rMeasured.Left() + rMeasured.GetWidth()) / nPixelsPerMM,
+                                     (rMeasured.Top() + rMeasured.GetHeight()) / nPixelsPerMM);
+    auto message = [pWhat, &aMeasured]() {
+        return std::string(pWhat) + ": VCL painted (" + std::to_string(aMeasured.getMinX()) + ","
+               + std::to_string(aMeasured.getMinY()) + ") "
+               + std::to_string(aMeasured.getWidth()) + " x "
+               + std::to_string(aMeasured.getHeight()) + " mm";
+    };
+    CPPUNIT_ASSERT_MESSAGE(message(), std::abs(aMeasured.getMinX() - nX) <= nTolerance);
+    CPPUNIT_ASSERT_MESSAGE(message(), std::abs(aMeasured.getMinY() - nY) <= nTolerance);
+    CPPUNIT_ASSERT_MESSAGE(message(), std::abs(aMeasured.getWidth() - nWidth) <= nTolerance);
+    CPPUNIT_ASSERT_MESSAGE(message(), std::abs(aMeasured.getHeight() - nHeight) <= nTolerance);
+}
+
+/// Records the content metafile of a group the way the metafile processor does:
+/// the drawing operations are issued on a device, so a map mode change becomes a
+/// real MAPMODE action.  The preferred map mode and size tell VCL where the group
+/// content is placed and how it is scaled.
+GDIMetaFile recordGroupContent(const MapMode& rPrefMapMode, const Size& rPrefSize,
+                               const std::function<void(OutputDevice&)>& rDraw)
+{
+    GDIMetaFile aContent;
+    ScopedVclPtrInstance<VirtualDevice> aDevice;
+    aDevice->SetOutputSizePixel(Size(16, 16));
+    aDevice->SetMapMode(rPrefMapMode);
+    aContent.Record(aDevice.get());
+    rDraw(*aDevice);
+    aContent.Stop();
+    aContent.SetPrefMapMode(rPrefMapMode);
+    aContent.SetPrefSize(rPrefSize);
+    return aContent;
+}
+
 class TransparencyTest : public test::BootstrapFixture
 {
 public:
     void testUniformMaskKeepsVectorObjects();
     void testUniformMaskScalesInnerMetafile();
+    void testRelativeMapModeInsideTransparentGroup();
+    void testAbsoluteMapModeInsideTransparentGroup();
     void testUniformMaskCompositesOverlappingObjects();
     void testGradientMaskIsReplayed();
     void testOffsetAndClipOfTransparentGroup();
@@ -112,6 +254,8 @@ public:
     CPPUNIT_TEST_SUITE(TransparencyTest);
     CPPUNIT_TEST(testUniformMaskKeepsVectorObjects);
     CPPUNIT_TEST(testUniformMaskScalesInnerMetafile);
+    CPPUNIT_TEST(testRelativeMapModeInsideTransparentGroup);
+    CPPUNIT_TEST(testAbsoluteMapModeInsideTransparentGroup);
     CPPUNIT_TEST(testUniformMaskCompositesOverlappingObjects);
     CPPUNIT_TEST(testGradientMaskIsReplayed);
     CPPUNIT_TEST(testOffsetAndClipOfTransparentGroup);
@@ -270,6 +414,138 @@ void TransparencyTest::testUniformMaskScalesInnerMetafile()
     CPPUNIT_ASSERT(!matchesReplayColor(aReplay.GetPixelColor(15, 25), false));
     CPPUNIT_ASSERT(!matchesReplayColor(aReplay.GetPixelColor(95, 45), true));
     CPPUNIT_ASSERT(!matchesReplayColor(aReplay.GetPixelColor(55, 75), false));
+}
+
+void TransparencyTest::testRelativeMapModeInsideTransparentGroup()
+{
+    // The outer group translates and scales: the preferred origin (1000, 2000)
+    // of the content metafile moves to (5000, 4000) of the page and its
+    // preferred size 2000 x 1000 is scaled onto 4000 x 2000, so one content unit
+    // covers 0.02 mm.
+    const tools::Rectangle aTarget(Point(5000, 4000), Size(4000, 2000));
+    const MapMode aPrefMapMode(MapUnit::Map100thMM, Point(1000, 2000), Fraction(1), Fraction(1));
+    GDIMetaFile aContent
+        = recordGroupContent(aPrefMapMode, Size(2000, 1000), [](OutputDevice& rOut) {
+        // Before the switch 400 x 400 units at (1000, 2000) cover 8 x 8 mm at
+        // (50, 40).
+        rOut.SetFillColor(aRed);
+        rOut.DrawRect(tools::Rectangle(Point(1000, 2000), Size(400, 400)));
+
+        rOut.Push(vcl::PushFlags::ALL);
+        // A relative map mode is how VCL records a scale change:
+        // OutputDevice::SetMapMode() multiplies the scale of the current map
+        // mode by the relative one and divides the origin of that map mode by
+        // the relative scale before it adds the recorded origin.  The mapping of
+        // the group therefore stays the base and the recorded coordinates become
+        // twice as fine.
+        rOut.SetMapMode(MapMode(MapUnit::MapRelative, Point(0, 0), Fraction(1, 2), Fraction(1, 2)));
+        // 800 x 800 units at (3000, 4000) cover 8 x 8 mm at (60, 40).
+        rOut.SetFillColor(aBlue);
+        rOut.DrawRect(tools::Rectangle(Point(3000, 4000), Size(800, 800)));
+        rOut.Pop();
+        // After the pop the map mode of the group is back: 8 x 8 mm at (50, 50).
+        rOut.SetFillColor(aGreen);
+        rOut.DrawRect(tools::Rectangle(Point(1000, 2500), Size(400, 400)));
+    });
+
+    GDIMetaFile aPage = pageWithGroup(aContent, aTarget, uniformMask(128));
+
+    std::vector<filter::ofd::Package::Warning> aWarnings;
+    const std::string aPageXml = mapPage(aPage, &aWarnings);
+
+    // The three objects do not cover each other, so the group keeps vector
+    // objects and the mask becomes the alpha of every object.
+    CPPUNIT_ASSERT_EQUAL(size_t(3), countOf(aPageXml, "<ofd:PathObject"));
+    CPPUNIT_ASSERT(aPageXml.find("<ofd:ImageObject") == std::string::npos);
+    CPPUNIT_ASSERT_EQUAL(size_t(3), countOf(aPageXml, "Alpha=\"127\""));
+    CPPUNIT_ASSERT(aPageXml.find("Boundary=\"50 40 8 8\"") != std::string::npos);
+    CPPUNIT_ASSERT(aPageXml.find("Boundary=\"60 40 8 8\"") != std::string::npos);
+    CPPUNIT_ASSERT(aPageXml.find("Boundary=\"50 50 8 8\"") != std::string::npos);
+    CPPUNIT_ASSERT(aWarnings.empty());
+
+    // The replay of the same recording with VCL is the reference for the
+    // position, the size and the transparency of the three objects.
+    const Replay aReplay = replayPage(aPage, Size(210, 297));
+    CPPUNIT_ASSERT(aReplay.bitmap.HasAlpha());
+    const std::vector<tools::Rectangle> aBoxes
+        = colorBoxes(aReplay, { showsRed, showsBlue, showsGreen });
+    checkBoxNear(aBoxes[0], aReplay.pixelsPerMM, 50, 40, 8, 8, "object before the map mode");
+    checkBoxNear(aBoxes[1], aReplay.pixelsPerMM, 60, 40, 8, 8, "object after the map mode");
+    checkBoxNear(aBoxes[2], aReplay.pixelsPerMM, 50, 50, 8, 8, "object after the pop");
+}
+
+void TransparencyTest::testAbsoluteMapModeInsideTransparentGroup()
+{
+    // The same translate and scale as above: one content unit is 0.02 mm.
+    const tools::Rectangle aTarget(Point(5000, 4000), Size(4000, 2000));
+    const MapMode aPrefMapMode(MapUnit::Map100thMM, Point(1000, 2000), Fraction(1), Fraction(1));
+    GDIMetaFile aContent
+        = recordGroupContent(aPrefMapMode, Size(2000, 1000), [](OutputDevice& rOut) {
+        // Before the switch 200 x 200 units at (1100, 2100) cover 4 x 4 mm at
+        // (52, 42).
+        rOut.SetFillColor(aRed);
+        rOut.DrawRect(tools::Rectangle(Point(1100, 2100), Size(200, 200)));
+
+        rOut.Push(vcl::PushFlags::ALL);
+        // An absolute map mode replaces the map mode of the device the group is
+        // replayed on: MetaMapModeAction::Execute() calls
+        // OutputDevice::SetMapMode(), so the scaling of the group is gone.  The
+        // device of a group is a buffer that covers the target rectangle and
+        // starts at its top left corner, which keeps the position of the group.
+        rOut.SetMapMode(MapMode(MapUnit::Map100thMM, Point(0, 0), Fraction(1), Fraction(1)));
+        // 400 x 400 units now cover 4 x 4 mm at (70, 42) of the page.
+        rOut.SetFillColor(aBlue);
+        rOut.DrawRect(tools::Rectangle(Point(2000, 200), Size(400, 400)));
+        // 800 x 800 units at (3600, 1000) cover 8 x 8 mm at (86, 50); the group
+        // ends at x = 90 and the clip of the page at y = 54.
+        rOut.SetFillColor(aGreen);
+        rOut.DrawRect(tools::Rectangle(Point(3600, 1000), Size(800, 800)));
+        // 1400 x 400 units at (500, 1200) cover 14 x 4 mm at (55, 52); the clip
+        // of the page cuts the lower 2 mm away.
+        rOut.SetFillColor(aYellow);
+        rOut.DrawRect(tools::Rectangle(Point(500, 1200), Size(1400, 400)));
+        rOut.Pop();
+        // After the pop the mapping of the group is back: 4 x 4 mm at (60, 42).
+        rOut.SetFillColor(aMagenta);
+        rOut.DrawRect(tools::Rectangle(Point(1500, 2100), Size(200, 200)));
+    });
+
+    // The clip of the page covers (40, 40) to (90, 54) mm: it cuts the group at
+    // the bottom and keeps its top left corner, which is the origin of the
+    // buffer the group is replayed on.
+    const tools::Rectangle aPageClip(Point(4000, 4000), Size(5000, 1400));
+    GDIMetaFile aPage = pageWithGroup(aContent, aTarget, uniformMask(128), &aPageClip);
+
+    std::vector<filter::ofd::Package::Warning> aWarnings;
+    const std::string aPageXml = mapPage(aPage, &aWarnings);
+
+    CPPUNIT_ASSERT_EQUAL(size_t(5), countOf(aPageXml, "<ofd:PathObject"));
+    CPPUNIT_ASSERT(aPageXml.find("<ofd:ImageObject") == std::string::npos);
+    CPPUNIT_ASSERT_EQUAL(size_t(5), countOf(aPageXml, "Alpha=\"127\""));
+    CPPUNIT_ASSERT(aPageXml.find("Boundary=\"52 42 4 4\"") != std::string::npos);
+    // The object after the switch keeps the position of the group but not its
+    // scale.
+    CPPUNIT_ASSERT(aPageXml.find("Boundary=\"70 42 4 4\"") != std::string::npos);
+    // The two objects that reach beyond a clip keep their full geometry and are
+    // clipped: the buffer of the group and the clip of the page are intersected,
+    // so both objects carry two clip areas.
+    CPPUNIT_ASSERT(aPageXml.find("Boundary=\"86 50 8 8\"") != std::string::npos);
+    CPPUNIT_ASSERT(aPageXml.find("Boundary=\"55 52 14 4\"") != std::string::npos);
+    CPPUNIT_ASSERT_EQUAL(size_t(4), countOf(aPageXml, "<ofd:Clip>"));
+    CPPUNIT_ASSERT(aPageXml.find("Boundary=\"60 42 4 4\"") != std::string::npos);
+    CPPUNIT_ASSERT(aWarnings.empty());
+
+    // VCL paints only the part of the two clipped objects that is inside the
+    // buffer of the group and inside the clip of the page.
+    const Replay aReplay = replayPage(aPage, Size(210, 297));
+    CPPUNIT_ASSERT(aReplay.bitmap.HasAlpha());
+    const std::vector<tools::Rectangle> aBoxes
+        = colorBoxes(aReplay, { showsRed, showsBlue, showsGreen, showsYellow, showsMagenta });
+    checkBoxNear(aBoxes[0], aReplay.pixelsPerMM, 52, 42, 4, 4, "object before the map mode");
+    checkBoxNear(aBoxes[1], aReplay.pixelsPerMM, 70, 42, 4, 4, "object after the map mode");
+    checkBoxNear(aBoxes[2], aReplay.pixelsPerMM, 86, 50, 4, 4, "object at the corner of the group");
+    checkBoxNear(aBoxes[3], aReplay.pixelsPerMM, 55, 52, 14, 2, "object at the clip of the page");
+    checkBoxNear(aBoxes[4], aReplay.pixelsPerMM, 60, 42, 4, 4, "object after the pop");
 }
 
 void TransparencyTest::testUniformMaskCompositesOverlappingObjects()

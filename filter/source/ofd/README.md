@@ -68,7 +68,7 @@ GUI：对应模块的「文件 → 导出」列表里出现上面 UIName 的条�
 | `WALLPAPER`（纯色） | `PathObject` | 页面底色 |
 | `CLIPREGION` / `ISECTRECTCLIPREGION` / `ISECTREGIONCLIPREGION` / `MOVECLIPREGION` | `Clips` | 裁剪在页面坐标维护，写对象时反变换到对象局部坐标；覆盖整个对象或整页的裁剪不写出 |
 | `Transparent`（单多边形 + 百分比） | `PathObject` + `Alpha` | 透明度可表达 |
-| `FLOATTRANSPARENT` + 均匀遮罩 | 子对象 + `Alpha` | 遮罩按 VCL 语义取灰度的亮度（亮度×强度 = 透明度）。组的坐标按 `GDIMetaFile::Play(rOut, rPos, rSize)` 的语义换算：内部 metafile 的首选原点落到外层目标矩形左上角，首选尺寸缩放到目标矩形（首选 scale 不参与，`GDIMetaFile::Play()` 缩放的是整个首选尺寸）。该映射写成组内 `MAPMODE`，因此文字大小、线宽、内部裁剪与几何一起换算，重叠判定与实际写出使用同一套变换，外层裁剪仍在页面坐标下应用。对象互不重叠时逐对象写 `Alpha`，合成结果与组一致 |
+| `FLOATTRANSPARENT` + 均匀遮罩 | 子对象 + `Alpha` | 遮罩按 VCL 语义取灰度的亮度（亮度×强度 = 透明度）。组的坐标按 `GDIMetaFile::Play(rOut, rPos, rSize)` 的语义换算：内部 metafile 的首选原点落到外层目标矩形左上角，首选尺寸缩放到目标矩形（首选 scale 不参与，`GDIMetaFile::Play()` 缩放的是整个首选尺寸）。该映射写成组内 `MAPMODE`，因此文字大小、线宽、内部裁剪与几何一起换算，重叠判定与实际写出使用同一套状态，外层裁剪仍在页面坐标下应用。组的可见范围取 VCL 组缓冲区（目标矩形 ∩ 页面 ∩ 外层裁剪），组内对象按它裁剪。组内另录制的 `MAPMODE` 按 `OutputDevice::SetMapMode()` 的语义叠加（见“已知限制”）。对象互不重叠时逐对象写 `Alpha`，合成结果与组一致 |
 | `FLOATTRANSPARENT` + 对象重叠 | 组级合成的 `ImageObject` | 重叠对象逐对象混合会多叠加一次，因此先把整组按 VCL 绘制到带 alpha 的设备再写出，`Alpha` 直接取自实际渲染 |
 | `FLOATTRANSPARENT` + 非均匀遮罩（渐变） | 重放整条动作的 `ImageObject` | 用 `MetaFloatTransparentAction::Execute()` 在 300 dpi 的 alpha 设备上重放内部 metafile、外层遮罩、位置与尺寸，像素 alpha 即 VCL 的遮罩结果 |
 | `GRADIENT` / `GRADIENTEX` / `HATCH` / `MASK*` / `EPS` / `ARC` / `PIE` / `CHORD` | 局部栅格化 `ImageObject` | 只把受影响区域（与当前裁剪的交集）在 300 dpi（上限 2048×2048 像素）栅格化，原样执行记录的动作，不影响页面其余部分 |
@@ -132,7 +132,12 @@ Doc_0/Res/image_N.png
 
 - **字体不嵌入。** `PublicRes` 只写字体族名，读取端用自己的字体渲染，字形与原文档内嵌字体不同（渲染比较中文字页约 1–5% 像素差异，无文字页 0.0–0.5%）。`FontFile` 需要 VCL 暴露字体文件路径（`PrintFontManager` 目前是 `vcl/inc/unx/` 私有头），留待后续阶段。
 - 组透明度：对象不重叠时按对象 `Alpha` 写出（与组合成等价）；对象重叠时整组栅格化为一张带 alpha 的图，保证组级合成语义；两种情况都不再产生“按对象近似”的偏差。渐变透明遮罩必须栅格化，会记录 `transparency-gradient` 降级。
-- 透明组的坐标映射用组内 `MAPMODE` 表达，原点是整数逻辑单位（1/100 mm 坐标下误差 ≤0.01 mm）；内部 metafile 若自带 `MAPMODE` 动作会像 VCL 重放一样覆盖这套映射。没有首选尺寸或首选单位是像素/相对的组走栅格化，并记录 `transparency-group` 降级。
+- 透明组的坐标映射用组内 `MAPMODE` 表达，原点是整数逻辑单位（1/100 mm 坐标下误差 ≤0.01 mm）。组内**另录制**的 `MAPMODE` 动作按 VCL 重放语义叠加（`GDIMetaFile::Play()` 先建立组映射，之后每条 `MetaMapModeAction::Execute()` 就是一次 `OutputDevice::SetMapMode()`）：
+  - `MapUnit::MapRelative`：缩放乘到当前缩放上，当前原点除以该缩放后再加上记录原点，单位不变；组映射仍是基准，记录坐标的单位按该缩放变细/变粗。PUSH/POP 恢复切换前的映射。
+  - 绝对单位：替换整个映射，与 VCL 一样丢掉组的缩放，但组缓冲区自己的原点（目标矩形左上角）保留，因此位置仍相对组；设备分辨率相关的单位（`MapPixel`、`MapSysFont`、`MapAppFont`）无法换算，整组回退为栅格化。
+  - 无法换算时整组改为重放完整透明动作的局部栅格化，并记录 `transparency-group` 降级。
+  - `PUSH`/`POP` 按记录顺序整体恢复映射状态；记录的 `PushFlags` 只决定 VCL 恢复哪些项，这里一律全部恢复。
+- 没有首选尺寸或首选单位是像素/相对的组走栅格化，并记录 `transparency-group` 降级。
 - Writer 的页眉页脚、分页、空白页与横竖混排来自 `getRenderer()` 的 `PageSize` 和 `IsFirstPage`/`IsLastPage`/`IsSkipEmptyPages` 选项，与 PDF 导出一致；Writer 专有的对象（表单域、批注、链接）仍只输出静态外观。
 - 渐变填充、阴影、纹理填充、图案遮罩、`ARC/PIE/CHORD` 走局部栅格化（矢量性丢失，但范围受限）。
 - 虚线由 VCL 记录为逐段折线，导出后是多个描边段而非 `DashPattern`。
@@ -148,7 +153,9 @@ Doc_0/Res/image_N.png
 #   ExportFilterTest        渲染失败终止导出、取消的三个时机、取消后重试、流交付
 #                           （flush/writeBytes 抛异常的流、失败后重试、交付失败保留目标）
 #   TransparencyTest        均匀遮罩（矢量/组合成）、按内层首选尺寸/原点缩放平移后的
-#                           位置尺寸（以 VCL 重放为参考）、渐变遮罩方向、偏移与裁剪
+#                           位置尺寸（以 VCL 重放为参考）、组内相对/绝对 MAPMODE 切换
+#                           与 PUSH/POP 恢复（切换前后的图形范围按 VCL 重放核对）、
+#                           组缓冲区与页面裁剪的交集、渐变遮罩方向、偏移与裁剪
 make CppunitTest_filter_ofd
 
 # 预览页物化 + 每页纸张尺寸（新增 testExportMaterializesDeferredPages）
@@ -171,6 +178,16 @@ validation/run-ofd-uno-acceptance.sh /tmp/uno "/path/10页.ofd" /tmp/writer-mixe
 validation/ofdcheck/run.sh inspect /tmp/accept/cli/in.ofd
 validation/ofdcheck/run.sh text    /tmp/accept/cli/in.ofd 4
 validation/ofdcheck/run.sh render  /tmp/accept/cli/in.ofd 4 96 /tmp/page5.png
+
+# Writer 真实菜单验收：本轮构建 + 独立用户配置 + 可交互会话（Xvfb、VCL 后端 gen），
+# 用 xdotool 点击「文件 → 导出」，在对话框里选 OFD 过滤器并保存，逐步截图；
+# 结果用下面的 check-writer-ofd.py 与原生 PDF 对照（页数、逐页方向/尺寸、页眉页脚、表格行）
+validation/run-writer-gui-export.sh /path/writer-mixed.odt /tmp/gui-accept 60
+validation/check-writer-ofd.py /tmp/gui-accept/gui/writer-gui.ofd /tmp/pdf/writer-mixed.pdf 60
+
+# WSLg 会话里 UNO 侧 queryDispatch() 对所有 Sfx 槽（.uno:ExportTo/.uno:Save/.uno:Print）
+# 都返回空，用下面的脚本记录现场；菜单本身可点，GUI 验收因此走上面的真实菜单路径
+validation/run-dispatch-probe.sh /path/doc.odt /tmp/probe [port]
 
 # 导出对话框过滤器列表
 validation/check-export-filters.py <uno-port>
