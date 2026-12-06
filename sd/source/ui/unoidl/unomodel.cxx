@@ -194,6 +194,7 @@
 #include <controller/SlsPageSelector.hxx>
 
 #include <app.hrc>
+#include <OfdFastDocument.hxx>
 
 using namespace ::cppu;
 using namespace ::com::sun::star;
@@ -3063,8 +3064,31 @@ uno::Reference< css::ucb::XAnyCompare > SAL_CALL SdXImpressDocument::createAnyCo
 }
 
 // XRenderable
+namespace
+{
+// A document imported by the native OFD reader keeps one preview object per
+// page until the page is converted on demand.  Exporters that need the complete
+// document content ask for that before pagination, so that the output mixes
+// edited pages and untouched pages correctly.
+void prepareDeferredPagesForExport(SdDrawDocument& rDocument,
+                                   const css::uno::Sequence<css::beans::PropertyValue>& rOptions)
+{
+    bool bMaterialize = false;
+    for (const auto& rOption : rOptions)
+        if (rOption.Name == "MaterializeDeferredPages")
+            rOption.Value >>= bMaterialize;
+    if (!bMaterialize)
+        return;
+    sd::OfdFastDocument* pFast = rDocument.GetOfdFastDocument();
+    if (!pFast || !pFast->HasPendingPages())
+        return;
+    if (!pFast->PrepareForExport())
+        throw css::uno::RuntimeException(u"Unable to convert the remaining OFD pages"_ustr);
+}
+}
+
 sal_Int32 SAL_CALL SdXImpressDocument::getRendererCount( const uno::Any& rSelection,
-                                                         const uno::Sequence< beans::PropertyValue >&  )
+                                                         const uno::Sequence< beans::PropertyValue >& rOptions )
 {
     ::SolarMutexGuard aGuard;
     sal_Int32   nRet = 0;
@@ -3077,6 +3101,8 @@ sal_Int32 SAL_CALL SdXImpressDocument::getRendererCount( const uno::Any& rSelect
         if (!fast->EnsureAllMetadata())
             throw uno::RuntimeException(u"Unable to read PDF page metadata"_ustr);
 #endif
+
+    prepareDeferredPagesForExport(*mpDoc, rOptions);
 
     if (mpDocShell)
     {
@@ -3099,7 +3125,7 @@ sal_Int32 SAL_CALL SdXImpressDocument::getRendererCount( const uno::Any& rSelect
     return nRet;
 }
 
-uno::Sequence< beans::PropertyValue > SAL_CALL SdXImpressDocument::getRenderer( sal_Int32 , const uno::Any& ,
+uno::Sequence< beans::PropertyValue > SAL_CALL SdXImpressDocument::getRenderer( sal_Int32 nRenderer, const uno::Any& ,
                                                                                 const uno::Sequence< beans::PropertyValue >& rxOptions )
 {
     ::SolarMutexGuard aGuard;
@@ -3112,6 +3138,8 @@ uno::Sequence< beans::PropertyValue > SAL_CALL SdXImpressDocument::getRenderer( 
         if (!fast->EnsureAllMetadata())
             throw uno::RuntimeException(u"Unable to read PDF page metadata"_ustr);
 #endif
+
+    prepareDeferredPagesForExport(*mpDoc, rxOptions);
 
     bool bExportNotesPages = false;
     for( const auto& rOption : rxOptions )
@@ -3130,8 +3158,20 @@ uno::Sequence< beans::PropertyValue > SAL_CALL SdXImpressDocument::getRenderer( 
         }
         else
         {
-            const ::tools::Rectangle aVisArea( mpDocShell->GetVisArea( embed::Aspects::MSOLE_DOCPRINT ) );
-            aPageSize = awt::Size( aVisArea.GetWidth(), aVisArea.GetHeight() );
+            // Paper sizes can differ per page, so report the size of the page
+            // that is actually exported.
+            const sal_Int32 nPageCount = mpDoc->GetSdPageCount( PageKind::Standard );
+            if( nRenderer >= 0 && nRenderer < nPageCount )
+            {
+                const SdPage* pPage = mpDoc->GetSdPage( sal::static_int_cast<sal_uInt16>( nRenderer ), PageKind::Standard );
+                const Size aSize = pPage->GetSize();
+                aPageSize = awt::Size( aSize.Width(), aSize.Height() );
+            }
+            else
+            {
+                const ::tools::Rectangle aVisArea( mpDocShell->GetVisArea( embed::Aspects::MSOLE_DOCPRINT ) );
+                aPageSize = awt::Size( aVisArea.GetWidth(), aVisArea.GetHeight() );
+            }
         }
         aRenderer = { comphelper::makePropertyValue(u"PageSize"_ustr, aPageSize) };
     }

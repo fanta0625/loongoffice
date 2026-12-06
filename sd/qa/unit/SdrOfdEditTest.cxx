@@ -25,7 +25,9 @@
 
 #include <DrawDocShell.hxx>
 #include <OfdFastDocument.hxx>
+#include <com/sun/star/awt/Size.hpp>
 #include <com/sun/star/presentation/ClickAction.hpp>
+#include <com/sun/star/view/XRenderable.hpp>
 #include <drawdoc.hxx>
 #include <sdpage.hxx>
 #include <svl/undo.hxx>
@@ -189,6 +191,42 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testDeferredPageConversionAndSave)
         if (reloadedTarget->GetObj(index)->GetTitle() == u"OFD edit marker"_ustr)
             found = true;
     CPPUNIT_ASSERT(found);
+}
+
+// The OFD export filter asks the model to materialize the pages that still show
+// the reader preview before it paginates, so that a reading session can be
+// exported without converting the pages page by page first.
+CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testExportMaterializesDeferredPages)
+{
+    SdDrawDocument& doc = loadOfd(u"ofd/deferred-edit.ofd"_ustr);
+    auto* shell = doc.GetDocSh();
+    auto* controller = doc.GetOfdFastDocument();
+    CPPUNIT_ASSERT(controller);
+    const sal_uInt16 count = doc.GetSdPageCount(PageKind::Standard);
+    CPPUNIT_ASSERT_EQUAL(count, controller->GetPendingPageCount());
+
+    uno::Reference<view::XRenderable> xRenderable(mxComponent, uno::UNO_QUERY_THROW);
+    uno::Any aSelection;
+    aSelection <<= mxComponent;
+    const uno::Sequence<beans::PropertyValue> aOptions{
+        comphelper::makePropertyValue(u"MaterializeDeferredPages"_ustr, true)
+    };
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(count), xRenderable->getRendererCount(aSelection, aOptions));
+    CPPUNIT_ASSERT_EQUAL(sal_uInt16(0), controller->GetPendingPageCount());
+    for (sal_uInt16 index = 0; index < count; ++index)
+    {
+        SdrPage* page = doc.GetSdPage(index, PageKind::Standard);
+        CPPUNIT_ASSERT(objectCount(*page) > 1);
+        // Every page reports its own paper size.
+        awt::Size aSize;
+        for (const auto& rValue : xRenderable->getRenderer(index, aSelection, aOptions))
+            if (rValue.Name == "PageSize")
+                rValue.Value >>= aSize;
+        CPPUNIT_ASSERT_EQUAL(sal_Int32(page->GetSize().Width()), aSize.Width);
+        CPPUNIT_ASSERT_EQUAL(sal_Int32(page->GetSize().Height()), aSize.Height);
+    }
+    // Exporting does not count as saving the document.
+    CPPUNIT_ASSERT(!shell->IsModified());
 }
 
 CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testRepeatedRequestMergesAndRetries)

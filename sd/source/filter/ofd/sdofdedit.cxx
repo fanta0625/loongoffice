@@ -2912,6 +2912,13 @@ void OfdFastDocument::ForgetView(const SdrView& view)
 
 bool OfdFastDocument::PrepareForSave()
 {
+    if (!PrepareForExport())
+        return false;
+    return m_impl->saveNavigation();
+}
+
+bool OfdFastDocument::PrepareForExport()
+{
     auto& impl = *m_impl;
     if (!impl.Doc.GetDocSh())
         return false;
@@ -2943,7 +2950,7 @@ bool OfdFastDocument::PrepareForSave()
             SfxProgress::Reschedule();
         }
     }
-    return impl.saveNavigation();
+    return true;
 }
 
 bool OfdFastDocument::HasPendingPages() const { return GetPendingPageCount() != 0; }

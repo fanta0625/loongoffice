@@ -592,6 +592,7 @@ $(eval $(call filter_Configuration_add_filters,fcfg_langpack,fcfg_draw_filters.x
 	draw_pdf_Export \
 	draw_ofd_import \
 	draw_ofd_edit \
+	draw_ofd_export \
 	draw8 \
 	draw8_template \
 	WordPerfectGraphics \

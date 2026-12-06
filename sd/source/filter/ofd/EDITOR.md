@@ -49,6 +49,8 @@
 
 未转换页仍是单个 `OfdPageObject`：`sd::IsNativeOfdPage()` 允许该类页面上额外的 `OFD destination` 锚点（跨页链接写入目标页），因此阅读模式与仅转换了部分页面的会话仍走矢量 OFD 打印/PDF 导出路径。已转换页按普通 Draw 对象输出。
 
+导出 OFD（`draw_ofd_export`）时不再使用预览页：过滤器在 `getRendererCount()` 里带 `MaterializeDeferredPages = true`，`SdXImpressDocument` 据此调用 `OfdFastDocument::PrepareForExport()`，先逐页 `waitForPage()` + 整页建模，再分页导出，因此已修改页与未修改页都会按当前 Draw 内容完整输出。`PrepareForExport()` 与保存屏障 `PrepareForSave()` 共用同一段物化代码，区别只是不写 `LoongOffice OFD Navigation` 文档属性。物化失败时抛 `RuntimeException`，导出不生成目标文件。详见 `filter/source/ofd/README.md`。
+
 ## 线程与生命周期约束
 
 - 后台：OFD 解析、SVG/PNG 栅格化、裁剪几何计算、字体文件字节。不调用 UNO/VCL 模型。

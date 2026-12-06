@@ -1,0 +1,239 @@
+/* This file is part of the LibreOffice project.
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+#pragma once
+
+#include <rtl/ustring.hxx>
+#include <sal/types.h>
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string_view>
+#include <vector>
+
+namespace filter::ofd
+{
+/** Geometry of the OFD package writer.
+
+    All coordinates are millimetres in the OFD page coordinate system: the
+    origin is the top left corner of the page and Y grows downwards.  An object
+    is placed by its Boundary (an axis aligned box in page space) and its CTM
+    (the 2x3 matrix mapping the object's local coordinates to the page):
+
+        page = Boundary.topLeft + CTM * local
+
+    Readers clip an object to its Boundary, and the writer therefore keeps local
+    geometry inside [0,Boundary.width] x [0,Boundary.height]. */
+
+/** Straight sRGB colour with a separate alpha factor. */
+struct Rgb
+{
+    double r = 0.0;
+    double g = 0.0;
+    double b = 0.0;
+};
+
+struct Color
+{
+    bool visible = false;
+    Rgb rgb;
+    double alpha = 1.0;
+};
+
+enum class LineCap
+{
+    Butt,
+    Round,
+    Square
+};
+
+enum class LineJoin
+{
+    Miter,
+    Round,
+    Bevel
+};
+
+/** One abbreviated path command: 'M', 'L', 'Q', 'B', 'A' or 'C' (close), with
+    the point values in local millimetres.  Unused points stay zero. */
+struct PathCommand
+{
+    char op = 'M';
+    std::array<double, 7> points{};
+};
+
+/** An OFD clip area.  Boundaries are applied in local object space. */
+struct ClipPath
+{
+    std::vector<PathCommand> commands;
+    bool evenOdd = false;
+};
+
+/** Object placement: Boundary in page millimetres plus the local to page CTM. */
+struct Placement
+{
+    double x = 0.0;
+    double y = 0.0;
+    double width = 0.0;
+    double height = 0.0;
+    std::array<double, 6> ctm{ 1.0, 0.0, 0.0, 1.0, 0.0, 0.0 };
+
+    void set(const double left, const double top, const double right, const double bottom)
+    {
+        x = left;
+        y = top;
+        width = right - left;
+        height = bottom - top;
+    }
+};
+
+/** Gradient fill of a path, in local coordinates. */
+struct Gradient
+{
+    enum class Kind
+    {
+        Axial,
+        Radial
+    };
+    Kind kind = Kind::Axial;
+    double startX = 0.0;
+    double startY = 0.0;
+    double endX = 0.0;
+    double endY = 0.0;
+    double startRadius = 0.0;
+    double endRadius = 0.0;
+    struct Stop
+    {
+        double offset;
+        Rgb color;
+        double alpha;
+    };
+    std::vector<Stop> stops;
+    bool extendStart = false;
+    bool extendEnd = false;
+};
+
+/** One <ofd:TextCode>.  x/y is the baseline origin of the first character,
+    advances holds one width per character (UTF-16 index of the OFD text). */
+struct TextCode
+{
+    OUString text;
+    double x = 0.0;
+    double y = 0.0;
+    std::vector<double> advances;
+};
+
+/** Characters of one font.  One object carries one font, so that every run of
+    a text drawn with mixed fonts becomes its own OFD text object. */
+struct TextRun
+{
+    OUString familyName;
+    bool bold = false;
+    bool italic = false;
+    /** Font size in local millimetres (before the object CTM is applied). */
+    double size = 0.0;
+    double charScale = 1.0;
+    /** One or more text codes.  Positions are local millimetres. */
+    std::vector<TextCode> codes;
+};
+
+struct TextObject
+{
+    Placement placement;
+    TextRun run;
+    Color fill;
+    Color stroke;
+    double lineWidth = 0.0;
+    double alpha = 1.0;
+    std::vector<ClipPath> clips;
+};
+
+struct PathObject
+{
+    Placement placement;
+    std::vector<PathCommand> commands;
+    bool fill = false;
+    bool stroke = true;
+    bool evenOdd = false;
+    Color fillColor;
+    Color strokeColor;
+    double lineWidth = 0.0;
+    LineCap cap = LineCap::Butt;
+    LineJoin join = LineJoin::Miter;
+    std::vector<double> dashes;
+    double dashOffset = 0.0;
+    double alpha = 1.0;
+    std::vector<ClipPath> clips;
+    std::unique_ptr<Gradient> fillGradient;
+};
+
+struct ImageObject
+{
+    Placement placement;
+    /** Encoded image bytes (PNG or JPEG). */
+    std::vector<sal_uInt8> data;
+    /** Lower case file extension without the dot. */
+    OUString extension;
+    double alpha = 1.0;
+    std::vector<ClipPath> clips;
+};
+
+/** Writes an OFD package (OFD.xml, document part, page content and resources).
+
+    The package is assembled in memory and written to the target in one step, so
+    an existing target file stays intact when writing fails or is cancelled. */
+class SAL_DLLPUBLIC Package
+{
+public:
+    struct Warning
+    {
+        sal_Int32 page = -1;
+        OUString kind;
+        OUString detail;
+    };
+
+    Package();
+    ~Package();
+    Package(Package const&) = delete;
+    Package& operator=(Package const&) = delete;
+
+    void setTitle(const OUString& rTitle);
+    void setCreator(const OUString& rCreator);
+    void setAuthor(const OUString& rAuthor);
+
+    /** Starts a new page whose PhysicalBox is widthMM x heightMM. */
+    void startPage(double widthMM, double heightMM);
+    /** Adds the page content collected since startPage() to the package. */
+    void endPage();
+
+    void addText(const TextObject& rObject);
+    void addPath(const PathObject& rObject);
+    void addImage(const ImageObject& rObject);
+
+    /** Notes a degraded object for the export report. */
+    void addWarning(sal_Int32 nPage, std::u16string_view rKind, const OUString& rDetail);
+
+    std::vector<Warning>& getWarnings();
+    sal_Int32 getPageCount() const;
+
+    /** Writes the whole package to rTargetURL and replaces the file only when
+        every part could be written.  Returns false and sets rError otherwise. */
+    bool store(const OUString& rTargetURL, OUString& rError);
+
+    /** Testing hook: the next store() fails after the package was built. */
+    void failNextStoreForTest();
+
+    struct Impl;
+
+private:
+    std::unique_ptr<Impl> m_impl;
+};
+
+/** Escape a string for XML content. */
+SAL_DLLPUBLIC OString escapeXml(std::u16string_view rText);
+/** Format a number the way OFD readers expect it (locale independent). */
+SAL_DLLPUBLIC OString formatNumber(double value, sal_Int32 nDecimals = 4);
+}

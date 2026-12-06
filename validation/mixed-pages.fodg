@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+ xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+ xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+ xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+ xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
+ xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
+ office:version="1.3" office:mimetype="application/vnd.oasis.opendocument.graphics">
+ <office:automatic-styles>
+  <style:page-layout style:name="PM1"><style:page-layout-properties fo:page-width="21cm" fo:page-height="29.7cm" fo:margin-top="0cm" fo:margin-bottom="0cm" fo:margin-left="0cm" fo:margin-right="0cm"/></style:page-layout>
+  <style:page-layout style:name="PM2"><style:page-layout-properties fo:page-width="14.8cm" fo:page-height="21cm" fo:margin-top="0cm" fo:margin-bottom="0cm" fo:margin-left="0cm" fo:margin-right="0cm"/></style:page-layout>
+  <style:page-layout style:name="PM3"><style:page-layout-properties fo:page-width="29.7cm" fo:page-height="21cm" fo:margin-top="0cm" fo:margin-bottom="0cm" fo:margin-left="0cm" fo:margin-right="0cm"/></style:page-layout>
+  <style:style style:name="dp1" style:family="drawing-page"><style:drawing-page-properties/><style:page-layout-properties fo:page-width="21cm" fo:page-height="29.7cm"/></style:style>
+  <style:style style:name="dp2" style:family="drawing-page"><style:drawing-page-properties/><style:page-layout-properties fo:page-width="14.8cm" fo:page-height="21cm"/></style:style>
+  <style:style style:name="dp3" style:family="drawing-page"><style:drawing-page-properties/><style:page-layout-properties fo:page-width="29.7cm" fo:page-height="21cm"/></style:style>
+ </office:automatic-styles>
+ <office:master-styles>
+  <style:master-page style:name="Default" style:page-layout-name="PM1"/>
+ </office:master-styles>
+ <office:body><office:drawing>
+  <draw:page draw:name="page1" draw:style-name="dp1" draw:master-page-name="Default">
+   <draw:frame draw:name="title" svg:x="1cm" svg:y="1cm" svg:width="12cm" svg:height="2cm"><draw:text-box><text:p>Page 1 21cm x 29.7cm</text:p></draw:text-box></draw:frame>
+  </draw:page>
+  <draw:page draw:name="page2" draw:style-name="dp2" draw:master-page-name="Default">
+   <draw:frame draw:name="title" svg:x="1cm" svg:y="1cm" svg:width="12cm" svg:height="2cm"><draw:text-box><text:p>Page 2 14.8cm x 21cm</text:p></draw:text-box></draw:frame>
+  </draw:page>
+  <draw:page draw:name="page3" draw:style-name="dp3" draw:master-page-name="Default">
+   <draw:frame draw:name="title" svg:x="1cm" svg:y="1cm" svg:width="12cm" svg:height="2cm"><draw:text-box><text:p>Page 3 29.7cm x 21cm</text:p></draw:text-box></draw:frame>
+  </draw:page>
+ </office:drawing></office:body>
+</office:document>

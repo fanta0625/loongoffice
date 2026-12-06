@@ -49,6 +49,9 @@ public:
     void ForgetView(const SdrView&);
     // Converts every remaining page before an ODG destination is written.
     bool PrepareForSave();
+    // Converts every remaining page without writing document properties; used
+    // before the document is exported to another format.
+    bool PrepareForExport();
     // True while at least one page still shows the reader preview.
     bool HasPendingPages() const;
     // Number of pages that still show the reader preview.

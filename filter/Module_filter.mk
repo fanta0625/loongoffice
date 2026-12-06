@@ -26,6 +26,7 @@ $(eval $(call gb_Module_add_targets,filter,\
     Library_icg \
 	Library_msfilter \
 	Library_odfflatxml \
+	Library_ofdfilter \
 	Library_pdffilter \
 	Library_storagefd \
 	Library_svgfilter \
@@ -52,6 +53,7 @@ $(eval $(call gb_Module_add_check_targets,filter,\
     CppunitTest_filter_msfilter \
     CppunitTest_filter_textfilterdetect \
     CppunitTest_filter_pdf \
+    CppunitTest_filter_ofd \
 ))
 
 ifneq ($(DISABLE_CVE_TESTS),TRUE)
