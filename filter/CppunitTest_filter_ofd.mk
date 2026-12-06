@@ -9,13 +9,20 @@
 
 $(eval $(call gb_CppunitTest_CppunitTest,filter_ofd))
 
+$(eval $(call gb_CppunitTest_set_include,filter_ofd,\
+	-I$(SRCDIR)/filter/source/ofd \
+	$$(INCLUDE) \
+))
+
 $(eval $(call gb_CppunitTest_use_externals,filter_ofd,\
 	boost_headers \
 	zlib \
 ))
 
 $(eval $(call gb_CppunitTest_add_exception_objects,filter_ofd, \
+    filter/qa/ofd/ofdexport \
     filter/qa/ofd/ofdpackage \
+    filter/qa/ofd/transparency \
 ))
 
 $(eval $(call gb_CppunitTest_use_libraries,filter_ofd, \
@@ -27,7 +34,9 @@ $(eval $(call gb_CppunitTest_use_libraries,filter_ofd, \
     sal \
     salhelper \
     sot \
+    test \
     tl \
+    unotest \
     utl \
     vcl \
 ))

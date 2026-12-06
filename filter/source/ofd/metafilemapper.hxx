@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <sal/saldllapi.h>
 #include <sal/types.h>
 
 #include <memory>
@@ -22,7 +23,7 @@ class Package;
     into a GDIMetaFile yields the vector drawing operations the OFD package
     needs.  Units of the recording are converted to millimetres using the map
     mode in effect for each action. */
-class MetaFileMapper
+class SAL_DLLPUBLIC MetaFileMapper
 {
 public:
     MetaFileMapper(Package& rPackage, sal_Int32 nPageIndex, double nPageWidthMM,

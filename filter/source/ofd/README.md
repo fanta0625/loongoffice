@@ -50,8 +50,10 @@ GUI：Draw 的「文件 → 导出」列表里出现上面 UIName 的条目。`v
 | `WALLPAPER`（纯色） | `PathObject` | 页面底色 |
 | `CLIPREGION` / `ISECTRECTCLIPREGION` / `ISECTREGIONCLIPREGION` / `MOVECLIPREGION` | `Clips` | 裁剪在页面坐标维护，写对象时反变换到对象局部坐标；覆盖整个对象或整页的裁剪不写出 |
 | `Transparent`（单多边形 + 百分比） | `PathObject` + `Alpha` | 透明度可表达 |
-| `FLOATTRANSPARENT` + 均匀颜色 | 子对象 + `Alpha` | 组透明度按对象透明度近似（组内多对象时记录降级） |
-| `GRADIENT` / `GRADIENTEX` / `HATCH` / `MASK*` / `EPS` / `ARC` / `PIE` / `CHORD` / 非均匀透明组 | 局部栅格化 `ImageObject` | 只把受影响区域在 300 dpi（上限 2048×2048 像素）栅格化，不影响页面其余部分 |
+| `FLOATTRANSPARENT` + 均匀遮罩 | 子对象 + `Alpha` | 遮罩按 VCL 语义取灰度的亮度（亮度×强度 = 透明度），对象互不重叠时逐对象写 `Alpha`，合成结果与组一致 |
+| `FLOATTRANSPARENT` + 对象重叠 | 组级合成的 `ImageObject` | 重叠对象逐对象混合会多叠加一次，因此先把整组按 VCL 绘制到带 alpha 的设备再写出，`Alpha` 直接取自实际渲染 |
+| `FLOATTRANSPARENT` + 非均匀遮罩（渐变） | 重放整条动作的 `ImageObject` | 用 `MetaFloatTransparentAction::Execute()` 在 300 dpi 的 alpha 设备上重放内部 metafile、外层遮罩、位置与尺寸，像素 alpha 即 VCL 的遮罩结果 |
+| `GRADIENT` / `GRADIENTEX` / `HATCH` / `MASK*` / `EPS` / `ARC` / `PIE` / `CHORD` | 局部栅格化 `ImageObject` | 只把受影响区域（与当前裁剪的交集）在 300 dpi（上限 2048×2048 像素）栅格化，原样执行记录的动作，不影响页面其余部分 |
 | `COMMENT` / `TEXTLINECOLOR` / `TEXTALIGN` / `LAYOUTMODE` / `TEXTLANGUAGE` / `REFPOINT` / `PIXEL` / `POINT` | 忽略 | 无 OFD 对应或仅为设备状态 |
 
 对象顺序即记录顺序，图层顺序因此与页面绘制顺序一致。
@@ -76,9 +78,23 @@ Doc_0/Res/image_N.png
 
 ## 交付语义
 
-1. 包先完整写入目标目录下的临时文件 `<target>.ofdpartN`。
-2. 成功后用 `osl::File::replace()` 原子替换目标；失败或取消时删除临时文件，目标保持原样。
-3. 有 `OutputStream`（sfx2 的 `SfxObjectShell::ExportTo` 路径）时，把已完成的包写入该流，由 sfx2 在无错误时提交临时介质；失败时把**原有目标内容**写回该流，文件内容不被破坏（`LO_OFD_FAIL_EXPORT=1` 用于验证这一点）。
+导出分阶段执行，任一阶段失败都整体放弃本次导出，**渲染失败不再产生任何目标文件**：
+
+| 阶段（`getFailureStage()`） | 失败条件 |
+|---|---|
+| `page-count` | `getRendererCount()` 抛异常或页数 ≤ 0 |
+| `page-geometry` | `getRenderer()` 抛异常或 `PageSize` 不可用 |
+| `page-render` | `render(i)` 抛异常（该页已录制的部分绘制操作被丢弃） |
+| `package` | 组包或回读临时包失败（`LO_OFD_FAIL_EXPORT=1` 注入） |
+| `cancel` | 渲染中、末页映射后、组包后或交付前收到 `cancel()` |
+| `delivery` | 写 `OutputStream` 或替换目标失败 |
+
+`getFailurePage()` 给出 1 基页码，`getFailureMessage()` 给出原始错误文本；同时写 `SAL_WARN` 与 `LO_OFD_DEBUG` 日志。
+
+1. 每页渲染用作用域清理保证 `GDIMetaFile::Stop()`、`VirtualDevice::Pop()` 与进度条 `end()` 一定执行；渲染完成后才映射该页。
+2. 包先完整写入临时文件（`Package::store()` 内部再写 `<target>.ofdpartN` 并原子替换临时文件），之后才回读并交付。
+3. 提交点（commit point）在最后：`OutputStream`（sfx2 的 `SfxObjectShell::ExportTo` 临时介质）只在包完整时一次性写入，否则**一个字节都不写**；URL 路径用 `osl::File::replace()` 原子替换。已有目标在失败、取消时保持字节不变，新目标不会被创建。
+4. `cancel()` 只对本次导出有效：`filter()` 开始时清空取消标志，同一过滤器实例可以在取消后重试。
 
 ## 按需编辑会话（OFD 阅读模式）的导出
 
@@ -87,7 +103,7 @@ Doc_0/Res/image_N.png
 ## 已知限制
 
 - **字体不嵌入。** `PublicRes` 只写字体族名，读取端用自己的字体渲染，字形与原文档内嵌字体不同（渲染比较中文字页约 1–5% 像素差异，无文字页 0.0–0.5%）。`FontFile` 需要 VCL 暴露字体文件路径（`PrintFontManager` 目前是 `vcl/inc/unx/` 私有头），留待后续阶段。
-- 组透明度按对象透明度近似；多对象组会在报告中记录降级。
+- 组透明度：对象不重叠时按对象 `Alpha` 写出（与组合成等价）；对象重叠时整组栅格化为一张带 alpha 的图，保证组级合成语义；两种情况都不再产生“按对象近似”的偏差。渐变透明遮罩必须栅格化，会记录 `transparency-gradient` 降级。
 - 渐变填充、阴影、纹理填充、图案遮罩、`ARC/PIE/CHORD` 走局部栅格化（矢量性丢失，但范围受限）。
 - 虚线由 VCL 记录为逐段折线，导出后是多个描边段而非 `DashPattern`。
 - 填充规则按非零环绕输出（OFD 默认），显式的 even-odd 空心形状可能表现为实心。
@@ -97,7 +113,10 @@ Doc_0/Res/image_N.png
 ## 测试与验证入口
 
 ```sh
-# 包写入：页尺寸、资源复用、原子写入、失败保留目标
+# 包写入、渲染失败/取消的回归、透明组映射
+#   OfdPackageTest          页尺寸、资源复用、原子写入、失败保留目标
+#   ExportFilterTest        渲染失败终止导出、取消的三个时机、取消后重试、流交付
+#   TransparencyTest        均匀遮罩（矢量/组合成）、渐变遮罩方向、偏移与裁剪
 make CppunitTest_filter_ofd
 
 # 预览页物化 + 每页纸张尺寸（新增 testExportMaterializesDeferredPages）
@@ -116,6 +135,9 @@ validation/check-export-filters.py <uno-port>
 
 # 混合纸张尺寸样本（每页一个 master page + page layout）
 validation/make-mixed-odg.py in.odg mixed.odg 210:297 148:210 297:210
+
+# 透明样本（均匀、重叠组、渐变遮罩、偏移+裁剪）
+validation/make-transparency-odg.py transparency.fodg
 ```
 
 `LO_OFD_DEBUG=1` 打印导出阶段与逐页统计；`LO_OFD_FAIL_EXPORT=1` 注入一次写出失败用于验证目标文件保留。

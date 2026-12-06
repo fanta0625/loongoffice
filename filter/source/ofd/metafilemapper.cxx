@@ -37,6 +37,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -250,6 +251,33 @@ struct Statistics
     std::map<int, sal_Int32> actions;
     std::map<OUString, sal_Int32> degraded;
 };
+
+/// Transparency of one mask stop.  VCL paints the mask as a greyscale gradient
+/// and turns its luminance into the opacity, so the luminance of a stop scaled
+/// by its intensity is the transparency: 0 is opaque, 255 fully transparent.
+sal_uInt8 maskTransparency(const ::Color& rColor, sal_uInt16 nIntensity)
+{
+    return sal_uInt8(std::lround(double(rColor.GetLuminance()) * nIntensity / 100.0));
+}
+
+/// True when two objects of a transparency group cover each other, so that
+/// blending them one by one would differ from blending the group.
+bool anyOverlap(const std::vector<basegfx::B2DRange>& rRanges)
+{
+    for (size_t i = 0; i < rRanges.size(); ++i)
+    {
+        if (!isUsable(rRanges[i]) || rRanges[i].isEmpty())
+            continue;
+        for (size_t j = i + 1; j < rRanges.size(); ++j)
+        {
+            if (!isUsable(rRanges[j]) || rRanges[j].isEmpty())
+                continue;
+            if (rRanges[i].overlapsMore(rRanges[j]))
+                return true;
+        }
+    }
+    return false;
+}
 }
 
 struct MetaFileMapper::Impl
@@ -262,6 +290,10 @@ struct MetaFileMapper::Impl
     sal_Int32 skipped = 0;
     std::vector<MapperState> stateStack;
     Statistics statistics;
+    /// Set while the objects of a transparency group are only counted and their
+    /// ranges collected, so that the group can be mapped as one composite.
+    bool dryRun = false;
+    std::vector<basegfx::B2DRange> objectRanges;
 
     Impl(Package& rPackage, sal_Int32 nPageIndex, double nWidth, double nHeight)
         : package(rPackage)
@@ -342,10 +374,24 @@ struct MetaFileMapper::Impl
         return std::vector<sal_uInt8>(pData, pData + aStream.Tell());
     }
 
-    /** Rasterises a recorded sub-metafile into an image object.  Only used for
-        operations that OFD cannot express as vector objects. */
-    void rasterize(const GDIMetaFile& rMetaFile, basegfx::B2DRange aTarget,
-                   const MapperState& rState, std::u16string_view rKind)
+    /** In a dry run the object is not emitted, only its page range is recorded.
+        Returns true when the caller must not emit the object. */
+    bool collectOnly(const basegfx::B2DRange& rRange)
+    {
+        if (!dryRun)
+            return false;
+        objectRanges.push_back(rRange);
+        ++mapped;
+        return true;
+    }
+
+    /** Replays recorded drawing operations into an image with the real alpha of
+        the rendering.  Only used for operations OFD cannot express as vector
+        objects; the replay goes through the same output device code as VCL, so
+        gradients, masks and group transparency keep their real appearance. */
+    void rasterizeInto(basegfx::B2DRange aTarget, const MapperState& rState,
+                       std::u16string_view rKind,
+                       const std::function<void(OutputDevice&)>& rReplay)
     {
         const basegfx::B2DRange aClip = clipRange(rState);
         if (isUsable(aClip) && !aClip.isEmpty())
@@ -356,33 +402,55 @@ struct MetaFileMapper::Impl
             degrade(OUString(rKind), u"the affected area is empty"_ustr);
             return;
         }
+        if (collectOnly(aTarget))
+            return;
+
         // Keep a single fallback bounded, so that an unexpected effect cannot
         // turn a whole page into a large bitmap.
         constexpr double constMaxPixels = 2048.0 * 2048.0;
-        double nScale = constRasterDPI / 25.4 / 100.0;
-        double nWidth = aTarget.getWidth() * 100.0 * nScale;
-        double nHeight = aTarget.getHeight() * 100.0 * nScale;
+        double nPixelsPerMM = constRasterDPI / 25.4;
+        double nWidth = aTarget.getWidth() * nPixelsPerMM;
+        double nHeight = aTarget.getHeight() * nPixelsPerMM;
         if (nWidth * nHeight > constMaxPixels)
         {
             const double nFactor = std::sqrt(constMaxPixels / (nWidth * nHeight));
-            nScale *= nFactor;
+            nPixelsPerMM *= nFactor;
             nWidth *= nFactor;
             nHeight *= nFactor;
         }
         const sal_Int32 nPixelsX = std::max<sal_Int32>(1, std::lround(nWidth));
         const sal_Int32 nPixelsY = std::max<sal_Int32>(1, std::lround(nHeight));
+        const sal_Int32 nDPI = std::max<sal_Int32>(1, std::lround(nPixelsPerMM * 25.4));
 
         ScopedVclPtrInstance<VirtualDevice> aDevice(DeviceFormat::WITH_ALPHA);
-        const MapMode aMapMode(MapUnit::Map100thMM, Point(), Fraction(nScale), Fraction(nScale));
-        aDevice->SetMapMode(aMapMode);
         aDevice->SetOutputSizePixel(Size(nPixelsX, nPixelsY));
+        // One millimetre of the page must cover nPixelsPerMM pixels.  The map
+        // mode of the recording already describes the logical units, so only the
+        // difference to the device resolution is applied, and the target
+        // rectangle becomes the origin of the image.
+        const MapMode aRecorded(rState.mapMode);
+        const MapMode aOriginFree(aRecorded.GetMapUnit(), Point(), aRecorded.GetScaleX(),
+                                  aRecorded.GetScaleY());
+        const Point aOrigin = OutputDevice::LogicToLogic(
+            Point(tools::Long(std::lround(aTarget.getMinX() * 100.0)),
+                  tools::Long(std::lround(aTarget.getMinY() * 100.0))),
+            MapMode(MapUnit::Map100thMM), aOriginFree);
+        const Fraction aDpiFactor(nDPI, aDevice->GetDPIX());
+        aDevice->SetMapMode(MapMode(aRecorded.GetMapUnit(), Point(-aOrigin.X(), -aOrigin.Y()),
+                                   aRecorded.GetScaleX() * aDpiFactor,
+                                   aRecorded.GetScaleY() * aDpiFactor));
         aDevice->SetBackground(Wallpaper(COL_TRANSPARENT));
         aDevice->Erase();
-        const Size aTargetSize(tools::Long(std::lround(aTarget.getWidth() * 100.0)),
-                               tools::Long(std::lround(aTarget.getHeight() * 100.0)));
-        GDIMetaFile aPlay(rMetaFile);
-        aPlay.Play(*aDevice, Point(0, 0), aTargetSize);
+        {
+            // The push/pop keeps the colours and the clip of the device out of
+            // the image.
+            auto popIt = aDevice->ScopedPush();
+            rReplay(*aDevice);
+        }
 
+        // Read the result in device pixels: the replay map mode is not the
+        // pixel coordinate system of the device.
+        aDevice->SetMapMode(MapMode(MapUnit::MapPixel));
         const Bitmap aBitmap = aDevice->GetBitmap(Point(0, 0), Size(nPixelsX, nPixelsY));
         ImageObject aObject;
         aObject.data = toPng(aBitmap);
@@ -397,8 +465,34 @@ struct MetaFileMapper::Impl
                                   0.0 };
         aObject.extension = u"png"_ustr;
         aObject.alpha = rState.alpha;
+        aObject.clips = localClips(rState, aObject.placement);
         package.addImage(aObject);
         ++mapped;
+    }
+
+    /** Fallback for one recorded operation OFD cannot express. */
+    void rasterizeAction(const MetaAction& rAction, const basegfx::B2DRange& rTarget,
+                         const MapperState& rState, std::u16string_view rKind)
+    {
+        rasterizeInto(rTarget, rState, rKind, [&rAction](OutputDevice& rDevice) {
+            // A replay of the recorded action applies the outer mask, the
+            // position and the size of the operation.
+            const_cast<MetaAction&>(rAction).Execute(&rDevice);
+        });
+    }
+
+    /** Rasterises a recorded sub-metafile into an image object. */
+    void rasterize(const GDIMetaFile& rMetaFile, const basegfx::B2DRange& rTarget,
+                   const MapperState& rState, std::u16string_view rKind)
+    {
+        rasterizeInto(rTarget, rState, rKind, [&rMetaFile](OutputDevice& rDevice) {
+            for (size_t i = 0; i < rMetaFile.GetActionSize(); ++i)
+            {
+                MetaAction* pAction = rMetaFile.GetAction(i);
+                if (pAction)
+                    pAction->Execute(&rDevice);
+            }
+        });
     }
 
     void addPath(const basegfx::B2DPolyPolygon& rGeometry, const MapperState& rState, bool bFill,
@@ -420,6 +514,9 @@ struct MetaFileMapper::Impl
             return;
         if (bStroke)
             aRange.grow(std::max(0.0, nLineWidth) / 2.0 + 0.05);
+
+        if (collectOnly(aRange))
+            return;
 
         PathObject aObject;
         aObject.placement.set(aRange.getMinX(), aRange.getMinY(), aRange.getMaxX(),
@@ -483,6 +580,8 @@ struct MetaFileMapper::Impl
             ++skipped;
             return;
         }
+        if (collectOnly(aTarget))
+            return;
         ImageObject aObject;
         aObject.placement.set(aTarget.getMinX(), aTarget.getMinY(), aTarget.getMaxX(),
                               aTarget.getMaxY());
@@ -675,6 +774,9 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
 
     TextObject aObject;
     aObject.placement = aPlacement;
+    if (collectOnly(basegfx::B2DRange(aPlacement.x, aPlacement.y, aPlacement.x + aPlacement.width,
+                                      aPlacement.y + aPlacement.height)))
+        return;
     TextCode aCode;
     aCode.text = aText;
     aCode.x = aShiftedBaseline.getX();
@@ -1020,27 +1122,67 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
         {
             const auto& rTransparent = static_cast<const MetaFloatTransparentAction&>(rAction);
             const ::Gradient& rGradient = rTransparent.GetGradient();
-            const ::Color aStart = rGradient.GetStartColor();
-            const ::Color aEnd = rGradient.GetEndColor();
-            if (aStart == aEnd)
+            // VCL masks the group with a greyscale gradient: the luminance of a
+            // stop scaled by its intensity is the transparency of that stop, so
+            // a uniform mask can be expressed as an alpha value.
+            const sal_uInt8 nStartTransparency
+                = maskTransparency(rGradient.GetStartColor(), rGradient.GetStartIntensity());
+            const sal_uInt8 nEndTransparency
+                = maskTransparency(rGradient.GetEndColor(), rGradient.GetEndIntensity());
+            const basegfx::B2DRange aGroupRange
+                = toMM(tools::Rectangle(rTransparent.GetPoint(), rTransparent.GetSize()),
+                       rState.mapMode);
+            const bool bUniform = nStartTransparency == nEndTransparency
+                                  && !rTransparent.getSVGTransparencyColorStops();
+            if (bUniform)
             {
-                MapperState aInner(rState);
-                aInner.alpha = rState.alpha
-                               * (1.0
-                                  - std::clamp<double>(255.0 - aStart.GetAlpha(), 0.0, 255.0)
-                                        / 255.0);
-                const sal_Int32 nBefore = mapped;
-                processActions(rTransparent.GetGDIMetaFile(), aInner, nDepth + 1);
-                if (mapped - nBefore > 1)
-                    degrade(u"transparency"_ustr,
-                            u"group transparency applied per object"_ustr);
-                return;
+                // Count the objects of the group and find out whether they
+                // overlap: a uniform mask applied to every object gives the same
+                // result as the group composite as long as they do not cover
+                // each other, and keeps the group as vector objects.
+                const sal_Int32 nMappedBefore = mapped;
+                const sal_Int32 nSkippedBefore = skipped;
+                const bool bWasDryRun = dryRun;
+                std::vector<basegfx::B2DRange> aOuterRanges;
+                aOuterRanges.swap(objectRanges);
+                dryRun = true;
+                {
+                    MapperState aProbe(rState);
+                    processActions(rTransparent.GetGDIMetaFile(), aProbe, nDepth + 1);
+                }
+                std::vector<basegfx::B2DRange> aRanges;
+                aRanges.swap(objectRanges);
+                dryRun = bWasDryRun;
+                objectRanges.swap(aOuterRanges);
+                mapped = nMappedBefore;
+                skipped = nSkippedBefore;
+
+                if (!aRanges.empty() && !anyOverlap(aRanges))
+                {
+                    MapperState aInner(rState);
+                    aInner.alpha
+                        = rState.alpha * (1.0 - double(nStartTransparency) / 255.0);
+                    processActions(rTransparent.GetGDIMetaFile(), aInner, nDepth + 1);
+                    return;
+                }
+                if (aRanges.empty())
+                {
+                    // Nothing to draw: the group did not record any object.
+                    return;
+                }
+                degrade(u"transparency-group"_ustr,
+                        u"overlapping objects of a transparent group are composited before the "
+                        u"transparency is applied, so the group is rasterised"_ustr);
             }
-            // A transparency gradient cannot be expressed per object.
-            rasterize(rTransparent.GetGDIMetaFile(),
-                      toMM(tools::Rectangle(rTransparent.GetPoint(), rTransparent.GetSize()),
-                           rState.mapMode),
-                      rState, u"transparency-gradient"_ustr);
+            else
+            {
+                degrade(u"transparency-gradient"_ustr,
+                        u"a transparency gradient has no vector counterpart in OFD and is "
+                        u"replayed into an image"_ustr);
+            }
+            // Replay the complete operation, including the inner metafile, the
+            // outer mask, the position and the size.
+            rasterizeAction(rAction, aGroupRange, rState, u"transparency-fallback"_ustr);
             return;
         }
         default:

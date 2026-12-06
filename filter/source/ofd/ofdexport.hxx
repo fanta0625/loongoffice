@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <sal/saldllapi.h>
+
 #include <com/sun/star/document/XExporter.hpp>
 #include <com/sun/star/document/XFilter.hpp>
 #include <com/sun/star/lang/XComponent.hpp>
@@ -26,7 +28,7 @@ namespace filter::ofd
     operations are mapped to OFD objects by the shared writer.  The filter works
     for every module that implements com.sun.star.drawing.XRenderable, which is
     the same pagination interface the PDF export uses. */
-class ExportFilter final
+class SAL_DLLPUBLIC ExportFilter final
     : public cppu::WeakImplHelper<css::document::XFilter, css::document::XExporter,
                                    css::lang::XInitialization, css::lang::XServiceInfo>
 {
@@ -49,11 +51,28 @@ public:
     sal_Bool SAL_CALL supportsService(const OUString& rServiceName) override;
     css::uno::Sequence<OUString> SAL_CALL getSupportedServiceNames() override;
 
+    /** Stage of the last failed export.  One of "arguments", "document",
+        "page-count", "page-geometry", "page-render", "package", "cancel" or
+        "delivery"; empty before the first export and after a successful one. */
+    const OUString& getFailureStage() const { return maFailureStage; }
+    /** 1-based number of the page the failure belongs to, 0 when no page was
+        involved yet. */
+    sal_Int32 getFailurePage() const { return mnFailurePage; }
+    /** Original error message of the last failed export. */
+    const OUString& getFailureMessage() const { return maFailureMessage; }
+
 private:
     bool exportDocument(const css::uno::Sequence<css::beans::PropertyValue>& rDescriptor);
+
+    /** Records one failure and returns false, so that callers can
+        <code>return fail(...)</code>. */
+    bool fail(std::u16string_view rStage, sal_Int32 nPage, const OUString& rMessage);
 
     css::uno::Reference<css::uno::XComponentContext> mxContext;
     css::uno::Reference<css::lang::XComponent> mxDocument;
     std::atomic<bool> mbCancelled{ false };
+    OUString maFailureStage;
+    sal_Int32 mnFailurePage = 0;
+    OUString maFailureMessage;
 };
 }

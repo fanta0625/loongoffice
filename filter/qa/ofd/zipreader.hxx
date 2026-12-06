@@ -1,0 +1,108 @@
+/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
+/*
+ * This file is part of the LibreOffice project.
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+#pragma once
+
+#include <rtl/ustring.hxx>
+#include <tools/stream.hxx>
+
+#include <zlib.h>
+
+#include <string>
+#include <string_view>
+#include <vector>
+
+/// Minimal ZIP reader for the OFD packages of the export tests.
+namespace ofdtest
+{
+inline bool readAll(const OUString& rURL, std::string& rContent)
+{
+    SvFileStream aStream(rURL, StreamMode::READ);
+    if (!aStream.IsOpen())
+        return false;
+    const sal_uInt64 nSize = aStream.remainingSize();
+    rContent.resize(nSize);
+    return nSize == 0 || aStream.ReadBytes(rContent.data(), nSize) == nSize;
+}
+
+inline sal_uInt16 read16(const std::string& rZip, size_t nPos)
+{
+    return sal_uInt16(sal_uInt8(rZip[nPos])) | (sal_uInt16(sal_uInt8(rZip[nPos + 1])) << 8);
+}
+
+inline sal_uInt32 read32(const std::string& rZip, size_t nPos)
+{
+    return sal_uInt32(read16(rZip, nPos)) | (sal_uInt32(read16(rZip, nPos + 2)) << 16);
+}
+
+inline std::string inflateRaw(std::string_view rData)
+{
+    z_stream aStream{};
+    if (inflateInit2(&aStream, -MAX_WBITS) != Z_OK)
+        return {};
+    std::string aResult;
+    aResult.resize(rData.size() * 4 + 1024);
+    aStream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(rData.data()));
+    aStream.avail_in = rData.size();
+    for (;;)
+    {
+        aStream.next_out = reinterpret_cast<Bytef*>(aResult.data() + aStream.total_out);
+        aStream.avail_out = aResult.size() - aStream.total_out;
+        const int nStatus = inflate(&aStream, Z_NO_FLUSH);
+        if (nStatus == Z_STREAM_END)
+        {
+            aResult.resize(aStream.total_out);
+            break;
+        }
+        if (nStatus != Z_OK && nStatus != Z_BUF_ERROR)
+        {
+            aResult.clear();
+            break;
+        }
+        if (aStream.avail_out == 0)
+            aResult.resize(aResult.size() * 2);
+        else if (nStatus == Z_BUF_ERROR)
+            break;
+    }
+    inflateEnd(&aStream);
+    return aResult;
+}
+
+/// Reads one entry of the package (entries are stored or deflated).
+inline bool readEntry(const std::string& rZip, std::string_view rName, std::string& rContent)
+{
+    size_t nPos = 0;
+    while ((nPos = rZip.find("PK\x03\x04", nPos)) != std::string::npos)
+    {
+        const sal_uInt16 nMethod = read16(rZip, nPos + 8);
+        const sal_uInt32 nCompressed = read32(rZip, nPos + 18);
+        const sal_uInt16 nNameLength = read16(rZip, nPos + 26);
+        const sal_uInt16 nExtraLength = read16(rZip, nPos + 28);
+        const std::string_view aName(rZip.data() + nPos + 30, nNameLength);
+        const size_t nData = nPos + 30 + nNameLength + nExtraLength;
+        if (aName == rName)
+        {
+            const std::string_view aStored(rZip.data() + nData, nCompressed);
+            rContent = nMethod == 0 ? std::string(aStored) : inflateRaw(aStored);
+            return true;
+        }
+        nPos = nData + nCompressed;
+    }
+    return false;
+}
+
+inline std::string readPage(const std::string& rZip, sal_Int32 nPage)
+{
+    std::string aContent;
+    readEntry(rZip, "Doc_0/Pages/Page_" + std::to_string(nPage) + "/Content.xml", aContent);
+    return aContent;
+}
+}
+
+/* vim:set shiftwidth=4 softtabstop=4 expandtab: */

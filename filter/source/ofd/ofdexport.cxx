@@ -16,6 +16,7 @@
 #include <com/sun/star/view/XRenderable.hpp>
 
 #include <comphelper/propertyvalue.hxx>
+#include <comphelper/scopeguard.hxx>
 #include <comphelper/sequence.hxx>
 #include <cppuhelper/supportsservice.hxx>
 #include <osl/file.hxx>
@@ -90,6 +91,13 @@ bool writeStream(const uno::Reference<io::XOutputStream>& rStream,
         return false;
     }
 }
+
+/** Message of an exception of any type, so that every failure can be reported
+    with its original error text. */
+OUString errorText(const uno::Exception& rError)
+{
+    return rError.Message.isEmpty() ? u"unspecified UNO exception"_ustr : rError.Message;
+}
 }
 
 ExportFilter::ExportFilter(uno::Reference<uno::XComponentContext> xContext)
@@ -123,6 +131,18 @@ void SAL_CALL ExportFilter::cancel() { mbCancelled = true; }
 
 void SAL_CALL ExportFilter::initialize(const uno::Sequence<uno::Any>&) {}
 
+bool ExportFilter::fail(std::u16string_view rStage, sal_Int32 nPage, const OUString& rMessage)
+{
+    maFailureStage = OUString(rStage);
+    mnFailurePage = nPage;
+    maFailureMessage = rMessage;
+    SAL_WARN("filter.ofd", "OFD export failed in stage " << maFailureStage << ", page " << nPage
+                                                        << ": " << rMessage);
+    debugLog(u"ofd-export: failed, stage="_ustr + maFailureStage + u", page="_ustr
+             + OUString::number(nPage) + u", error="_ustr + rMessage);
+    return false;
+}
+
 sal_Bool SAL_CALL ExportFilter::filter(const uno::Sequence<beans::PropertyValue>& rDescriptor)
 {
     SolarMutexGuard aGuard;
@@ -143,9 +163,15 @@ sal_Bool SAL_CALL ExportFilter::filter(const uno::Sequence<beans::PropertyValue>
 
 bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDescriptor)
 {
+    maFailureStage.clear();
+    mnFailurePage = 0;
+    maFailureMessage.clear();
+    // A cancellation only belongs to the run it was issued for.  Clearing it
+    // also makes a retry through the same filter instance possible after a
+    // cancelled export.
+    mbCancelled = false;
+
     OUString aTargetURL;
-    const OUString aTitle;
-    const OUString aAuthor;
     uno::Reference<io::XOutputStream> xOutStream;
     uno::Reference<task::XStatusIndicator> xStatusIndicator;
     for (const auto& rValue : rDescriptor)
@@ -157,23 +183,13 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
         else if (rValue.Name == "StatusIndicator")
             rValue.Value >>= xStatusIndicator;
     }
-    if (aTargetURL.isEmpty())
-    {
-        SAL_WARN("filter.ofd", "No target file was given for the OFD export");
-        return false;
-    }
+    if (aTargetURL.isEmpty() && !xOutStream.is())
+        return fail(u"arguments"_ustr, 0, u"No target file was given for the OFD export"_ustr);
 
     uno::Reference<view::XRenderable> xRenderable(mxDocument, uno::UNO_QUERY);
     if (!xRenderable.is())
-    {
-        SAL_WARN("filter.ofd", "The document does not support XRenderable, cannot export OFD");
-        return false;
-    }
-
-    // Keep the previous content of the target so that a failed or cancelled
-    // export can be handed back unchanged.
-    std::vector<sal_uInt8> aPreviousContent;
-    const bool bHadTarget = readFile(aTargetURL, aPreviousContent);
+        return fail(u"document"_ustr, 0,
+                    u"The document does not support XRenderable, cannot export OFD"_ustr);
 
     uno::Any aSelection;
     aSelection <<= mxDocument;
@@ -187,12 +203,23 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     uno::Sequence<beans::PropertyValue> aRenderOptions
         = comphelper::containerToSequence(aRenderOptionsVector);
 
-    const sal_Int32 nPageCount = xRenderable->getRendererCount(aSelection, aRenderOptions);
-    if (nPageCount <= 0)
+    // Pagination first: without a page count nothing can be exported and
+    // nothing may be written.
+    sal_Int32 nPageCount = 0;
+    try
     {
-        SAL_WARN("filter.ofd", "The document has no page to export");
-        return false;
+        nPageCount = xRenderable->getRendererCount(aSelection, aRenderOptions);
     }
+    catch (const uno::Exception& rError)
+    {
+        return fail(u"page-count"_ustr, 0, errorText(rError));
+    }
+    catch (...)
+    {
+        return fail(u"page-count"_ustr, 0, u"unknown error while paginating"_ustr);
+    }
+    if (nPageCount <= 0)
+        return fail(u"page-count"_ustr, 0, u"The document has no page to export"_ustr);
 
     // The recording device receives the drawing operations of every page.
     ScopedVclPtrInstance<VirtualDevice> aDevice(DeviceFormat::WITHOUT_ALPHA);
@@ -204,22 +231,44 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
         comphelper::makePropertyValue(u"RenderDevice"_ustr, uno::Reference<awt::XDevice>(xDevice)));
     aRenderOptions = comphelper::containerToSequence(aRenderOptionsVector);
 
+    // The package is collected in memory and only written to a temporary file
+    // once every page could be rendered and mapped.
     utl::TempFileNamed aTempFile;
     aTempFile.EnableKillingFile();
     Package aPackage;
-    if (xStatusIndicator.is())
-        xStatusIndicator->start(u"OFD"_ustr, nPageCount);
 
-    bool bCancelled = false;
+    bool bProgress = false;
+    if (xStatusIndicator.is())
+    {
+        xStatusIndicator->start(u"OFD"_ustr, nPageCount);
+        bProgress = true;
+    }
+    // Whatever happens while the pages are rendered, the progress indicator is
+    // closed and the recording device is left in a usable state.
+    comphelper::ScopeGuard aProgressGuard([&] {
+        if (bProgress)
+        {
+            bProgress = false;
+            xStatusIndicator->end();
+        }
+    });
+
+    sal_Int32 nMappedPages = 0;
     for (sal_Int32 nPage = 0; nPage < nPageCount; ++nPage)
     {
         if (mbCancelled)
+            return fail(u"cancel"_ustr, nPage + 1,
+                        u"The export was cancelled before the page was rendered"_ustr);
+
+        uno::Sequence<beans::PropertyValue> aRenderer;
+        try
         {
-            bCancelled = true;
-            break;
+            aRenderer = xRenderable->getRenderer(nPage, aSelection, aRenderOptions);
         }
-        uno::Sequence<beans::PropertyValue> aRenderer
-            = xRenderable->getRenderer(nPage, aSelection, aRenderOptions);
+        catch (const uno::Exception& rError)
+        {
+            return fail(u"page-geometry"_ustr, nPage + 1, errorText(rError));
+        }
         awt::Size aPageSize;
         for (const auto& rProperty : aRenderer)
         {
@@ -230,34 +279,61 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
             }
         }
         if (aPageSize.Width <= 0 || aPageSize.Height <= 0)
-        {
-            SAL_WARN("filter.ofd", "Page " << nPage + 1 << " reports no usable size");
-            bCancelled = true;
-            break;
-        }
+            return fail(u"page-geometry"_ustr, nPage + 1,
+                        u"The page reports no usable size"_ustr);
         const double nWidthMM = aPageSize.Width / 100.0;
         const double nHeightMM = aPageSize.Height / 100.0;
 
         GDIMetaFile aMetaFile;
-        aMetaFile.Record(aDevice.get());
-        aDevice->Push();
-        try
         {
-            xRenderable->render(nPage, aSelection, aRenderOptions);
+            // Both the recording and the device stack are restored even when the
+            // renderer throws after it has already drawn part of the page.
+            bool bRecording = false;
+            comphelper::ScopeGuard aRecordingGuard([&] {
+                if (!bRecording)
+                    return;
+                bRecording = false;
+                aDevice->Pop();
+                aMetaFile.Stop();
+            });
+            aMetaFile.Record(aDevice.get());
+            aDevice->Push();
+            bRecording = true;
+            try
+            {
+                xRenderable->render(nPage, aSelection, aRenderOptions);
+            }
+            catch (const uno::Exception& rError)
+            {
+                return fail(u"page-render"_ustr, nPage + 1, errorText(rError));
+            }
+            catch (...)
+            {
+                return fail(u"page-render"_ustr, nPage + 1,
+                            u"unknown error while rendering the page"_ustr);
+            }
+            bRecording = false;
+            aDevice->Pop();
+            aMetaFile.Stop();
         }
-        catch (const uno::Exception& rError)
-        {
-            SAL_WARN("filter.ofd", "Rendering page " << nPage + 1 << " failed: "
-                                                     << rError.Message);
-        }
-        aDevice->Pop();
-        aMetaFile.Stop();
         aMetaFile.WindStart();
 
-        aPackage.startPage(nWidthMM, nHeightMM);
-        MetaFileMapper aMapper(aPackage, nPage, nWidthMM, nHeightMM);
-        const sal_Int32 nObjects = aMapper.map(aMetaFile);
-        aPackage.endPage();
+        sal_Int32 nObjects = 0;
+        {
+            aPackage.startPage(nWidthMM, nHeightMM);
+            bool bPageOpen = true;
+            comphelper::ScopeGuard aPageGuard([&] {
+                if (!bPageOpen)
+                    return;
+                bPageOpen = false;
+                aPackage.endPage();
+            });
+            MetaFileMapper aMapper(aPackage, nPage, nWidthMM, nHeightMM);
+            nObjects = aMapper.map(aMetaFile);
+            bPageOpen = false;
+            aPackage.endPage();
+        }
+        ++nMappedPages;
         debugLog(u"ofd-export: page "_ustr + OUString::number(nPage + 1) + u"/"_ustr
                  + OUString::number(nPageCount) + u" "_ustr
                  + OUString::number(sal_Int32(std::lround(nWidthMM * 100.0)))
@@ -268,19 +344,14 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
         if (xStatusIndicator.is())
             xStatusIndicator->setValue(nPage + 1);
     }
-    if (xStatusIndicator.is())
-        xStatusIndicator->end();
 
-    if (bCancelled)
-    {
-        if (xOutStream.is() && bHadTarget)
-            writeStream(xOutStream, aPreviousContent);
-        return false;
-    }
+    // The last page may have been rendered and mapped completely and the
+    // cancellation still arrived during the last page.
+    if (mbCancelled)
+        return fail(u"cancel"_ustr, nMappedPages,
+                    u"The export was cancelled after the last page was mapped"_ustr);
 
     aPackage.setCreator(u"LoongOffice"_ustr);
-    (void)aAuthor;
-    (void)aTitle;
 
     // Test hook: the acceptance suite checks that a failed export leaves the
     // previous target content untouched.
@@ -289,38 +360,44 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
 
     OUString aError;
     if (!aPackage.store(aTempFile.GetURL(), aError))
-    {
-        SAL_WARN("filter.ofd", "Unable to create the OFD package: " << aError);
-        debugLog(u"ofd-export: package creation failed: "_ustr + aError);
-        if (xOutStream.is() && bHadTarget)
-            writeStream(xOutStream, aPreviousContent);
-        return false;
-    }
+        return fail(u"package"_ustr, 0, aError);
 
     std::vector<sal_uInt8> aContent;
     if (!readFile(aTempFile.GetURL(), aContent))
-    {
-        SAL_WARN("filter.ofd", "Unable to read back the created OFD package");
-        debugLog(u"ofd-export: reading back the package failed"_ustr);
-        if (xOutStream.is() && bHadTarget)
-            writeStream(xOutStream, aPreviousContent);
-        return false;
-    }
+        return fail(u"package"_ustr, 0, u"Unable to read back the created OFD package"_ustr);
 
+    // The complete package now exists.  Nothing is delivered before this point,
+    // so an interrupted export never leaves a partial OFD behind.
+    if (mbCancelled)
+        return fail(u"cancel"_ustr, nMappedPages,
+                    u"The export was cancelled after the package was created"_ustr);
+
+    if (bProgress)
+    {
+        // Closing the progress indicator takes away the last source of a new
+        // cancellation; the final check below covers a cancel that raced in.
+        bProgress = false;
+        xStatusIndicator->end();
+    }
+    if (mbCancelled)
+        return fail(u"cancel"_ustr, nMappedPages,
+                    u"The export was cancelled before the package was delivered"_ustr);
+
+    // Commit point of the export: from here on the target is replaced.
     bool bDelivered = false;
     if (xOutStream.is())
     {
         // sfx2 replaces the target with the content of this stream only after a
-        // successful export.
+        // successful export, so the whole package is written at once.
         bDelivered = writeStream(xOutStream, aContent);
     }
     else
     {
-        bDelivered
-            = osl::File::replace(aTempFile.GetURL(), aTargetURL) == osl::File::E_None;
+        bDelivered = osl::File::replace(aTempFile.GetURL(), aTargetURL) == osl::File::E_None;
     }
     if (!bDelivered)
-        SAL_WARN("filter.ofd", "Unable to deliver the OFD package to " << aTargetURL);
+        return fail(u"delivery"_ustr, 0,
+                    u"Unable to deliver the OFD package to "_ustr + aTargetURL);
     debugLog(u"ofd-export: delivered "_ustr + OUString::number(aContent.size())
              + u" byte(s), stream "_ustr + (xOutStream.is() ? u"yes"_ustr : u"no"_ustr));
 
@@ -329,6 +406,6 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
         SAL_INFO("filter.ofd", "Page " << rWarning.page + 1 << ": " << rWarning.kind << ": "
                                        << rWarning.detail);
     }
-    return bDelivered;
+    return true;
 }
 }
