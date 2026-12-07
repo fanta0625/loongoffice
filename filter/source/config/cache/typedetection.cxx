@@ -43,6 +43,7 @@
 #include <comphelper/lok.hxx>
 #include <comphelper/sequence.hxx>
 #include <comphelper/scopeguard.hxx>
+#include <config_features.h>
 #include <cstdlib>
 #include <string_view>
 #include <utility>
@@ -417,9 +418,18 @@ OUString SAL_CALL TypeDetection::queryTypeByDescriptor(css::uno::Sequence< css::
                 return stlDescriptor[utl::MediaDescriptor::PROP_TYPENAME].get<OUString>();
         }
 
+        // --enable-ofd-native selects the default; LOONGOFFICE_NATIVE_OFD
+        // overrides it per run ("0" disables the reader, "1" forces it on a
+        // build whose default is off).
         static const bool bNativeOfd = [] {
             const char* value = std::getenv("LOONGOFFICE_NATIVE_OFD");
-            return value && std::string_view(value) == "1";
+            if (value)
+                return std::string_view(value) == "1";
+#if HAVE_FEATURE_OFD_NATIVE
+            return true;
+#else
+            return false;
+#endif
         }();
         FlatDetection lFlatTypes;
         impl_getAllFormatTypes(aLock, aURL, stlDescriptor, lFlatTypes);

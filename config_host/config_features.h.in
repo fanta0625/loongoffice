@@ -120,6 +120,11 @@
 #define HAVE_FEATURE_LOONGOFFICE_PDF_FAST 0
 
 /*
+ * Whether .ofd documents are opened with the native OFD reader by default
+ */
+#define HAVE_FEATURE_OFD_NATIVE 0
+
+/*
  * Whether poppler is available
  */
 #define HAVE_FEATURE_POPPLER 0
