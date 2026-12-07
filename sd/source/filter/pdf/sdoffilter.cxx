@@ -5,6 +5,7 @@
 
 #include <sdoffilter.hxx>
 #include <OfdFastDocument.hxx>
+#include <ofdsdk.hxx>
 
 #include <drawdoc.hxx>
 #include <sdpage.hxx>
@@ -16,7 +17,6 @@
 #include <drawinglayer/primitive2d/Primitive2DVisitor.hxx>
 #include <drawinglayer/primitive2d/bitmapprimitive2d.hxx>
 #include <drawinglayer/primitive2d/drawinglayer_primitivetypes2d.hxx>
-#include <osl/module.hxx>
 #include <rtl/string.hxx>
 #include <sal/log.hxx>
 #include <sfx2/docfile.hxx>
@@ -47,57 +47,9 @@
 
 namespace
 {
-// Subset of ofd.h, ABI v2. The engine is installed alongside sdlo.
-struct ofd_document;
-struct ofd_page;
-struct ofd_cancel_token;
-struct OfdMatrix { double xx, yx, xy, yy, x0, y0; };
-struct OfdRect { int32_t x, y, width, height; };
-
-void moduleAnchor() {}
-
-const osl::Module& ofdModule()
-{
-    // GdkPixbuf registers types for the lifetime of the process. Keep its
-    // loader resident across OFD documents.
-    static osl::Module module;
-    static const bool loaded = [] {
-#if defined(_WIN32)
-        constexpr auto library = "libofd.dll";
-#else
-        constexpr auto library = SAL_MODULENAME_WITH_VERSION("ofd", "0");
-#endif
-        if (module.loadRelative(&moduleAnchor, library))
-            return true;
-        SAL_WARN("sd.ofd", "Unable to load " << library);
-        return false;
-    }();
-    (void)loaded;
-    return module;
-}
-
 class OfdSource
 {
-    using PdfWrite = int32_t (*)(void*, const unsigned char*, size_t);
-    using Diagnostic = void (*)(void*, uint32_t, const char*, const char*, const char*);
-    int32_t (*mWritePdf)(const ofd_page*, int32_t, int32_t, PdfWrite, void*, uint32_t*,
-                         const ofd_cancel_token*, Diagnostic, void*) = nullptr;
     ofd_document* mDocument = nullptr;
-    void (*mClose)(ofd_document*) = nullptr;
-    int32_t (*mCount)(const ofd_document*) = nullptr;
-    int32_t (*mLoadPage)(ofd_document*, int32_t, ofd_page**) = nullptr;
-    void (*mClosePage)(ofd_page*) = nullptr;
-    int32_t (*mSize)(const ofd_page*, double*, double*) = nullptr;
-    int32_t (*mRender)(const ofd_page*, const OfdMatrix*, const OfdRect*, void*, size_t,
-                       int32_t, uint32_t, uint32_t*) = nullptr;
-
-
-    int32_t (*mCreateCancel)(ofd_cancel_token**) = nullptr;
-    void (*mCancel)(ofd_cancel_token*) = nullptr;
-    void (*mDestroyCancel)(ofd_cancel_token*) = nullptr;
-    int32_t (*mRenderCancelable)(const ofd_page*, const OfdMatrix*, const OfdRect*, void*,
-                                size_t, int32_t, uint32_t, uint32_t*, const ofd_cancel_token*,
-                                Diagnostic, void*) = nullptr;
 
     struct Key
     {
@@ -112,7 +64,7 @@ class OfdSource
     struct Request
     {
         Key Index;
-        OfdRect Region;
+        ofd_rect Region;
         bool Preview;
         Clock::time_point Ready;
     };
@@ -154,12 +106,6 @@ class OfdSource
     }
 
 
-    template<typename Function> bool resolve(Function& function, const char* name)
-    {
-        function = reinterpret_cast<Function>(ofdModule().getFunctionSymbol(name));
-        return function != nullptr;
-    }
-
 public:
     static constexpr int TileSize = 512;
     std::vector<Size> PageSizes;
@@ -173,50 +119,41 @@ public:
                 std::lock_guard guard(mCacheMutex);
                 mStopping = true;
                 if (mActiveCancel)
-                    mCancel(mActiveCancel);
+                    sd::ofd::api().cancel_request(mActiveCancel);
             }
             mWake.notify_one();
             mWorker.join();
         }
         if (mDocument)
-            mClose(mDocument);
+            sd::ofd::api().close_document(mDocument);
     }
 
     bool open(const OUString& path)
     {
-        if (!ofdModule().is())
+        const auto& api = sd::ofd::api();
+        if (!api.ready)
             return false;
-        uint32_t (*version)() = nullptr;
-        int32_t (*openFile)(const char*, ofd_document**) = nullptr;
-        if (!resolve(version, "ofd_abi_version") || version() != 2
-            || !resolve(openFile, "ofd_open_file") || !resolve(mClose, "ofd_close_document")
-            || !resolve(mCount, "ofd_page_count") || !resolve(mLoadPage, "ofd_load_page")
-            || !resolve(mClosePage, "ofd_close_page") || !resolve(mSize, "ofd_page_size")
-            || !resolve(mRender, "ofd_render_region")
-            || !resolve(mCreateCancel, "ofd_cancel_create") || !resolve(mCancel, "ofd_cancel_request")
-            || !resolve(mDestroyCancel, "ofd_cancel_destroy")
-            || !resolve(mRenderCancelable, "ofd_render_region_ex"))
-            return false;
-        resolve(mWritePdf, "ofd_write_pdf_page");
-        if (auto status = openFile(OUStringToOString(path, RTL_TEXTENCODING_UTF8).getStr(), &mDocument))
+        if (auto status = api.open_file(OUStringToOString(path, RTL_TEXTENCODING_UTF8).getStr(),
+                                        &mDocument))
         {
-            SAL_WARN("sd.ofd", "Unable to open OFD, status " << status);
+            SAL_WARN("sd.ofd", "Unable to open OFD, status " << status << ": "
+                                                              << sd::ofd::statusString(status));
             return false;
         }
 
-        const auto count = mCount(mDocument);
+        const auto count = api.page_count(mDocument);
         if (count < 1 || count > 16000)
             return false;
         PageSizes.reserve(count);
         for (int32_t index = 0; index < count; ++index)
         {
             ofd_page* page = nullptr;
-            if (mLoadPage(mDocument, index, &page))
+            if (api.load_page(mDocument, index, &page))
                 return false;
             double width = 0;
             double height = 0;
-            const auto status = mSize(page, &width, &height);
-            mClosePage(page);
+            const auto status = api.page_size(page, &width, &height);
+            api.close_page(page);
             if (status || !std::isfinite(width) || !std::isfinite(height)
                 || width <= 0 || height <= 0 || width > 100000 || height > 100000)
                 return false;
@@ -236,7 +173,7 @@ public:
         std::erase_if(mObjects, [object](const auto& entry) { return entry.second == object; });
     }
 
-    void requestViewport(int page, int width, int height, const std::vector<OfdRect>& regions)
+    void requestViewport(int page, int width, int height, const std::vector<ofd_rect>& regions)
     {
         std::lock_guard guard(mCacheMutex);
         const auto wanted = [&](const Request& job) {
@@ -249,17 +186,18 @@ public:
         mResults.remove_if([&](const Result& result) { return !wanted(result.Job); });
         if (mActive && !wanted(*mActive) && mActiveCancel)
         {
-            mCancel(mActiveCancel);
+            sd::ofd::api().cancel_request(mActiveCancel);
             mActive.reset();
         }
     }
 
     Graphic printGraphic(int index, sal_Int32 fallbackDpiX, sal_Int32 fallbackDpiY)
     {
+        const auto& api = sd::ofd::api();
         ofd_page* page = nullptr;
-        if (!mWritePdf || mLoadPage(mDocument, index, &page))
+        if (!api.write_pdf_page || api.load_page(mDocument, index, &page))
             return {};
-        comphelper::ScopeGuard close([&] { mClosePage(page); });
+        comphelper::ScopeGuard close([&] { api.close_page(page); });
         SvMemoryStream stream;
         const auto write = [](void* user, const unsigned char* bytes, size_t length) -> int32_t {
             constexpr sal_uInt64 limit = 128 * 1024 * 1024;
@@ -269,8 +207,8 @@ public:
             return output.WriteBytes(bytes, length) == length ? 0 : 1;
         };
         uint32_t warnings = 0;
-        const auto status = mWritePdf(page, fallbackDpiX, fallbackDpiY, write, &stream, &warnings,
-                                      nullptr, nullptr, nullptr);
+        const auto status = api.write_pdf_page(page, fallbackDpiX, fallbackDpiY, write, &stream,
+                                              &warnings, nullptr, nullptr, nullptr);
         const auto length = stream.Tell();
         if (status || stream.GetError() || !length)
         {
@@ -288,13 +226,13 @@ public:
         return graphic;
     }
 
-    Bitmap printTile(int index, int width, int height, const OfdRect& rect)
+    Bitmap printTile(int index, int width, int height, const ofd_rect& rect)
     {
         const Key key{index, width, height, rect.x, rect.y};
         return makeBitmap(rect, render(key, rect, nullptr));
     }
 
-    Bitmap tile(int index, int width, int height, const OfdRect& rect, bool async, bool preview)
+    Bitmap tile(int index, int width, int height, const ofd_rect& rect, bool async, bool preview)
     {
         const Key key{index, width, height, rect.x, rect.y};
         {
@@ -351,7 +289,7 @@ private:
             auto job = mQueue.front();
             mQueue.pop_front();
             ofd_cancel_token* cancel = nullptr;
-            mCreateCancel(&cancel);
+            sd::ofd::api().cancel_create(&cancel);
             mActive = job;
             mActiveCancel = cancel;
             lock.unlock();
@@ -366,7 +304,7 @@ private:
             }
             lock.lock();
             if (cancel)
-                mDestroyCancel(cancel);
+                sd::ofd::api().cancel_destroy(cancel);
             mActiveCancel = nullptr;
             if (!mStopping && mActive)
             {
@@ -383,26 +321,28 @@ private:
         }
     }
 
-    std::vector<uint32_t> render(const Key& key, const OfdRect& rect,
+    std::vector<uint32_t> render(const Key& key, const ofd_rect& rect,
                                  const ofd_cancel_token* cancel)
     {
+        const auto& api = sd::ofd::api();
         const auto [index, width, height, x, y] = key;
         ofd_page* page = nullptr;
-        if (mLoadPage(mDocument, index, &page))
+        if (api.load_page(mDocument, index, &page))
             return {};
-        comphelper::ScopeGuard close([&] { mClosePage(page); });
+        comphelper::ScopeGuard close([&] { api.close_page(page); });
         double mmWidth = 0;
         double mmHeight = 0;
-        if (mSize(page, &mmWidth, &mmHeight))
+        if (api.page_size(page, &mmWidth, &mmHeight))
             return {};
-        OfdMatrix matrix{width / mmWidth, 0, 0, height / mmHeight, 0, 0};
+        ofd_matrix matrix{width / mmWidth, 0, 0, height / mmHeight, 0, 0};
         std::vector<uint32_t> pixels(size_t(rect.width) * rect.height);
         const int32_t stride = rect.width * sizeof(uint32_t);
         const size_t length = pixels.size() * sizeof(uint32_t);
         const auto status = cancel
-            ? mRenderCancelable(page, &matrix, &rect, pixels.data(), length, stride, 0xffffffff,
-                                nullptr, cancel, nullptr, nullptr)
-            : mRender(page, &matrix, &rect, pixels.data(), length, stride, 0xffffffff, nullptr);
+            ? api.render_region_ex(page, &matrix, &rect, pixels.data(), length, stride, 0xffffffff,
+                                  nullptr, cancel, nullptr, nullptr)
+            : api.render_region(page, &matrix, &rect, pixels.data(), length, stride, 0xffffffff,
+                                nullptr);
         if (status)
             return {};
         SAL_INFO("sd.ofd", "Page " << index << " raster " << width << 'x' << height << " tile "
@@ -410,7 +350,7 @@ private:
         return pixels;
     }
 
-    static Bitmap makeBitmap(const OfdRect& rect, const std::vector<uint32_t>& pixels)
+    static Bitmap makeBitmap(const ofd_rect& rect, const std::vector<uint32_t>& pixels)
     {
         if (pixels.empty())
             return {};
@@ -554,11 +494,11 @@ public:
             const double factor = size / std::max(mBounds.getWidth(), mBounds.getHeight());
             const int pw = std::max(1, int(std::lround(mBounds.getWidth() * factor)));
             const int ph = std::max(1, int(std::lround(mBounds.getHeight() * factor)));
-            const OfdRect preview{0, 0, pw, ph};
+            const ofd_rect preview{0, 0, pw, ph};
             paint(mSource->tile(mIndex, pw, ph, preview, true, true),
                   mBounds.getWidth(), mBounds.getHeight(), 0, 0);
         }
-        std::vector<OfdRect> regions;
+        std::vector<ofd_rect> regions;
         for (int y = firstY / size * size; y < endY; y += size)
             for (int x = firstX / size * size; x < endX; x += size)
                 regions.push_back({x, y, std::min(size, width - x), std::min(size, height - y)});

@@ -35,10 +35,6 @@ dictionaries=$(make_source dictionaries Module_dictionaries.mk)
 help=$(make_source helpcontent2 Module_helpcontent2.mk)
 translations=$(make_source translations source/zh-CN)
 batch=$(make_source batch-print main.py)
-editable_ofd=$(make_source ofd-engine include/ofd.h)
-printf 'updated OFD reader\n' >> "$work/remotes/ofd-engine/include/ofd.h"
-git -C "$work/remotes/ofd-engine" commit -qam update
-ofd=$(git -C "$work/remotes/ofd-engine" rev-parse HEAD)
 
 git_init "$root"
 lock_sources()
@@ -52,9 +48,6 @@ lock_sources()
         printf 'LO_TRANSLATIONS_URL=%s\n' "$work/remotes/translations"
         printf 'BATCH_PRINT_COMMIT=%s\n' "$batch"
         printf 'BATCH_PRINT_URL=%s\n' "$1"
-        printf 'OFD_ENGINE_COMMIT=%s\n' "$ofd"
-        printf 'OFD_EDIT_ENGINE_COMMIT=%s\n' "$editable_ofd"
-        printf 'OFD_ENGINE_URL=%s\n' "$work/remotes/ofd-engine"
     } > "$root/debian/vendor-sources.lock"
     git -C "$root" add debian/vendor-sources.lock
     git -C "$root" update-index --add --cacheinfo "160000,$dictionaries,dictionaries"
@@ -70,8 +63,6 @@ for path in dictionaries helpcontent2 translations; do
       "$(git -C "$work/remotes/$path" rev-parse HEAD)" ]
 done
 [ "$(git -C "$root/vendor/libreoffice-batch-print" rev-parse HEAD)" = "$batch" ]
-[ "$(git -C "$root/vendor/ofd-engine" rev-parse HEAD)" = "$ofd" ]
-[ "$(git -C "$root/vendor/ofd-engine-edit" rev-parse HEAD)" = "$editable_ofd" ]
 
 # All objects are now local. A nonexistent remote must not be contacted.
 lock_sources "$work/remotes/unreachable"

@@ -1,0 +1,51 @@
+#!/bin/sh
+
+# Validate the precompiled OFD SDK used by the offline Debian build and unpack
+# it into the build-private directory. The header compiled into LoongOffice and
+# the libofd.so.0 installed into the package must come from this one package.
+
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+package=${1:?usage: check-ofd-sdk <deb> <sha256 file> <extract dir>}
+checksum=${2:?usage: check-ofd-sdk <deb> <sha256 file> <extract dir>}
+destination=${3:?usage: check-ofd-sdk <deb> <sha256 file> <extract dir>}
+header="$root/external/ofd-sdk/include/ofd.h"
+
+if [ ! -f "$package" ]; then
+    echo "ERROR: precompiled OFD SDK is missing at $package" >&2
+    exit 1
+fi
+if [ ! -f "$checksum" ]; then
+    echo "ERROR: OFD SDK checksum file is missing at $checksum" >&2
+    exit 1
+fi
+
+expected=$(awk 'NR == 1 { print $1 }' "$checksum")
+actual=$(sha256sum "$package" | awk '{print $1}')
+if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
+    echo "ERROR: OFD SDK checksum mismatch: $actual != $expected" >&2
+    exit 1
+fi
+
+rm -rf "$destination"
+mkdir -p "$destination"
+dpkg-deb -x "$package" "$destination"
+
+sdk_header="$destination/usr/include/ofd.h"
+if [ ! -f "$sdk_header" ]; then
+    echo "ERROR: $package does not contain usr/include/ofd.h" >&2
+    exit 1
+fi
+if ! cmp -s "$sdk_header" "$header"; then
+    echo "ERROR: external/ofd-sdk/include/ofd.h does not match $package" >&2
+    echo "Copy usr/include/ofd.h from the SDK package and rebuild." >&2
+    exit 1
+fi
+multiarch=${OFD_SDK_MULTIARCH:-$(dpkg-architecture -qDEB_HOST_MULTIARCH)}
+if [ ! -f "$destination/usr/lib/$multiarch/libofd.so.0" ]; then
+    echo "ERROR: $package does not contain libofd.so.0 for this architecture" >&2
+    exit 1
+fi
+
+echo "OFD SDK $(basename "$package") matches the build header and runtime library."

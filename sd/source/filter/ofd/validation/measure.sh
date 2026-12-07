@@ -5,8 +5,8 @@
 #   validation/measure.sh baseline <sample.ofd>        # draw_ofd_edit timing
 #   validation/measure.sh async <sample.ofd>           # reader + save barrier
 #
-# TREE defaults to the build tree; the OFD libraries (libofd.so.0,
-# libloongofdedit.so.0) must be installed in $TREE/instdir/program.
+# TREE defaults to the build tree; libofd.so.0 must be installed in
+# $TREE/instdir/program.
 set -eu
 
 MODE=${1:?usage: measure.sh <sync-vs-async|baseline|async> <sample.ofd>}

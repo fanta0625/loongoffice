@@ -36,8 +36,6 @@ export_source()
 }
 
 export_source vendor/libreoffice-batch-print "$BATCH_PRINT_COMMIT"
-export_source vendor/ofd-engine "$OFD_ENGINE_COMMIT"
-export_source vendor/ofd-engine-edit "$OFD_EDIT_ENGINE_COMMIT"
 export_source dictionaries "$LO_DICTIONARIES_COMMIT"
 export_source helpcontent2 "$LO_HELP_COMMIT"
 export_source translations "$LO_TRANSLATIONS_COMMIT"

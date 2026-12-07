@@ -9,7 +9,6 @@ test -x "$office_home/soffice"
 test -x /usr/bin/loongoffice
 test "$(readlink /usr/bin/loongoffice)" = /opt/loongoffice/program/soffice
 test -f "$office_home/libofd.so.0"
-test -f "$office_home/libloongofdedit.so.0"
 test ! -e /opt/loongoffice/share/extensions/org.loongoffice.ofd.extension
 test -f /usr/share/bash-completion/completions/loongoffice
 test -f /usr/share/mime/packages/loongoffice.xml

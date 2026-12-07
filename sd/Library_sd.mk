@@ -206,6 +206,7 @@ $(eval $(call gb_Library_add_exception_objects,sd,\
 	sd/source/filter/html/sdhtmlfilter \
 	sd/source/filter/pdf/sdpdffilter \
 	sd/source/filter/pdf/sdoffilter \
+	sd/source/filter/ofd/ofdsdk \
 	sd/source/filter/ofd/sdofdedit \
 	sd/source/filter/sdfilter \
 	sd/source/filter/sdpptwrp \
@@ -610,6 +611,14 @@ $(eval $(call gb_Library_use_externals,sd,\
 endif # ENABLE_SDREMOTE_BLUETOOTH=TRUE
 
 endif # ENABLE_SDREMOTE=TRUE
+
+# The OFD reader and the editable importer share the SDK header and the
+# dynamically loaded libofd.so.0. Keep the build header in sync with the
+# packaged SDK; debian/scripts/check-ofd-sdk verifies the exact bytes.
+$(eval $(call gb_Library_set_include,sd,\
+	$$(INCLUDE) \
+	-I$(SRCDIR)/external/ofd-sdk/include \
+))
 
 ifeq ($(ENABLE_LOONGOFFICE_PDF_FAST),TRUE)
 $(eval $(call gb_Library_add_defs,sd,-DSAL_LOG_INFO))

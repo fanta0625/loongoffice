@@ -6,7 +6,8 @@ version is 26.2.6.3-1.lnd.3. See README.26.2.6.md for migration details and
 the remaining target-platform validation.
 
 The package is intentionally built without network access. debian/rules never
-clones a repository; the OFD engines are built from the pinned vendor sources.
+clones a repository; non-OFD vendor sources are built from the pinned vendor
+checkouts and the OFD runtime comes from the precompiled SDK in debian/prebuilt.
 
 Connected preparation checkout
 ------------------------------
@@ -49,13 +50,12 @@ OFD implementation
 ------------------
 
 The package no longer ships the OFD extension (OXT) with its prebuilt binary
-input. OFD import, editable import and PDF export are implemented natively:
-vendor/ofd-engine is built into libofd.so.0 and sd/source/filter/ofd into
-libloongofdedit.so.0, both installed into the program directory. See the
-"Native OFD reading" section below.
+input. OFD import, editable import and PDF export are implemented natively.
+Reading and editing share the same precompiled libofd.so.0 SDK, installed into
+the program directory. See the "Native OFD reading" section below.
 
-Because no prebuilt OXT is imported any more, debian/source/include-binaries
-is gone and the importer/validator scripts were removed. debian/source/options
+Because the precompiled OFD SDK is a binary input, debian/source/include-binaries
+lists it and the OXT importer/validator scripts stay removed. debian/source/options
 still excludes private OFD, OFDRW and Maven working directories left on a
 trusted release host. This is defence in depth; do not add those directories
 to Git or an uploaded vendor archive.
@@ -176,18 +176,25 @@ remain enabled.
 Native OFD reading
 ------------------
 
-The package builds the pinned ofd-engine sources in vendor/ofd-engine and
-installs libofd.so.0 in the program directory. Opt in to native reading for .ofd files by setting LOONGOFFICE_NATIVE_OFD=1 for an office process.
+The package installs the precompiled LoongOffice OFD SDK from
+debian/prebuilt/ofd-engine_0.1.0_loong64.deb and copies usr/include/ofd.h to
+external/ofd-sdk/include/ofd.h for compilation. debian/scripts/check-ofd-sdk
+enforces the package checksum and byte-identical header before the offline
+build starts, so the compiled declarations and the installed libofd.so.0 always
+come from the same SDK. The build does not fetch or compile ofd-engine sources.
+
+Opt in to native reading for .ofd files by setting LOONGOFFICE_NATIVE_OFD=1 for
+an office process.
 
     LOONGOFFICE_NATIVE_OFD=1 /opt/loongoffice/program/soffice sample.ofd
 
-The Linux PDF print backend uses the public ofd_write_pdf_page API to record
-native OFD pages as PDF page content.
-The raster renderer remains available for bitmap-only printer modes.
+Reading, editable import, on-demand page conversion and printing load the same
+libofd.so.0 through sd/inc/ofdsdk.hxx. The Linux PDF print backend uses the
+public ofd_write_pdf_page API to record native OFD pages as PDF page content;
+the raster renderer remains available for bitmap-only printer modes.
 
-The editable OFD import filter uses LoongOffice's private libloongofdedit.so.0.
-Debian packaging builds it from the separately pinned vendor/ofd-engine-edit
-source using the patch in
-sd/source/filter/ofd and installs it beside libofd.so.0.
+The editable OFD import filter uses the public ofd_visit_page_objects_v10 and
+ofd_visit_navigation visitors from that SDK. There is no private
+libloongofdedit.so.0 and no parser patch any more.
 
     /opt/loongoffice/program/soffice --headless --infilter=draw_ofd_edit --convert-to odg sample.ofd

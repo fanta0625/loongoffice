@@ -5,6 +5,7 @@
 
 #include <sdoffilter.hxx>
 #include <OfdFastDocument.hxx>
+#include <ofdsdk.hxx>
 #include <drawdoc.hxx>
 #include <DrawDocShell.hxx>
 #include <sdpage.hxx>
@@ -19,7 +20,6 @@
 #include <basegfx/vector/b2enums.hxx>
 #include <comphelper/scopeguard.hxx>
 #include <comphelper/base64.hxx>
-#include <osl/module.hxx>
 #include <rtl/string.hxx>
 #include <sal/log.hxx>
 #include <sfx2/docfile.hxx>
@@ -102,85 +102,16 @@
 
 namespace
 {
-struct ofd_document;
-struct ofd_page;
+// The public SDK declarations are used directly. Only the owned deep copy below
+// duplicates data, because the engine borrows every payload for the duration of
+// one callback.
+using OfdDrawObject = ofd_draw_object;
+using OfdDrawCommand = ofd_draw_command;
+using OfdDrawStop = ofd_draw_stop;
+using OfdDrawClip = ofd_draw_clip;
+using OfdDrawBox = ofd_box;
+using OfdDrawCallback = ofd_draw_object_fn;
 
-enum
-{
-    DrawPath = 1, DrawSvg, DrawPng, DrawText, DrawBeginGroup, DrawEndGroup, DrawLink, DrawAnnotation,
-    DrawFont, DrawBeginObject, DrawEndObject, DrawPictureFill, DrawPictureClip
-};
-enum { PathMove = 0, PathLine = 1, PathCurve = 2, PathClose = 3 };
-enum { DrawFill = 1, DrawStroke = 2, DrawEvenOdd = 4, DrawBold = 8, DrawItalic = 16, DrawCustomMiter = 32 };
-struct OfdDrawCommand
-{
-    int32_t Kind;
-    double Points[6];
-};
-enum { DestinationXYZ = 1, DestinationRectangle, DestinationPage, DestinationWidth, DestinationHeight };
-struct OfdDrawBox { double X, Y, Width, Height; };
-struct OfdDrawStop { double Offset; uint32_t Argb; };
-struct OfdDrawClip { const OfdDrawCommand* Commands; size_t Count; int32_t EvenOdd; };
-struct OfdDrawObject
-{
-    uint32_t Kind, Flags;
-    double X, Y, Width, Height;
-    uint32_t Fill, Stroke;
-    double StrokeWidth;
-    int32_t Cap, Join;
-    const OfdDrawCommand* Commands;
-    size_t CommandCount;
-    const void* Bytes;
-    size_t Length;
-    const char* Font;
-    double FontSize, Baseline, Rotation;
-    const double* TextAdvances;
-    size_t TextAdvanceCount;
-    double Dash, Gap;
-    const OfdDrawStop* FillStops;
-    size_t FillStopCount;
-    int32_t FillAngle;
-    int32_t TargetPage;
-    const char* Author;
-    const char* Modified;
-    int32_t RectangularClip;
-    OfdDrawBox Clip;
-    const OfdDrawClip* Clips;
-    size_t ClipCount;
-    double CharScale;
-    int32_t TransformedImage;
-    struct { double Xx, Yx, Xy, Yy, X, Y; } ImageMatrix;
-    const double* DashPattern;
-    size_t DashCount;
-    double DashPhase;
-    int32_t RadialGradient;
-    int32_t GradientCenterX, GradientCenterY;
-    const char* AnnotationType;
-    const char* AnnotationSubtype;
-    double MiterLimit;
-    OfdDrawBox ImageCrop;
-    const char* SourceText;
-    int32_t DestinationType, DestinationFlags;
-    OfdDrawBox Destination;
-    double DestinationZoom;
-    int32_t ActionType;
-    const void* ActionBytes;
-    size_t ActionLength;
-    const char* ActionExtension;
-    const char* ActionOperator;
-    int32_t ActionVolume, ActionRepeat;
-    const char* BlendMode;
-    const OfdDrawObject* BlendSource;
-    const void* BlendBytes;
-    size_t BlendLength;
-    OfdDrawBox* ProjectedBounds;
-};
-using OfdDrawCallback = int32_t (*)(void*, const OfdDrawObject*);
-
-// Owned, deep copy of one ofd_draw_object. The engine borrows every payload for
-// the duration of its callback, so a background reader must copy the data before
-// the page is closed. The mapping to Draw objects then runs on the main thread
-// without touching the OFD parser again.
 struct OfdDrawRecord
 {
     OfdDrawObject Item{};
@@ -203,7 +134,7 @@ struct OfdDrawRecord
     std::string ActionOperator;
     std::string BlendMode;
     std::unique_ptr<OfdDrawRecord> Blend;
-    // Filled for DrawPictureClip/DrawPictureFill while the page is parsed.
+    // Filled for OFD_DRAW_PICTURE_CLIP/OFD_DRAW_PICTURE_FILL while the page is parsed.
     basegfx::B2DPolyPolygon PictureClip;
     OfdDrawBox ProjectedBounds{};
 
@@ -215,134 +146,134 @@ struct OfdDrawRecord
 
 OfdDrawRecord::OfdDrawRecord(const OfdDrawObject& source)
 {
-    Item.Kind = source.Kind;
-    Item.Flags = source.Flags;
-    Item.X = source.X;
-    Item.Y = source.Y;
-    Item.Width = source.Width;
-    Item.Height = source.Height;
-    Item.Fill = source.Fill;
-    Item.Stroke = source.Stroke;
-    Item.StrokeWidth = source.StrokeWidth;
-    Item.Cap = source.Cap;
-    Item.Join = source.Join;
-    Item.FontSize = source.FontSize;
-    Item.Baseline = source.Baseline;
-    Item.Rotation = source.Rotation;
-    Item.Dash = source.Dash;
-    Item.Gap = source.Gap;
-    Item.FillAngle = source.FillAngle;
-    Item.TargetPage = source.TargetPage;
-    Item.RectangularClip = source.RectangularClip;
-    Item.Clip = source.Clip;
-    Item.CharScale = source.CharScale;
-    Item.TransformedImage = source.TransformedImage;
-    Item.ImageMatrix = source.ImageMatrix;
-    Item.DashPhase = source.DashPhase;
-    Item.RadialGradient = source.RadialGradient;
-    Item.GradientCenterX = source.GradientCenterX;
-    Item.GradientCenterY = source.GradientCenterY;
-    Item.MiterLimit = source.MiterLimit;
-    Item.ImageCrop = source.ImageCrop;
-    Item.DestinationType = source.DestinationType;
-    Item.DestinationFlags = source.DestinationFlags;
-    Item.Destination = source.Destination;
-    Item.DestinationZoom = source.DestinationZoom;
-    Item.ActionType = source.ActionType;
-    Item.ActionVolume = source.ActionVolume;
-    Item.ActionRepeat = source.ActionRepeat;
-    if (source.Commands && source.CommandCount)
-        Commands.assign(source.Commands, source.Commands + source.CommandCount);
-    if (source.Bytes && source.Length)
+    Item.kind = source.kind;
+    Item.flags = source.flags;
+    Item.bounds.x = source.bounds.x;
+    Item.bounds.y = source.bounds.y;
+    Item.bounds.width = source.bounds.width;
+    Item.bounds.height = source.bounds.height;
+    Item.fill_argb = source.fill_argb;
+    Item.stroke_argb = source.stroke_argb;
+    Item.stroke_mm = source.stroke_mm;
+    Item.line_cap = source.line_cap;
+    Item.line_join = source.line_join;
+    Item.font_mm = source.font_mm;
+    Item.baseline_mm = source.baseline_mm;
+    Item.rotation_degrees = source.rotation_degrees;
+    Item.dash_mm = source.dash_mm;
+    Item.gap_mm = source.gap_mm;
+    Item.fill_angle_tenths = source.fill_angle_tenths;
+    Item.target_page = source.target_page;
+    Item.rectangular_clip = source.rectangular_clip;
+    Item.clip = source.clip;
+    Item.char_scale = source.char_scale;
+    Item.transformed_image = source.transformed_image;
+    Item.image_matrix = source.image_matrix;
+    Item.dash_phase_mm = source.dash_phase_mm;
+    Item.radial_gradient = source.radial_gradient;
+    Item.gradient_center_x = source.gradient_center_x;
+    Item.gradient_center_y = source.gradient_center_y;
+    Item.miter_limit = source.miter_limit;
+    Item.image_crop = source.image_crop;
+    Item.destination_type = source.destination_type;
+    Item.destination_flags = source.destination_flags;
+    Item.destination = source.destination;
+    Item.destination_zoom = source.destination_zoom;
+    Item.action_type = source.action_type;
+    Item.action_volume = source.action_volume;
+    Item.action_repeat = source.action_repeat;
+    if (source.commands && source.command_count)
+        Commands.assign(source.commands, source.commands + source.command_count);
+    if (source.bytes && source.length)
     {
-        const auto* bytes = static_cast<const uint8_t*>(source.Bytes);
-        Bytes.assign(bytes, bytes + source.Length);
+        const auto* bytes = static_cast<const uint8_t*>(source.bytes);
+        Bytes.assign(bytes, bytes + source.length);
     }
-    if (source.ActionBytes && source.ActionLength)
+    if (source.action_bytes && source.action_length)
     {
-        const auto* bytes = static_cast<const uint8_t*>(source.ActionBytes);
-        ActionBytes.assign(bytes, bytes + source.ActionLength);
+        const auto* bytes = static_cast<const uint8_t*>(source.action_bytes);
+        ActionBytes.assign(bytes, bytes + source.action_length);
     }
-    if (source.BlendBytes && source.BlendLength)
+    if (source.blend_bytes && source.blend_length)
     {
-        const auto* bytes = static_cast<const uint8_t*>(source.BlendBytes);
-        BlendBytes.assign(bytes, bytes + source.BlendLength);
+        const auto* bytes = static_cast<const uint8_t*>(source.blend_bytes);
+        BlendBytes.assign(bytes, bytes + source.blend_length);
     }
-    if (source.Font)
-        Font = source.Font;
-    if (source.Author)
-        Author = source.Author;
-    if (source.Modified)
-        Modified = source.Modified;
-    if (source.AnnotationType)
-        AnnotationType = source.AnnotationType;
-    if (source.AnnotationSubtype)
-        AnnotationSubtype = source.AnnotationSubtype;
-    if (source.SourceText)
-        SourceText = source.SourceText;
-    if (source.ActionExtension)
-        ActionExtension = source.ActionExtension;
-    if (source.ActionOperator)
-        ActionOperator = source.ActionOperator;
-    if (source.BlendMode)
-        BlendMode = source.BlendMode;
-    if (source.TextAdvances && source.TextAdvanceCount)
-        TextAdvances.assign(source.TextAdvances, source.TextAdvances + source.TextAdvanceCount);
-    if (source.FillStops && source.FillStopCount)
-        FillStops.assign(source.FillStops, source.FillStops + source.FillStopCount);
-    if (source.DashPattern && source.DashCount)
-        DashPattern.assign(source.DashPattern, source.DashPattern + source.DashCount);
-    if (source.Clips && source.ClipCount)
+    if (source.font_utf8)
+        Font = source.font_utf8;
+    if (source.author)
+        Author = source.author;
+    if (source.modified)
+        Modified = source.modified;
+    if (source.annotation_type)
+        AnnotationType = source.annotation_type;
+    if (source.annotation_subtype)
+        AnnotationSubtype = source.annotation_subtype;
+    if (source.source_text)
+        SourceText = source.source_text;
+    if (source.action_extension)
+        ActionExtension = source.action_extension;
+    if (source.action_operator)
+        ActionOperator = source.action_operator;
+    if (source.blend_mode)
+        BlendMode = source.blend_mode;
+    if (source.text_advances_mm && source.text_advance_count)
+        TextAdvances.assign(source.text_advances_mm, source.text_advances_mm + source.text_advance_count);
+    if (source.fill_stops && source.fill_stop_count)
+        FillStops.assign(source.fill_stops, source.fill_stops + source.fill_stop_count);
+    if (source.dash_pattern_mm && source.dash_count)
+        DashPattern.assign(source.dash_pattern_mm, source.dash_pattern_mm + source.dash_count);
+    if (source.clips && source.clip_count)
     {
-        for (size_t i = 0; i < source.ClipCount; ++i)
-            if (source.Clips[i].Commands && source.Clips[i].Count)
-                ClipCommands.insert(ClipCommands.end(), source.Clips[i].Commands,
-                                    source.Clips[i].Commands + source.Clips[i].Count);
-        ClipRefs.reserve(source.ClipCount);
+        for (size_t i = 0; i < source.clip_count; ++i)
+            if (source.clips[i].commands && source.clips[i].count)
+                ClipCommands.insert(ClipCommands.end(), source.clips[i].commands,
+                                    source.clips[i].commands + source.clips[i].count);
+        ClipRefs.reserve(source.clip_count);
         size_t offset = 0;
-        for (size_t i = 0; i < source.ClipCount; ++i)
+        for (size_t i = 0; i < source.clip_count; ++i)
         {
-            ClipRefs.push_back({ClipCommands.data() + offset, source.Clips[i].Count,
-                                source.Clips[i].EvenOdd});
-            offset += source.Clips[i].Count;
+            ClipRefs.push_back({ClipCommands.data() + offset, source.clips[i].count,
+                                source.clips[i].even_odd});
+            offset += source.clips[i].count;
         }
     }
     // The engine reports the projected picture bounds through the visitor, so
     // keep a writable destination for the view.
-    ProjectedBounds = {source.X, source.Y, source.Width, source.Height};
-    if (source.BlendSource)
-        Blend = std::make_unique<OfdDrawRecord>(*source.BlendSource);
+    ProjectedBounds = {source.bounds.x, source.bounds.y, source.bounds.width, source.bounds.height};
+    if (source.blend_source)
+        Blend = std::make_unique<OfdDrawRecord>(*source.blend_source);
 }
 
 OfdDrawObject& OfdDrawRecord::view()
 {
-    Item.Commands = Commands.empty() ? nullptr : Commands.data();
-    Item.CommandCount = Commands.size();
-    Item.Bytes = Bytes.empty() ? nullptr : Bytes.data();
-    Item.Length = Bytes.size();
-    Item.Font = Font.empty() ? nullptr : Font.c_str();
-    Item.TextAdvances = TextAdvances.empty() ? nullptr : TextAdvances.data();
-    Item.TextAdvanceCount = TextAdvances.size();
-    Item.FillStops = FillStops.empty() ? nullptr : FillStops.data();
-    Item.FillStopCount = FillStops.size();
-    Item.DashPattern = DashPattern.empty() ? nullptr : DashPattern.data();
-    Item.DashCount = DashPattern.size();
-    Item.Clips = ClipRefs.empty() ? nullptr : ClipRefs.data();
-    Item.ClipCount = ClipRefs.size();
-    Item.Author = Author.empty() ? nullptr : Author.c_str();
-    Item.Modified = Modified.empty() ? nullptr : Modified.c_str();
-    Item.AnnotationType = AnnotationType.empty() ? nullptr : AnnotationType.c_str();
-    Item.AnnotationSubtype = AnnotationSubtype.empty() ? nullptr : AnnotationSubtype.c_str();
-    Item.SourceText = SourceText.empty() ? nullptr : SourceText.c_str();
-    Item.ActionExtension = ActionExtension.empty() ? nullptr : ActionExtension.c_str();
-    Item.ActionOperator = ActionOperator.empty() ? nullptr : ActionOperator.c_str();
-    Item.ActionBytes = ActionBytes.empty() ? nullptr : ActionBytes.data();
-    Item.ActionLength = ActionBytes.size();
-    Item.BlendMode = BlendMode.empty() ? nullptr : BlendMode.c_str();
-    Item.BlendBytes = BlendBytes.empty() ? nullptr : BlendBytes.data();
-    Item.BlendLength = BlendBytes.size();
-    Item.ProjectedBounds = &ProjectedBounds;
-    Item.BlendSource = Blend ? &Blend->view() : nullptr;
+    Item.commands = Commands.empty() ? nullptr : Commands.data();
+    Item.command_count = Commands.size();
+    Item.bytes = Bytes.empty() ? nullptr : Bytes.data();
+    Item.length = Bytes.size();
+    Item.font_utf8 = Font.empty() ? nullptr : Font.c_str();
+    Item.text_advances_mm = TextAdvances.empty() ? nullptr : TextAdvances.data();
+    Item.text_advance_count = TextAdvances.size();
+    Item.fill_stops = FillStops.empty() ? nullptr : FillStops.data();
+    Item.fill_stop_count = FillStops.size();
+    Item.dash_pattern_mm = DashPattern.empty() ? nullptr : DashPattern.data();
+    Item.dash_count = DashPattern.size();
+    Item.clips = ClipRefs.empty() ? nullptr : ClipRefs.data();
+    Item.clip_count = ClipRefs.size();
+    Item.author = Author.empty() ? nullptr : Author.c_str();
+    Item.modified = Modified.empty() ? nullptr : Modified.c_str();
+    Item.annotation_type = AnnotationType.empty() ? nullptr : AnnotationType.c_str();
+    Item.annotation_subtype = AnnotationSubtype.empty() ? nullptr : AnnotationSubtype.c_str();
+    Item.source_text = SourceText.empty() ? nullptr : SourceText.c_str();
+    Item.action_extension = ActionExtension.empty() ? nullptr : ActionExtension.c_str();
+    Item.action_operator = ActionOperator.empty() ? nullptr : ActionOperator.c_str();
+    Item.action_bytes = ActionBytes.empty() ? nullptr : ActionBytes.data();
+    Item.action_length = ActionBytes.size();
+    Item.blend_mode = BlendMode.empty() ? nullptr : BlendMode.c_str();
+    Item.blend_bytes = BlendBytes.empty() ? nullptr : BlendBytes.data();
+    Item.blend_length = BlendBytes.size();
+    Item.projected_bounds = &ProjectedBounds;
+    Item.blend_source = Blend ? &Blend->view() : nullptr;
     return Item;
 }
 
@@ -365,42 +296,9 @@ struct OfdPageData
     std::size_t Bytes = 0;
 };
 
-void moduleAnchor() {}
-
-const osl::Module& ofdModule()
-{
-    // GdkPixbuf registers types for the lifetime of the process. Keep its
-    // loader resident across OFD documents.
-    static osl::Module module;
-    static const bool loaded = [] {
-#if defined(_WIN32)
-        constexpr auto library = "libloongofdedit.dll";
-#else
-        constexpr auto library = SAL_MODULENAME_WITH_VERSION("loongofdedit", "0");
-#endif
-        if (module.loadRelative(&moduleAnchor, library))
-            return true;
-        SAL_WARN("sd.ofd", "Unable to load " << library);
-        return false;
-    }();
-    (void)loaded;
-    return module;
-}
-
 class OfdEditSource
 {
     ofd_document* mDocument = nullptr;
-    void (*mClose)(ofd_document*) = nullptr;
-    int32_t (*mLoadPage)(ofd_document*, int32_t, ofd_page**) = nullptr;
-    void (*mClosePage)(ofd_page*) = nullptr;
-    int32_t (*mVisit)(const ofd_page*, OfdDrawCallback, void*, uint32_t*) = nullptr;
-    int32_t (*mVisitNavigation)(const ofd_document*, OfdDrawCallback, void*) = nullptr;
-
-    template<typename Function> bool resolve(Function& function, const char* name)
-    {
-        function = reinterpret_cast<Function>(ofdModule().getFunctionSymbol(name));
-        return function != nullptr;
-    }
 
 public:
     std::vector<Size> PageSizes;
@@ -408,46 +306,35 @@ public:
     ~OfdEditSource()
     {
         if (mDocument)
-            mClose(mDocument);
+            sd::ofd::api().close_document(mDocument);
     }
 
     bool open(const OUString& path)
     {
-        if (!ofdModule().is())
+        const auto& api = sd::ofd::api();
+        if (!api.ready)
             return false;
-        uint32_t (*version)() = nullptr;
-        int32_t (*openFile)(const char*, ofd_document**) = nullptr;
-        int32_t (*countPages)(const ofd_document*) = nullptr;
-        int32_t (*pageSize)(const ofd_page*, double*, double*) = nullptr;
-        if (!resolve(version, "lo_ofd_edit_abi_version") || version() != 2
-            || !resolve(openFile, "lo_ofd_edit_open")
-            || !resolve(mClose, "lo_ofd_edit_close")
-            || !resolve(countPages, "lo_ofd_edit_page_count")
-            || !resolve(mLoadPage, "lo_ofd_edit_load_page")
-            || !resolve(mClosePage, "lo_ofd_edit_close_page")
-            || !resolve(pageSize, "lo_ofd_edit_page_size")
-            || !resolve(mVisit, "lo_ofd_edit_visit_page_v10")
-            || !resolve(mVisitNavigation, "lo_ofd_edit_visit_navigation"))
-            return false;
-        if (auto status = openFile(OUStringToOString(path, RTL_TEXTENCODING_UTF8).getStr(), &mDocument))
+        if (auto status = api.open_file(OUStringToOString(path, RTL_TEXTENCODING_UTF8).getStr(),
+                                        &mDocument))
         {
-            SAL_WARN("sd.ofd", "Unable to open OFD for editing, status " << status);
+            SAL_WARN("sd.ofd", "Unable to open OFD for editing, status " << status << ": "
+                                                                       << sd::ofd::statusString(status));
             return false;
         }
 
-        const auto count = countPages(mDocument);
+        const auto count = api.page_count(mDocument);
         if (count < 1 || count > 16000)
             return false;
         PageSizes.reserve(count);
         for (int32_t index = 0; index < count; ++index)
         {
             ofd_page* page = nullptr;
-            if (mLoadPage(mDocument, index, &page))
+            if (api.load_page(mDocument, index, &page))
                 return false;
             double width = 0;
             double height = 0;
-            const auto status = pageSize(page, &width, &height);
-            mClosePage(page);
+            const auto status = api.page_size(page, &width, &height);
+            api.close_page(page);
             if (status || !std::isfinite(width) || !std::isfinite(height)
                 || width <= 0 || height <= 0 || width > 100000 || height > 100000)
                 return false;
@@ -459,17 +346,18 @@ public:
 
     bool visitNavigation(OfdDrawCallback callback, void* user)
     {
-        return mVisitNavigation(mDocument, callback, user) == 0;
+        return sd::ofd::api().visit_navigation(mDocument, callback, user) == 0;
     }
 
     bool visitPage(int32_t index, OfdDrawCallback callback, void* user)
     {
+        const auto& api = sd::ofd::api();
         ofd_page* page = nullptr;
-        if (mLoadPage(mDocument, index, &page))
+        if (api.load_page(mDocument, index, &page))
             return false;
-        comphelper::ScopeGuard close([&] { mClosePage(page); });
+        comphelper::ScopeGuard close([&] { api.close_page(page); });
         uint32_t warnings = 0;
-        const auto status = mVisit(page, callback, user, &warnings);
+        const auto status = api.visit_page_objects(page, callback, user, &warnings);
         if (warnings || status)
             SAL_WARN("sd.ofd", "OFD conversion page " << index + 1 << " status " << status
                                                        << " warnings " << warnings);
@@ -501,59 +389,59 @@ rtl::Reference<SdrObject> makeOfdPath(SdrModel& model, const OfdDrawObject& item
     rtl::Reference<SdrObject> object = new SdrPathObj(
         model, fill ? SdrObjKind::PathFill : SdrObjKind::PathLine, std::move(geometry));
     object->SetMergedItem(XFillStyleItem(!fill ? css::drawing::FillStyle_NONE
-        : item.FillStopCount ? css::drawing::FillStyle_GRADIENT : css::drawing::FillStyle_SOLID));
+        : item.fill_stop_count ? css::drawing::FillStyle_GRADIENT : css::drawing::FillStyle_SOLID));
     object->SetMergedItem(XLineStyleItem(!stroke ? css::drawing::LineStyle_NONE
-        : item.Dash > 0 ? css::drawing::LineStyle_DASH : css::drawing::LineStyle_SOLID));
-    if (fill && item.FillStopCount)
+        : item.dash_mm > 0 ? css::drawing::LineStyle_DASH : css::drawing::LineStyle_SOLID));
+    if (fill && item.fill_stop_count)
     {
         basegfx::BColorStops stops;
         basegfx::BColorStops transparencyStops;
-        const auto firstAlpha = item.FillStops[0].Argb >> 24;
+        const auto firstAlpha = item.fill_stops[0].argb >> 24;
         bool varyingAlpha = false;
-        for (size_t i = 0; i < item.FillStopCount; ++i)
+        for (size_t i = 0; i < item.fill_stop_count; ++i)
         {
-            stops.emplace_back(item.FillStops[i].Offset, drawColor(item.FillStops[i].Argb).getBColor());
-            const auto alpha = item.FillStops[i].Argb >> 24;
+            stops.emplace_back(item.fill_stops[i].offset, drawColor(item.fill_stops[i].argb).getBColor());
+            const auto alpha = item.fill_stops[i].argb >> 24;
             const double transparency = 1 - alpha / 255.0;
-            transparencyStops.emplace_back(item.FillStops[i].Offset,
+            transparencyStops.emplace_back(item.fill_stops[i].offset,
                 basegfx::BColor(transparency, transparency, transparency));
             varyingAlpha |= alpha != firstAlpha;
         }
-        const auto kind = item.RadialGradient ? css::awt::GradientStyle_RADIAL
+        const auto kind = item.radial_gradient ? css::awt::GradientStyle_RADIAL
                                               : css::awt::GradientStyle_LINEAR;
-        const basegfx::BGradient gradient(stops, kind, Degree10(item.FillAngle),
-                                         item.GradientCenterX, item.GradientCenterY);
+        const basegfx::BGradient gradient(stops, kind, Degree10(item.fill_angle_tenths),
+                                         item.gradient_center_x, item.gradient_center_y);
         object->SetMergedItem(XFillGradientItem(gradient));
         if (varyingAlpha)
             object->SetMergedItem(XFillFloatTransparenceItem(basegfx::BGradient(
-                transparencyStops, kind, Degree10(item.FillAngle),
-                item.GradientCenterX, item.GradientCenterY)));
+                transparencyStops, kind, Degree10(item.fill_angle_tenths),
+                item.gradient_center_x, item.gradient_center_y)));
         else
-            object->SetMergedItem(XFillTransparenceItem(drawTransparency(item.FillStops[0].Argb)));
+            object->SetMergedItem(XFillTransparenceItem(drawTransparency(item.fill_stops[0].argb)));
     }
     else if (fill)
     {
-        object->SetMergedItem(XFillColorItem(OUString(), drawColor(item.Fill)));
-        object->SetMergedItem(XFillTransparenceItem(drawTransparency(item.Fill)));
+        object->SetMergedItem(XFillColorItem(OUString(), drawColor(item.fill_argb)));
+        object->SetMergedItem(XFillTransparenceItem(drawTransparency(item.fill_argb)));
     }
     if (stroke)
     {
-        object->SetMergedItem(XLineColorItem(OUString(), drawColor(item.Stroke)));
-        object->SetMergedItem(XLineTransparenceItem(drawTransparency(item.Stroke)));
-        object->SetMergedItem(XLineWidthItem(drawUnit(item.StrokeWidth)));
-        if (item.Dash > 0)
+        object->SetMergedItem(XLineColorItem(OUString(), drawColor(item.stroke_argb)));
+        object->SetMergedItem(XLineTransparenceItem(drawTransparency(item.stroke_argb)));
+        object->SetMergedItem(XLineWidthItem(drawUnit(item.stroke_mm)));
+        if (item.dash_mm > 0)
             object->SetMergedItem(XLineDashItem(XDash(css::drawing::DashStyle_RECT, 0, 0,
-                                                      1, item.Dash * 100, item.Gap * 100)));
+                                                      1, item.dash_mm * 100, item.gap_mm * 100)));
         constexpr css::drawing::LineCap caps[] = { css::drawing::LineCap_BUTT,
                                                     css::drawing::LineCap_ROUND,
                                                     css::drawing::LineCap_SQUARE };
         constexpr css::drawing::LineJoint joins[] = { css::drawing::LineJoint_MITER,
                                                         css::drawing::LineJoint_ROUND,
                                                         css::drawing::LineJoint_BEVEL };
-        if (item.Cap >= 0 && item.Cap < 3)
-            object->SetMergedItem(XLineCapItem(caps[item.Cap]));
-        if (item.Join >= 0 && item.Join < 3)
-            object->SetMergedItem(XLineJointItem(joins[item.Join]));
+        if (item.line_cap >= 0 && item.line_cap < 3)
+            object->SetMergedItem(XLineCapItem(caps[item.line_cap]));
+        if (item.line_join >= 0 && item.line_join < 3)
+            object->SetMergedItem(XLineJointItem(joins[item.line_join]));
     }
     return object;
 }
@@ -571,14 +459,14 @@ basegfx::B2DPolyPolygon readOfdPath(const OfdDrawCommand* commands, size_t count
     {
         const auto& command = commands[i];
         const auto point = [&](size_t offset) {
-            return basegfx::B2DPoint(command.Points[offset] * 100, command.Points[offset + 1] * 100);
+            return basegfx::B2DPoint(command.points[offset] * 100, command.points[offset + 1] * 100);
         };
-        switch (command.Kind)
+        switch (command.kind)
         {
-            case PathMove: finish(); contour.append(point(0)); break;
-            case PathLine: contour.append(point(0)); break;
-            case PathCurve: contour.appendBezierSegment(point(0), point(2), point(4)); break;
-            case PathClose: contour.setClosed(true); finish(); break;
+            case OFD_DRAW_MOVE: finish(); contour.append(point(0)); break;
+            case OFD_DRAW_LINE: contour.append(point(0)); break;
+            case OFD_DRAW_CURVE: contour.appendBezierSegment(point(0), point(2), point(4)); break;
+            case OFD_DRAW_CLOSE: contour.setClosed(true); finish(); break;
             default: return {};
         }
     }
@@ -589,18 +477,81 @@ basegfx::B2DPolyPolygon readOfdPath(const OfdDrawCommand* commands, size_t count
 // Resolves the projected area of a clipped picture. The engine asks the
 // visitor for this area so that it can rasterize exactly the visible part, so
 // the same computation runs while a page is parsed and when a page is built.
+// Visible area of an image. ABI 1 emits the full PNG plus the intersected clip
+// geometry, while the projected picture-fill records of the private fork are
+// gone.
+basegfx::B2DPolyPolygon ofdImageClip(const OfdDrawObject& item)
+{
+    if (!item.rectangular_clip && !item.clip_count)
+        return {};
+    basegfx::B2DRange range(item.bounds.x * 100, item.bounds.y * 100,
+        (item.bounds.x + item.bounds.width) * 100,
+        (item.bounds.y + item.bounds.height) * 100);
+    if (item.rectangular_clip)
+    {
+        basegfx::B2DRange rect(item.clip.x * 100, item.clip.y * 100,
+            (item.clip.x + item.clip.width) * 100,
+            (item.clip.y + item.clip.height) * 100);
+        range.intersect(rect);
+    }
+    if (range.isEmpty())
+        return {};
+    auto geometry = basegfx::B2DPolyPolygon(basegfx::utils::createPolygonFromRect(range));
+    for (size_t i = 0; i < item.clip_count && geometry.count(); ++i)
+    {
+        const auto& clip = item.clips[i];
+        auto area = readOfdPath(clip.commands, clip.count);
+        area.setClosed(true);
+        if (!clip.even_odd)
+            area = basegfx::utils::createNonzeroConform(area);
+        geometry = basegfx::utils::clipPolyPolygonOnPolyPolygon(geometry, area, true, false);
+    }
+    return geometry;
+}
+
+// Rectangular source crop as fractions of the embedded image. Returns false
+// when the clip cannot be expressed as a rectangular crop.
+bool ofdImageCrop(const OfdDrawObject& item, ofd_box& crop)
+{
+    if (item.image_crop.width > 0 && item.image_crop.height > 0)
+    {
+        crop = item.image_crop;
+        return true;
+    }
+    if (!item.rectangular_clip || item.transformed_image)
+        return false;
+    basegfx::B2DRange bounds(item.bounds.x * 100, item.bounds.y * 100,
+        (item.bounds.x + item.bounds.width) * 100,
+        (item.bounds.y + item.bounds.height) * 100);
+    basegfx::B2DRange clip(item.clip.x * 100, item.clip.y * 100,
+        (item.clip.x + item.clip.width) * 100,
+        (item.clip.y + item.clip.height) * 100);
+    bounds.intersect(clip);
+    if (bounds.isEmpty())
+        return false;
+    const auto& page = item.bounds;
+    const double x = (bounds.getMinX() / 100 - page.x) / page.width;
+    const double y = (bounds.getMinY() / 100 - page.y) / page.height;
+    const double width = bounds.getWidth() / 100 / page.width;
+    const double height = bounds.getHeight() / 100 / page.height;
+    if (x <= 0 && y <= 0 && x + width >= 1 && y + height >= 1)
+        return false;
+    crop = {x, y, width, height};
+    return true;
+}
+
 basegfx::B2DPolyPolygon ofdPictureClip(const OfdDrawObject& item)
 {
-    const auto& bounds = item.Clip;
-    const basegfx::B2DRange range(bounds.X * 100, bounds.Y * 100,
-        (bounds.X + bounds.Width) * 100, (bounds.Y + bounds.Height) * 100);
+    const auto& bounds = item.clip;
+    const basegfx::B2DRange range(bounds.x * 100, bounds.y * 100,
+        (bounds.x + bounds.width) * 100, (bounds.y + bounds.height) * 100);
     auto geometry = basegfx::B2DPolyPolygon(basegfx::utils::createPolygonFromRect(range));
-    for (size_t i = 0; i < item.ClipCount && geometry.count(); ++i)
+    for (size_t i = 0; i < item.clip_count && geometry.count(); ++i)
     {
-        const auto& clip = item.Clips[i];
-        auto area = readOfdPath(clip.Commands, clip.Count);
+        const auto& clip = item.clips[i];
+        auto area = readOfdPath(clip.commands, clip.count);
         area.setClosed(true);
-        if (!clip.EvenOdd)
+        if (!clip.even_odd)
             area = basegfx::utils::createNonzeroConform(area);
         if (!i && range.isInside(area.getB2DRange()))
             geometry = std::move(area);
@@ -621,17 +572,17 @@ int32_t collectOfdPageRecord(void* target, const OfdDrawObject* item)
     auto& collector = *static_cast<OfdPageCollector*>(target);
     try
     {
-        if (item->Kind == DrawPictureClip)
+        if (item->kind == OFD_DRAW_PICTURE_CLIP)
         {
             collector.PictureClip = ofdPictureClip(*item);
             const auto result = collector.PictureClip.getB2DRange();
-            if (!result.isEmpty() && item->ProjectedBounds)
-                *item->ProjectedBounds = {result.getMinX() / 100, result.getMinY() / 100,
+            if (!result.isEmpty() && item->projected_bounds)
+                *item->projected_bounds = {result.getMinX() / 100, result.getMinY() / 100,
                     result.getWidth() / 100, result.getHeight() / 100};
         }
         collector.Data.Items.emplace_back(*item);
         auto& record = collector.Data.Items.back();
-        if (item->Kind == DrawPictureClip || item->Kind == DrawPictureFill)
+        if (item->kind == OFD_DRAW_PICTURE_CLIP || item->kind == OFD_DRAW_PICTURE_FILL)
             record.PictureClip = collector.PictureClip;
         collector.Data.Bytes += record.payloadBytes();
         return 0;
@@ -644,16 +595,17 @@ int32_t collectOfdPageRecord(void* target, const OfdDrawObject* item)
 
 bool OfdEditSource::visitPageData(int32_t index, OfdPageData& data)
 {
+    const auto& api = sd::ofd::api();
     ofd_page* page = nullptr;
-    if (mLoadPage(mDocument, index, &page))
+    if (api.load_page(mDocument, index, &page))
     {
         SAL_WARN("sd.ofd", "Unable to load OFD page " << index + 1 << " for editing");
         return false;
     }
-    comphelper::ScopeGuard close([&] { mClosePage(page); });
+    comphelper::ScopeGuard close([&] { api.close_page(page); });
     OfdPageCollector collector;
     uint32_t warnings = 0;
-    const auto status = mVisit(page, collectOfdPageRecord, &collector, &warnings);
+    const auto status = api.visit_page_objects(page, collectOfdPageRecord, &collector, &warnings);
     if (warnings || status)
         SAL_WARN("sd.ofd", "OFD edit parse page " << index + 1 << " status " << status
                                                    << " warnings " << warnings);
@@ -666,13 +618,13 @@ bool OfdEditSource::visitPageData(int32_t index, OfdPageData& data)
 basegfx::B2DPolyPolygon cutOfdDashes(const basegfx::B2DPolyPolygon& geometry,
                                     const OfdDrawObject& item)
 {
-    std::vector<double> pattern(item.DashPattern, item.DashPattern + item.DashCount);
+    std::vector<double> pattern(item.dash_pattern_mm, item.dash_pattern_mm + item.dash_count);
     if (pattern.size() % 2)
-        pattern.insert(pattern.end(), item.DashPattern, item.DashPattern + item.DashCount);
+        pattern.insert(pattern.end(), item.dash_pattern_mm, item.dash_pattern_mm + item.dash_count);
     for (auto& value : pattern)
         value *= 100;
     const double period = std::accumulate(pattern.begin(), pattern.end(), 0.0);
-    double phase = std::fmod(item.DashPhase * 100, period);
+    double phase = std::fmod(item.dash_phase_mm * 100, period);
     if (phase < 0)
         phase += period;
     size_t first = 0;
@@ -729,45 +681,45 @@ std::vector<OfdDrawStop> rebaseOfdGradient(const OfdDrawObject& item,
                                                   const basegfx::B2DRange& original,
                                                   const basegfx::B2DRange& clipped)
 {
-    const bool horizontal = item.FillAngle == 900 || item.FillAngle == 2700;
-    const bool reverse = item.FillAngle == 1800 || item.FillAngle == 2700;
+    const bool horizontal = item.fill_angle_tenths == 900 || item.fill_angle_tenths == 2700;
+    const bool reverse = item.fill_angle_tenths == 1800 || item.fill_angle_tenths == 2700;
     const auto offset = [&](double position) {
         const double origin = horizontal ? original.getMinX() : original.getMinY();
         const double size = horizontal ? original.getWidth() : original.getHeight();
         const double value = (position - origin) / size;
         return std::clamp(reverse ? 1 - value : value, 0.0, 1.0);
     };
-    const double first = item.RadialGradient
+    const double first = item.radial_gradient
         ? std::clamp(1 - std::hypot(clipped.getWidth(), clipped.getHeight())
                          / std::hypot(original.getWidth(), original.getHeight()), 0.0, 1.0)
         : offset(horizontal ? (reverse ? clipped.getMaxX() : clipped.getMinX())
                             : (reverse ? clipped.getMaxY() : clipped.getMinY()));
-    const double last = item.RadialGradient ? 1.0
+    const double last = item.radial_gradient ? 1.0
         : offset(horizontal ? (reverse ? clipped.getMinX() : clipped.getMaxX())
                             : (reverse ? clipped.getMinY() : clipped.getMaxY()));
-    const auto* begin = item.FillStops;
-    const auto* end = begin + item.FillStopCount;
+    const auto* begin = item.fill_stops;
+    const auto* end = begin + item.fill_stop_count;
     const auto sample = [&](double t, bool fromRight) {
         const auto compare = [](const OfdDrawStop& stop, double position) {
-            return stop.Offset < position;
+            return stop.offset < position;
         };
         const auto* next = std::lower_bound(begin, end, t, compare);
-        if (next != end && next->Offset == t)
+        if (next != end && next->offset == t)
         {
             if (fromRight)
-                while (next + 1 != end && next[1].Offset == t)
+                while (next + 1 != end && next[1].offset == t)
                     ++next;
-            return next->Argb;
+            return next->argb;
         }
         if (next == begin || next == end)
-            return (next == begin ? begin : end - 1)->Argb;
+            return (next == begin ? begin : end - 1)->argb;
         const auto& previous = next[-1];
-        const double weight = (t - previous.Offset) / (next->Offset - previous.Offset);
+        const double weight = (t - previous.offset) / (next->offset - previous.offset);
         uint32_t color = 0;
         for (unsigned shift = 0; shift < 32; shift += 8)
         {
-            const auto a = (previous.Argb >> shift) & 0xff;
-            const auto b = (next->Argb >> shift) & 0xff;
+            const auto a = (previous.argb >> shift) & 0xff;
+            const auto b = (next->argb >> shift) & 0xff;
             color |= static_cast<uint32_t>(std::lround(std::lerp(double(a), double(b), weight))) << shift;
         }
         return color;
@@ -775,22 +727,22 @@ std::vector<OfdDrawStop> rebaseOfdGradient(const OfdDrawObject& item,
 
     std::vector<OfdDrawStop> stops{{0, sample(first, true)}};
     for (auto* stop = begin; stop != end; ++stop)
-        if (stop->Offset > first && stop->Offset < last)
-            stops.push_back({(stop->Offset - first) / (last - first), stop->Argb});
+        if (stop->offset > first && stop->offset < last)
+            stops.push_back({(stop->offset - first) / (last - first), stop->argb});
     stops.push_back({1, sample(last, false)});
     return stops;
 }
 
 bool importOfdPath(SdrModel& model, SdrObjList& destination, const OfdDrawObject& item)
 {
-    auto geometry = readOfdPath(item.Commands, item.CommandCount);
-    const bool fill = item.Flags & DrawFill;
-    const bool stroke = item.Flags & DrawStroke;
+    auto geometry = readOfdPath(item.commands, item.command_count);
+    const bool fill = item.flags & OFD_DRAW_FILL;
+    const bool stroke = item.flags & OFD_DRAW_STROKE;
     if (!geometry.count())
         return false;
-    const bool normalizeFill = fill && !(item.Flags & DrawEvenOdd);
-    const bool expandStroke = item.RectangularClip || (item.Flags & DrawCustomMiter);
-    if (item.DashCount && !expandStroke)
+    const bool normalizeFill = fill && !(item.flags & OFD_DRAW_EVEN_ODD);
+    const bool expandStroke = item.rectangular_clip || (item.flags & OFD_DRAW_CUSTOM_MITER);
+    if (item.dash_count && !expandStroke)
     {
         auto dashes = cutOfdDashes(geometry, item);
         if (fill)
@@ -806,21 +758,21 @@ bool importOfdPath(SdrModel& model, SdrObjList& destination, const OfdDrawObject
     }
     if (expandStroke)
     {
-        const auto& clip = item.Clip;
-        const basegfx::B2DRange range(clip.X * 100, clip.Y * 100,
-            (clip.X + clip.Width) * 100, (clip.Y + clip.Height) * 100);
+        const auto& clip = item.clip;
+        const basegfx::B2DRange range(clip.x * 100, clip.y * 100,
+            (clip.x + clip.width) * 100, (clip.y + clip.height) * 100);
         std::vector<basegfx::B2DPolyPolygon> clipPaths;
-        for (size_t i = 0; i < item.ClipCount; ++i)
+        for (size_t i = 0; i < item.clip_count; ++i)
         {
-            const auto& outline = item.Clips[i];
-            auto clippingPath = readOfdPath(outline.Commands, outline.Count);
+            const auto& outline = item.clips[i];
+            auto clippingPath = readOfdPath(outline.commands, outline.count);
             clippingPath.setClosed(true);
-            if (!outline.EvenOdd)
+            if (!outline.even_odd)
                 clippingPath = basegfx::utils::createNonzeroConform(clippingPath);
             clipPaths.push_back(std::move(clippingPath));
         }
         const auto clipArea = [&](basegfx::B2DPolyPolygon area) {
-            if (item.RectangularClip)
+            if (item.rectangular_clip)
                 area = basegfx::utils::clipPolyPolygonOnRange(area, range, true, false);
             for (const auto& clippingPath : clipPaths)
             {
@@ -842,11 +794,11 @@ bool importOfdPath(SdrModel& model, SdrObjList& destination, const OfdDrawObject
             {
                 auto style = item;
                 std::vector<OfdDrawStop> stops;
-                if (item.FillStopCount && item.RectangularClip)
+                if (item.fill_stop_count && item.rectangular_clip)
                 {
                     stops = rebaseOfdGradient(item, geometry.getB2DRange(), area.getB2DRange());
-                    style.FillStops = stops.data();
-                    style.FillStopCount = stops.size();
+                    style.fill_stops = stops.data();
+                    style.fill_stop_count = stops.size();
                 }
                 fillObject = makeOfdPath(model, style, std::move(area), true, false);
             }
@@ -857,14 +809,14 @@ bool importOfdPath(SdrModel& model, SdrObjList& destination, const OfdDrawObject
                 basegfx::B2DLineJoin::Round, basegfx::B2DLineJoin::Bevel};
             constexpr css::drawing::LineCap caps[] = {css::drawing::LineCap_BUTT,
                 css::drawing::LineCap_ROUND, css::drawing::LineCap_SQUARE};
-            const auto centerlines = item.DashCount ? cutOfdDashes(geometry, item) : geometry;
-            const double miterAngle = 2 * std::asin(1 / std::max(1.0, item.MiterLimit));
+            const auto centerlines = item.dash_count ? cutOfdDashes(geometry, item) : geometry;
+            const double miterAngle = 2 * std::asin(1 / std::max(1.0, item.miter_limit));
             basegfx::B2DPolyPolygonVector outlines;
             for (sal_uInt32 index = 0; index < centerlines.count(); ++index)
             {
                 const auto pieces = basegfx::utils::createAreaGeometry(
-                    centerlines.getB2DPolygon(index), item.StrokeWidth * 50,
-                    joins[std::clamp(item.Join, 0, 2)], caps[std::clamp(item.Cap, 0, 2)],
+                    centerlines.getB2DPolygon(index), item.stroke_mm * 50,
+                    joins[std::clamp(item.line_join, 0, 2)], caps[std::clamp(item.line_cap, 0, 2)],
                     basegfx::deg2rad(12.5), 0.4, miterAngle);
                 // The edge, cap and join polygons can overlap and must be unioned.
                 for (sal_uInt32 piece = 0; piece < pieces.count(); ++piece)
@@ -874,8 +826,8 @@ bool importOfdPath(SdrModel& model, SdrObjList& destination, const OfdDrawObject
             if (area.count())
             {
                 auto style = item;
-                style.Fill = item.Stroke;
-                style.FillStopCount = 0;
+                style.fill_argb = item.stroke_argb;
+                style.fill_stop_count = 0;
                 strokeObject = makeOfdPath(model, style, std::move(area), true, false);
             }
         }
@@ -892,7 +844,7 @@ bool importOfdPath(SdrModel& model, SdrObjList& destination, const OfdDrawObject
     }
     // A stroke-only outline can contain several independently drawn contours.
     // Filled paths and translucent strokes need to keep their shared geometry.
-    if (!fill && stroke && (item.Stroke >> 24) == 255 && geometry.count() > 1
+    if (!fill && stroke && (item.stroke_argb >> 24) == 255 && geometry.count() > 1
         && geometry.isClosed())
     {
         for (sal_uInt32 index = 0; index < geometry.count(); ++index)
@@ -929,9 +881,9 @@ bool importOfdPath(SdrModel& model, SdrObjList& destination, const OfdDrawObject
 
 vcl::Font ofdTextFont(const OfdDrawObject& item)
 {
-    vcl::Font font(OUString::fromUtf8(item.Font), Size(0, drawUnit(item.FontSize)));
-    font.SetWeight(item.Flags & DrawBold ? WEIGHT_BOLD : WEIGHT_NORMAL);
-    font.SetItalic(item.Flags & DrawItalic ? ITALIC_NORMAL : ITALIC_NONE);
+    vcl::Font font(OUString::fromUtf8(item.font_utf8), Size(0, drawUnit(item.font_mm)));
+    font.SetWeight(item.flags & OFD_DRAW_BOLD ? WEIGHT_BOLD : WEIGHT_NORMAL);
+    font.SetItalic(item.flags & OFD_DRAW_ITALIC ? ITALIC_NORMAL : ITALIC_NONE);
     return font;
 }
 
@@ -940,7 +892,7 @@ rtl::Reference<SdrObject> importOfdText(SdrModel& model, const OfdDrawObject& it
     const auto font = ofdTextFont(item);
     const OUString& family = font.GetFamilyName();
     const OUString text = OUString::fromUtf8(
-        std::string_view(static_cast<const char*>(item.Bytes), item.Length));
+        std::string_view(static_cast<const char*>(item.bytes), item.length));
     const auto size = font.GetFontSize().Height();
     const auto weight = font.GetWeight();
     const auto posture = font.GetItalic();
@@ -948,21 +900,21 @@ rtl::Reference<SdrObject> importOfdText(SdrModel& model, const OfdDrawObject& it
     device->SetMapMode(MapMode(MapUnit::Map100thMM));
     device->SetFont(font);
     const auto metric = device->GetFontMetric();
-    const auto charScale = static_cast<sal_uInt16>(std::lround(item.CharScale * 100));
+    const auto charScale = static_cast<sal_uInt16>(std::lround(item.char_scale * 100));
     const double widthScale = charScale / 100.0;
     auto width = std::lround(device->GetTextWidth(text) * widthScale);
     KernArray advances;
-    if (item.TextAdvanceCount)
+    if (item.text_advance_count)
     {
         advances.resize(text.getLength());
         device->GetTextArray(text, &advances);
         double laidOutWidth = (advances.back() - advances[text.getLength() - 2]) * widthScale;
-        for (size_t i = 0; i < item.TextAdvanceCount; ++i)
-            laidOutWidth += item.TextAdvances[i] * 100;
+        for (size_t i = 0; i < item.text_advance_count; ++i)
+            laidOutWidth += item.text_advances_mm[i] * 100;
         width = std::max(width, std::lround(laidOutWidth));
     }
     const tools::Rectangle bounds(
-        Point(drawUnit(item.X), drawUnit(item.Baseline) - metric.GetAscent()),
+        Point(drawUnit(item.bounds.x), drawUnit(item.baseline_mm) - metric.GetAscent()),
         Size(width + (text.getLength() > 1 ? size : 3), metric.GetLineHeight()));
     rtl::Reference<SdrRectObj> object = new SdrRectObj(model, bounds, SdrObjKind::Text);
     object->SetMergedItem(XFillStyleItem(css::drawing::FillStyle_NONE));
@@ -992,21 +944,21 @@ rtl::Reference<SdrObject> importOfdText(SdrModel& model, const OfdDrawObject& it
     attributes.Put(SvxPostureItem(posture, EE_CHAR_ITALIC));
     attributes.Put(SvxPostureItem(posture, EE_CHAR_ITALIC_CJK));
     attributes.Put(SvxPostureItem(posture, EE_CHAR_ITALIC_CTL));
-    attributes.Put(SvxColorItem(drawColor(item.Fill), EE_CHAR_COLOR));
+    attributes.Put(SvxColorItem(drawColor(item.fill_argb), EE_CHAR_COLOR));
     if (charScale != 100)
         attributes.Put(SvxCharScaleWidthItem(charScale, EE_CHAR_FONTWIDTH));
     object->SetMergedItemSet(attributes);
     object->SetMergedItem(SdrTextHorzAdjustItem(SDRTEXTHORZADJUST_LEFT));
-    if (item.TextAdvanceCount)
+    if (item.text_advance_count)
     {
         Outliner outliner(attributes.GetPool(), OutlinerMode::TextObject);
         outliner.SetText(*object->GetOutlinerParaObject());
         auto tracking = SfxItemSet::makeFixedSfxItemSet<EE_CHAR_KERNING, EE_CHAR_KERNING>(
             *attributes.GetPool());
-        for (size_t i = 0; i < item.TextAdvanceCount; ++i)
+        for (size_t i = 0; i < item.text_advance_count; ++i)
         {
             const auto natural = (advances[i] - (i ? advances[i - 1] : 0.0)) * widthScale;
-            const auto extra = std::clamp(std::lround(item.TextAdvances[i] * 100 - natural),
+            const auto extra = std::clamp(std::lround(item.text_advances_mm[i] * 100 - natural),
                                           -32768L, 32767L);
             if (extra)
             {
@@ -1017,18 +969,18 @@ rtl::Reference<SdrObject> importOfdText(SdrModel& model, const OfdDrawObject& it
         object->NbcSetOutlinerParaObject(outliner.CreateParaObject(), false);
     }
     object->SetSnapRect(bounds);
-    if (item.Rotation)
-        object->SdrAttrObj::NbcRotate(Point(drawUnit(item.X), drawUnit(item.Baseline)),
-                                     Degree100(std::lround(item.Rotation * 100)));
+    if (item.rotation_degrees)
+        object->SdrAttrObj::NbcRotate(Point(drawUnit(item.bounds.x), drawUnit(item.baseline_mm)),
+                                     Degree100(std::lround(item.rotation_degrees * 100)));
     return object;
 }
 
 rtl::Reference<SdrObject> tryOfdShapedText(SdrModel& model, const OfdDrawObject& item)
 {
-    if (!item.SourceText || !item.Font || !item.FontSize || (item.Fill >> 24) != 255
-        || item.RectangularClip)
+    if (!item.source_text || !item.font_utf8 || !item.font_mm || (item.fill_argb >> 24) != 255
+        || item.rectangular_clip)
         return {};
-    const OUString text = OUString::fromUtf8(item.SourceText);
+    const OUString text = OUString::fromUtf8(item.source_text);
     ScopedVclPtrInstance<VirtualDevice> device;
     device->SetMapMode(MapMode(MapUnit::Map100thMM));
     auto font = ofdTextFont(item);
@@ -1042,7 +994,7 @@ rtl::Reference<SdrObject> tryOfdShapedText(SdrModel& model, const OfdDrawObject&
         shaped.append(glyph);
     if (!shaped.count())
         return {};
-    auto original = readOfdPath(item.Commands, item.CommandCount);
+    auto original = readOfdPath(item.commands, item.command_count);
     if (!original.count() || original.count() > 256)
         return {};
     const auto originalBounds = original.getB2DRange();
@@ -1051,7 +1003,7 @@ rtl::Reference<SdrObject> tryOfdShapedText(SdrModel& model, const OfdDrawObject&
         return {};
     const auto scaling = std::lround(originalBounds.getWidth() / shapedBounds.getWidth() * 100);
     const double baseline = originalBounds.getMinY() - shapedBounds.getMinY();
-    if (scaling < 95 || scaling > 105 || std::abs(baseline - item.Baseline * 100) > 30)
+    if (scaling < 95 || scaling > 105 || std::abs(baseline - item.baseline_mm * 100) > 30)
         return {};
     const double sx = scaling / 100.0;
     const double x = originalBounds.getMinX() - shapedBounds.getMinX() * sx;
@@ -1066,11 +1018,11 @@ rtl::Reference<SdrObject> tryOfdShapedText(SdrModel& model, const OfdDrawObject&
     if (area <= 0 || std::abs(basegfx::utils::getSignedArea(different)) > area * .025)
         return {};
     auto converted = item;
-    converted.X = x / 100;
-    converted.CharScale = sx;
-    converted.Baseline = baseline / 100;
-    converted.Bytes = item.SourceText;
-    converted.Length = std::char_traits<char>::length(item.SourceText);
+    converted.bounds.x = x / 100;
+    converted.char_scale = sx;
+    converted.baseline_mm = baseline / 100;
+    converted.bytes = item.source_text;
+    converted.length = std::char_traits<char>::length(item.source_text);
     return importOfdText(model, converted);
 }
 
@@ -1148,11 +1100,11 @@ void OfdPageImport::flushText()
     if (!PendingText)
         return;
     auto& run = *PendingText;
-    run.Item.Bytes = run.Text.data();
-    run.Item.Length = run.Text.size();
-    run.Item.Font = run.Font.c_str();
-    run.Item.TextAdvances = run.Advances.data();
-    run.Item.TextAdvanceCount = run.ApplyAdvances ? run.Advances.size() : 0;
+    run.Item.bytes = run.Text.data();
+    run.Item.length = run.Text.size();
+    run.Item.font_utf8 = run.Font.c_str();
+    run.Item.text_advances_mm = run.Advances.data();
+    run.Item.text_advance_count = run.ApplyAdvances ? run.Advances.size() : 0;
     auto object = importOfdText(Page.getSdrModelFromSdrPage(), run.Item);
     destination().NbcInsertObject(object.get());
     PendingText.reset();
@@ -1160,11 +1112,11 @@ void OfdPageImport::flushText()
 
 void OfdPageImport::appendText(const OfdDrawObject& item)
 {
-    const std::string_view utf8(static_cast<const char*>(item.Bytes), item.Length);
+    const std::string_view utf8(static_cast<const char*>(item.bytes), item.length);
     const auto text = OUString::fromUtf8(utf8);
     if (text.isEmpty())
         return;
-    if (item.Rotation || std::any_of(text.getStr(), text.getStr() + text.getLength(),
+    if (item.rotation_degrees || std::any_of(text.getStr(), text.getStr() + text.getLength(),
                                     [](sal_Unicode ch) {
                                         return (ch >= 0xd800 && ch <= 0xdfff)
                                             || (ch >= 0x0590 && ch <= 0x097f);
@@ -1181,31 +1133,31 @@ void OfdPageImport::appendText(const OfdDrawObject& item)
     device->SetFont(ofdTextFont(item));
     KernArray measured;
     device->GetTextArray(text, &measured);
-    const double scale = std::lround(item.CharScale * 100) / 10000.0;
+    const double scale = std::lround(item.char_scale * 100) / 10000.0;
     std::vector<double> advances;
     advances.reserve(text.getLength() - 1);
     for (sal_Int32 i = 0; i + 1 < text.getLength(); ++i)
     {
         const double natural = (measured[i] - (i ? measured[i - 1] : 0.0)) * scale;
-        advances.push_back(size_t(i) < item.TextAdvanceCount ? item.TextAdvances[i] : natural);
+        advances.push_back(size_t(i) < item.text_advance_count ? item.text_advances_mm[i] : natural);
     }
-    const auto lastOrigin = item.X + std::accumulate(advances.begin(), advances.end(), 0.0);
+    const auto lastOrigin = item.bounds.x + std::accumulate(advances.begin(), advances.end(), 0.0);
     const auto lastWidth = (measured.back() - (text.getLength() > 1
         ? measured[text.getLength() - 2] : 0.0)) * scale;
     if (PendingText)
     {
         auto& run = *PendingText;
-        const double gap = item.X - run.LastOrigin - run.LastWidth;
+        const double gap = item.bounds.x - run.LastOrigin - run.LastWidth;
         // Keep ligatures from forming across separate OFD runs.
         const bool ligature = (run.Text.back() == 'f'
             && (utf8.front() == 'i' || utf8.front() == 'l' || utf8.front() == 'f'));
-        if (run.Item.Baseline == item.Baseline && run.Item.Flags == item.Flags
-            && run.Item.Fill == item.Fill && run.Item.FontSize == item.FontSize
-            && run.Item.CharScale == item.CharScale && run.Font == item.Font
-            && item.X > run.LastOrigin && gap >= -item.FontSize * 0.12
-            && gap <= item.FontSize * 0.18 && !ligature && run.Text.size() + utf8.size() <= 4096)
+        if (run.Item.baseline_mm == item.baseline_mm && run.Item.flags == item.flags
+            && run.Item.fill_argb == item.fill_argb && run.Item.font_mm == item.font_mm
+            && run.Item.char_scale == item.char_scale && run.Font == item.font_utf8
+            && item.bounds.x > run.LastOrigin && gap >= -item.font_mm * 0.12
+            && gap <= item.font_mm * 0.18 && !ligature && run.Text.size() + utf8.size() <= 4096)
         {
-            run.Advances.push_back(item.X - run.LastOrigin);
+            run.Advances.push_back(item.bounds.x - run.LastOrigin);
             run.Advances.insert(run.Advances.end(), advances.begin(), advances.end());
             run.Text.append(utf8);
             run.LastOrigin = lastOrigin;
@@ -1216,8 +1168,8 @@ void OfdPageImport::appendText(const OfdDrawObject& item)
         flushText();
     }
     // For a standalone run, let Draw keep its natural advances unless OFD positions the glyphs.
-    PendingText.emplace(TextRun{item, std::string(utf8), item.Font, std::move(advances),
-                                lastOrigin, lastWidth, item.TextAdvanceCount != 0});
+    PendingText.emplace(TextRun{item, std::string(utf8), item.font_utf8, std::move(advances),
+                                lastOrigin, lastWidth, item.text_advance_count != 0});
 }
 
 bool OfdPageImport::finishObject()
@@ -1263,29 +1215,29 @@ bool OfdPageImport::finishObject()
 bool activateOfdFont(OfdPageImport& import, const OfdDrawObject& item)
 {
     auto& document = static_cast<SdDrawDocument&>(import.Page.getSdrModelFromSdrPage());
-    const OUString name = OUString::fromUtf8(item.Font);
-    if (!document.GetDocSh() || name.isEmpty() || !item.Length)
+    const OUString name = OUString::fromUtf8(item.font_utf8);
+    if (!document.GetDocSh() || name.isEmpty() || !item.length)
         return false;
     auto* device = Application::GetDefaultDevice();
     if (device->IsFontAvailable(name))
     {
         const auto url = EmbeddedFontsManager::fontFileUrl(name, FAMILY_DONTKNOW, ITALIC_NONE,
-            item.Flags & DrawBold ? WEIGHT_BOLD : WEIGHT_NORMAL, PITCH_DONTKNOW,
+            item.flags & OFD_DRAW_BOLD ? WEIGHT_BOLD : WEIGHT_NORMAL, PITCH_DONTKNOW,
             EmbeddedFontsManager::FontRights::EditingAllowed);
         if (url.isEmpty())
             return false;
         SvFileStream font(url, StreamMode::READ);
-        if (font.TellEnd() != item.Length)
+        if (font.TellEnd() != item.length)
             return false;
-        std::vector<unsigned char> installed(item.Length);
+        std::vector<unsigned char> installed(item.length);
         if (font.ReadBytes(installed.data(), installed.size()) != installed.size()
             || !std::equal(installed.begin(), installed.end(),
-                           static_cast<const unsigned char*>(item.Bytes)))
+                           static_cast<const unsigned char*>(item.bytes)))
             return false;
     }
     else
     {
-        auto stream = std::make_unique<SvMemoryStream>(const_cast<void*>(item.Bytes), item.Length,
+        auto stream = std::make_unique<SvMemoryStream>(const_cast<void*>(item.bytes), item.length,
                                                        StreamMode::READ);
         {
             EmbeddedFontsManager manager(document.GetDocSh()->GetModel());
@@ -1304,8 +1256,8 @@ bool activateOfdFont(OfdPageImport& import, const OfdDrawObject& item)
 
 tools::Rectangle ofdObjectBounds(const OfdDrawObject& item)
 {
-    return tools::Rectangle(Point(drawUnit(item.X), drawUnit(item.Y)),
-                            Size(drawUnit(item.Width), drawUnit(item.Height)));
+    return tools::Rectangle(Point(drawUnit(item.bounds.x), drawUnit(item.bounds.y)),
+                            Size(drawUnit(item.bounds.width), drawUnit(item.bounds.height)));
 }
 
 int32_t importOfdObject(void* target, const OfdDrawObject* item)
@@ -1314,80 +1266,56 @@ int32_t importOfdObject(void* target, const OfdDrawObject* item)
     auto& model = import.Page.getSdrModelFromSdrPage();
     try
     {
-        if (item->Kind == DrawText)
+        if (item->kind == OFD_DRAW_TEXT)
         {
             import.appendText(*item);
             return 0;
         }
         import.flushText();
-        if (item->Kind == DrawBeginObject)
+        if (item->kind == OFD_DRAW_BEGIN_OBJECT)
         {
             auto& destination = import.destination();
             import.Objects.push_back({destination, destination.GetObjCount(), {}, {}, {}});
             return 0;
         }
-        if (item->Kind == DrawEndObject)
+        if (item->kind == OFD_DRAW_END_OBJECT)
             return import.finishObject() ? 0 : 1;
-        if (item->Kind == DrawFont)
+        if (item->kind == OFD_DRAW_FONT)
             return activateOfdFont(import, *item) ? 0 : 1;
-        if (item->Kind == DrawLink || item->Kind == DrawAnnotation)
+        if (item->kind == OFD_DRAW_LINK)
         {
-            const OUString text = OUString::fromUtf8(
-                std::string_view(static_cast<const char*>(item->Bytes), item->Length));
-            if (item->Kind == DrawLink)
-            {
-                rtl::Reference<SdrObject> hotspot;
-                if (item->CommandCount)
-                {
-                    auto area = readOfdPath(item->Commands, item->CommandCount);
-                    if (!area.count())
-                        return 0;
-                    auto style = *item;
-                    style.Fill = 0;
-                    hotspot = makeOfdPath(model, style, std::move(area), true, false);
-                    import.destination().NbcInsertObject(hotspot.get());
-                    if (item->Flags && !import.Objects.empty())
-                        import.Objects.back().Hotspots.push_back(hotspot);
-                }
-                else if (item->Flags && !import.Objects.empty() && !import.Objects.back().Link)
-                    import.Objects.back().Link = import.Metadata.Links.size();
-                std::optional<OfdPageMetadata::Action> action;
-                if (item->ActionType && item->ActionLength)
-                {
-                    auto [entry, inserted] = import.ActionResources.try_emplace(text);
-                    if (inserted)
-                    {
-                        css::uno::Sequence<sal_Int8> bytes(
-                            static_cast<const sal_Int8*>(item->ActionBytes), item->ActionLength);
-                        OUStringBuffer data;
-                        comphelper::Base64::encode(data, bytes);
-                        entry->second = data.makeStringAndClear();
-                    }
-                    action.emplace(OfdPageMetadata::Action{item->ActionType,
-                        OUString::fromUtf8(item->ActionExtension),
-                        OUString::fromUtf8(item->ActionOperator), text,
-                        item->ActionVolume, bool(item->ActionRepeat)});
-                }
-                import.Metadata.Links.push_back({ofdObjectBounds(*item), text, item->TargetPage, hotspot,
-                    item->DestinationType, item->DestinationFlags, item->Destination,
-                    item->DestinationZoom, std::move(action)});
-            }
-            else
-            {
-                if (!import.Objects.empty())
-                    import.Objects.back().Comment = import.Metadata.Comments.size();
-                import.Metadata.Comments.push_back({{item->X, item->Y, item->Width, item->Height},
-                    text, OUString::fromUtf8(item->Author), OUString::fromUtf8(item->Modified),
-                    OUString::fromUtf8(item->AnnotationType), OUString::fromUtf8(item->AnnotationSubtype)});
-            }
+            // ABI 1 links carry only page-space bounds, a target kind, a page
+            // index and (for external targets) the URI bytes. Embedded actions
+            // and fit destinations are not part of this visitor output.
+            const OUString text = item->bytes
+                ? OUString::fromUtf8(std::string_view(static_cast<const char*>(item->bytes),
+                                                      item->length))
+                : OUString();
+            const bool pageLink = item->destination_type == OFD_LINK_GOTO;
+            const int32_t target = pageLink && item->target_page >= 0 ? item->target_page : -1;
+            import.Metadata.Links.push_back({ofdObjectBounds(*item), text, target, {},
+                0, 0, {}, 0, {}});
             return 0;
         }
-        if (item->Kind == DrawBeginGroup)
+        if (item->kind == OFD_DRAW_ANNOTATION)
+        {
+            // The annotation text is not part of ABI 1. Keep the author, dates,
+            // type and geometry; appearance objects follow as page content.
+            if (!import.Objects.empty())
+                import.Objects.back().Comment = import.Metadata.Comments.size();
+            import.Metadata.Comments.push_back({{item->bounds.x, item->bounds.y,
+                                                 item->bounds.width, item->bounds.height},
+                {}, OUString::fromUtf8(item->author), OUString::fromUtf8(item->modified),
+                OUString::fromUtf8(item->annotation_type),
+                OUString::fromUtf8(item->annotation_subtype)});
+            return 0;
+        }
+        if (item->kind == OFD_DRAW_BEGIN_GROUP)
         {
             import.Groups.emplace_back(new SdrObjGroup(model));
             return 0;
         }
-        if (item->Kind == DrawEndGroup)
+        if (item->kind == OFD_DRAW_END_GROUP)
         {
             if (import.Groups.empty())
                 return 1;
@@ -1398,18 +1326,18 @@ int32_t importOfdObject(void* target, const OfdDrawObject* item)
             return 0;
         }
         rtl::Reference<SdrObject> object;
-        if (item->Kind == DrawPictureClip)
+        if (item->kind == OFD_DRAW_PICTURE_CLIP)
         {
             // Normally prepared while the page is parsed; kept for callers that
             // feed the mapping straight from the parser callback.
             import.PictureClip = ofdPictureClip(*item);
             const auto result = import.PictureClip.getB2DRange();
-            if (!result.isEmpty() && item->ProjectedBounds)
-                *item->ProjectedBounds = {result.getMinX() / 100, result.getMinY() / 100,
+            if (!result.isEmpty() && item->projected_bounds)
+                *item->projected_bounds = {result.getMinX() / 100, result.getMinY() / 100,
                     result.getWidth() / 100, result.getHeight() / 100};
             return 0;
         }
-        if (item->Kind == DrawPath)
+        if (item->kind == OFD_DRAW_PATH)
         {
             auto& destination = import.destination();
             if (auto text = tryOfdShapedText(model, *item))
@@ -1420,18 +1348,18 @@ int32_t importOfdObject(void* target, const OfdDrawObject* item)
             const auto first = destination.GetObjCount();
             if (!importOfdPath(model, destination, *item))
                 return 1;
-            if (item->SourceText && *item->SourceText && first < destination.GetObjCount())
-                destination.GetObj(first)->SetDescription(OUString::fromUtf8(item->SourceText));
+            if (item->source_text && *item->source_text && first < destination.GetObjCount())
+                destination.GetObj(first)->SetDescription(OUString::fromUtf8(item->source_text));
             return 0;
         }
-        if (item->Kind == DrawSvg || item->Kind == DrawPng || item->Kind == DrawPictureFill)
+        if (item->kind == OFD_DRAW_SVG || item->kind == OFD_DRAW_PNG || item->kind == OFD_DRAW_PICTURE_FILL)
         {
-            SvMemoryStream stream(const_cast<void*>(item->Bytes), item->Length, StreamMode::READ);
+            SvMemoryStream stream(const_cast<void*>(item->bytes), item->length, StreamMode::READ);
             Graphic graphic;
             if (GraphicFilter::GetGraphicFilter().ImportGraphic(
-                    graphic, item->Kind == DrawSvg ? u"object.svg" : u"object.png", stream))
+                    graphic, item->kind == OFD_DRAW_SVG ? u"object.svg" : u"object.png", stream))
                 return 1;
-            if (item->Kind == DrawPictureFill)
+            if (item->kind == OFD_DRAW_PICTURE_FILL)
             {
                 auto geometry = std::move(import.PictureClip);
                 if (!geometry.count())
@@ -1446,16 +1374,75 @@ int32_t importOfdObject(void* target, const OfdDrawObject* item)
                 import.destination().NbcInsertObject(shape.get());
                 return 0;
             }
+            // ABI 1 sends the complete PNG and the intersected clip geometry.
+            // A non-rectangular clip becomes a bitmap-filled path. A
+            // rectangular clip stays an image and is expressed as a source
+            // crop when the image has no additional affine transform.
+            if (item->clip_count && !item->transformed_image)
+            {
+                auto geometry = ofdImageClip(*item);
+                if (!geometry.count())
+                    return 0;
+                Graphic fillGraphic = graphic;
+                const auto visible = geometry.getB2DRange();
+                if (!visible.isEmpty() && item->bounds.width > 0 && item->bounds.height > 0)
+                {
+                    // The bitmap fill stretches over the path bounds. Crop the
+                    // source to the clip's bounding box so the full image is
+                    // not stretched into the non-rectangular clip.
+                    const double left = (visible.getMinX() / 100 - item->bounds.x)
+                                        / item->bounds.width;
+                    const double top = (visible.getMinY() / 100 - item->bounds.y)
+                                       / item->bounds.height;
+                    const double right = (visible.getMaxX() / 100 - item->bounds.x)
+                                         / item->bounds.width;
+                    const double bottom = (visible.getMaxY() / 100 - item->bounds.y)
+                                          / item->bounds.height;
+                    Bitmap bitmap = graphic.GetBitmap();
+                    const Size pixels = bitmap.GetSizePixel();
+                    const tools::Rectangle crop(
+                        Point(std::lround(std::clamp(left, 0.0, 1.0) * pixels.Width()),
+                              std::lround(std::clamp(top, 0.0, 1.0) * pixels.Height())),
+                        Size(std::lround((std::clamp(right, 0.0, 1.0)
+                                          - std::clamp(left, 0.0, 1.0)) * pixels.Width()),
+                             std::lround((std::clamp(bottom, 0.0, 1.0)
+                                          - std::clamp(top, 0.0, 1.0)) * pixels.Height())));
+                    if (crop.GetWidth() > 0 && crop.GetHeight() > 0 && bitmap.Crop(crop))
+                        fillGraphic = Graphic(bitmap);
+                }
+                rtl::Reference<SdrObject> shape = new SdrPathObj(model, SdrObjKind::PathFill,
+                                                                 std::move(geometry));
+                shape->SetMergedItem(XLineStyleItem(css::drawing::LineStyle_NONE));
+                shape->SetMergedItem(XFillStyleItem(css::drawing::FillStyle_BITMAP));
+                shape->SetMergedItem(XFillBitmapItem(OUString(), fillGraphic));
+                shape->SetMergedItem(XFillBmpTileItem(false));
+                shape->SetMergedItem(XFillBmpStretchItem(true));
+                if (item->blend_mode)
+                {
+                    SvXMLAttrContainerItem attributes(SDRATTR_XMLATTRIBUTES);
+                    attributes.AddAttr(u"loongofd"_ustr, u"urn:loongoffice:ofd:1.0"_ustr,
+                                       u"ofd-blend-mode"_ustr,
+                                       OUString::fromUtf8(item->blend_mode));
+                    shape->SetMergedItem(attributes);
+                }
+                if (item->source_text && *item->source_text)
+                    shape->SetDescription(OUString::fromUtf8(item->source_text));
+                import.destination().NbcInsertObject(shape.get());
+                return 0;
+            }
+            if (item->clip_count && item->transformed_image)
+                SAL_INFO("sd.ofd", "OFD transformed image with a non-rectangular clip; "
+                                   "keeping the untransformed clip area");
             object = new SdrGrafObj(model, graphic, ofdObjectBounds(*item));
-            if (item->BlendMode)
+            if (item->blend_mode)
             {
                 rtl::Reference<SdrObjGroup> group = new SdrObjGroup(model);
                 auto& children = *group->GetSubList();
-                if (item->BlendSource)
+                if (item->blend_source)
                 {
                     rtl::Reference<SdrObjGroup> paths = new SdrObjGroup(model);
                     auto& source = *paths->GetSubList();
-                    if (importOfdPath(model, source, *item->BlendSource))
+                    if (importOfdPath(model, source, *item->blend_source))
                     {
                         if (source.GetObjCount() == 1)
                             children.NbcInsertObject(source.NbcRemoveObject(0).get());
@@ -1463,10 +1450,10 @@ int32_t importOfdObject(void* target, const OfdDrawObject* item)
                             children.NbcInsertObject(paths.get());
                     }
                 }
-                if (!children.GetObjCount() && item->BlendLength)
+                if (!children.GetObjCount() && item->blend_length)
                 {
-                    SvMemoryStream sourceStream(const_cast<void*>(item->BlendBytes),
-                                                item->BlendLength, StreamMode::READ);
+                    SvMemoryStream sourceStream(const_cast<void*>(item->blend_bytes),
+                                                item->blend_length, StreamMode::READ);
                     Graphic foreground;
                     if (!GraphicFilter::GetGraphicFilter().ImportGraphic(
                             foreground, u"object.png", sourceStream))
@@ -1480,17 +1467,24 @@ int32_t importOfdObject(void* target, const OfdDrawObject* item)
                 {
                     SvXMLAttrContainerItem attributes(SDRATTR_XMLATTRIBUTES);
                     attributes.AddAttr(u"loongofd"_ustr, u"urn:loongoffice:ofd:1.0"_ustr,
-                                       u"ofd-blend-mode"_ustr, OUString::fromUtf8(item->BlendMode));
+                                       u"ofd-blend-mode"_ustr, OUString::fromUtf8(item->blend_mode));
                     object->SetMergedItem(attributes);
                     children.NbcInsertObject(object.get());
                     object = std::move(group);
                 }
             }
-            if (item->SourceText && *item->SourceText)
-                object->SetDescription(OUString::fromUtf8(item->SourceText));
-            if (item->ImageCrop.Width > 0 && item->ImageCrop.Height > 0)
+            if (item->source_text && *item->source_text)
+                object->SetDescription(OUString::fromUtf8(item->source_text));
+            if (!item->blend_source && !item->blend_length && item->blend_mode)
             {
-                const auto& crop = item->ImageCrop;
+                SvXMLAttrContainerItem attributes(SDRATTR_XMLATTRIBUTES);
+                attributes.AddAttr(u"loongofd"_ustr, u"urn:loongoffice:ofd:1.0"_ustr,
+                                   u"ofd-blend-mode"_ustr, OUString::fromUtf8(item->blend_mode));
+                object->SetMergedItem(attributes);
+            }
+            ofd_box crop{};
+            if (ofdImageCrop(*item, crop))
+            {
                 const MapMode map(MapUnit::Map100thMM);
                 const auto& prefMap = graphic.GetPrefMapMode();
                 const auto prefSize = graphic.GetPrefSize();
@@ -1498,20 +1492,20 @@ int32_t importOfdObject(void* target, const OfdDrawObject* item)
                     ? Application::GetDefaultDevice()->PixelToLogic(prefSize, map)
                     : OutputDevice::LogicToLogic(prefSize, prefMap, map);
                 object->SetMergedItem(SdrGrafCropItem(
-                    std::lround(size.Width() * crop.X), std::lround(size.Height() * crop.Y),
-                    std::lround(size.Width() * (1 - crop.X - crop.Width)),
-                    std::lround(size.Height() * (1 - crop.Y - crop.Height))));
+                    std::lround(size.Width() * crop.x), std::lround(size.Height() * crop.y),
+                    std::lround(size.Width() * (1 - crop.x - crop.width)),
+                    std::lround(size.Height() * (1 - crop.y - crop.height))));
             }
-            if (item->TransformedImage)
+            if (item->transformed_image)
             {
-                const auto& m = item->ImageMatrix;
+                const auto& m = item->image_matrix;
                 basegfx::B2DHomMatrix transform;
-                transform.set(0, 0, m.Xx * 100);
-                transform.set(0, 1, m.Xy * 100);
-                transform.set(0, 2, m.X * 100);
-                transform.set(1, 0, m.Yx * 100);
-                transform.set(1, 1, m.Yy * 100);
-                transform.set(1, 2, m.Y * 100);
+                transform.set(0, 0, m.xx * 100);
+                transform.set(0, 1, m.xy * 100);
+                transform.set(0, 2, m.x0 * 100);
+                transform.set(1, 0, m.yx * 100);
+                transform.set(1, 1, m.yy * 100);
+                transform.set(1, 2, m.y0 * 100);
                 object->TRSetBaseGeometry(transform, {});
             }
         }
@@ -1542,7 +1536,7 @@ public:
     bool activateFonts(OfdPageData& data)
     {
         for (auto& record : data.Items)
-            if (record.Item.Kind == DrawFont && !activateOfdFont(mImport, record.view()))
+            if (record.Item.kind == OFD_DRAW_FONT && !activateOfdFont(mImport, record.view()))
                 return false;
         return true;
     }
@@ -1551,15 +1545,15 @@ public:
     // may pause after every record.
     bool next(OfdDrawRecord& record)
     {
-        if (record.Item.Kind == DrawPictureClip)
+        if (record.Item.kind == OFD_DRAW_PICTURE_CLIP)
         {
             // The projected area was resolved while the page was parsed.
             mImport.PictureClip = record.PictureClip;
             return true;
         }
-        if (record.Item.Kind == DrawPictureFill)
+        if (record.Item.kind == OFD_DRAW_PICTURE_FILL)
             mImport.PictureClip = record.PictureClip;
-        if (record.Item.Kind == DrawFont)
+        if (record.Item.kind == OFD_DRAW_FONT)
             return true; // Activated up front by activateFonts().
         return importOfdObject(&mImport, &record.view()) == 0;
     }
@@ -1924,7 +1918,7 @@ bool prepareOfdPageMetadata(OfdImportContext& context, OfdPageMetadata& metadata
                 continue;
             url = u"#" + url;
         }
-        if (!link.Object)
+        if (!link.Object || url.isEmpty())
             continue;
         commit.addAction(link.Object, link.Target >= 0 || link.EmbeddedAction, url);
     }
@@ -1937,7 +1931,7 @@ void addOfdLinkRegions(OfdImportContext& context, OfdPageMetadata& metadata, Sdr
 {
     for (auto& link : metadata.Links)
     {
-        if (link.Object || link.Target < 0 || link.EmbeddedAction)
+        if (link.Object || (link.Target < 0 && link.Uri.isEmpty() && !link.EmbeddedAction))
             continue;
         rtl::Reference<SdrRectObj> region = new SdrRectObj(context.Document, link.Bounds);
         region->SetMergedItem(XLineStyleItem(css::drawing::LineStyle_NONE));
@@ -1953,11 +1947,12 @@ void applyOfdPageAnnotations(SdPage& page, const OfdPageMetadata& metadata)
 {
     for (const auto& comment : metadata.Comments)
     {
-        if (comment.Text.isEmpty() && comment.Author.isEmpty() && comment.Modified.isEmpty())
+        if (comment.Text.isEmpty() && comment.Author.isEmpty() && comment.Modified.isEmpty()
+            && comment.Type.isEmpty() && comment.Subtype.isEmpty())
             continue;
         auto annotation = page.createAnnotation();
-        annotation->setPosition({ comment.Bounds.X, comment.Bounds.Y });
-        annotation->setSize({ comment.Bounds.Width, comment.Bounds.Height });
+        annotation->setPosition({ comment.Bounds.x, comment.Bounds.y });
+        annotation->setSize({ comment.Bounds.width, comment.Bounds.height });
         annotation->setAuthor(comment.Author);
         annotation->getTextRange()->setString(comment.Text);
         css::util::DateTime date;
@@ -2037,11 +2032,14 @@ int32_t collectOfdNavigation(void* target, const OfdDrawObject* item)
     try
     {
         auto& entries = *static_cast<std::vector<OfdNavigationEntry>*>(target);
-        entries.push_back({OUString::fromUtf8(
-                               std::string_view(static_cast<const char*>(item->Bytes), item->Length)),
-            item->Flags >> 1, bool(item->Flags & 1),
-            {{}, OUString::fromUtf8(item->SourceText), item->TargetPage, {},
-                item->DestinationType, item->DestinationFlags, item->Destination, item->DestinationZoom, {}}});
+        const std::string_view title = item->bytes
+            ? std::string_view(static_cast<const char*>(item->bytes), item->length)
+            : std::string_view();
+        // The navigation visitor reports title bytes, flags = outline depth and
+        // the resolved page index. External outline targets and bookmarks are
+        // not represented by ABI 1, so only internal page targets survive.
+        entries.push_back({OUString::fromUtf8(title), item->flags, false,
+            {{}, {}, item->target_page, {}, 0, 0, {}, 0, {}}});
         return 0;
     }
     catch (...)
@@ -2065,29 +2063,31 @@ OUString makeOfdDestination(SdDrawDocument& document, const OfdPageMetadata::Lin
     OUString title;
     switch (link.DestinationType)
     {
-        case DestinationXYZ:
+        case OFD_DEST_XYZ:
             if (link.DestinationFlags)
                 title = u"OFD XYZ "_ustr + OUString::number(link.DestinationFlags)
                     + u" "_ustr + OUString::number(link.Zoom);
             break;
-        case DestinationRectangle:
-            if (link.DestinationFlags == 15 && link.Destination.Width > 0
-                && link.Destination.Height > 0)
+        case OFD_DEST_RECTANGLE:
+            if (link.DestinationFlags == 15 && link.Destination.width > 0
+                && link.Destination.height > 0)
                 title = u"OFD FitR"_ustr;
             break;
-        case DestinationPage: title = u"OFD Fit"_ustr; break;
-        case DestinationWidth: title = u"OFD FitH"_ustr; break;
-        case DestinationHeight: title = u"OFD FitV"_ustr; break;
+        case OFD_DEST_PAGE: title = u"OFD Fit"_ustr; break;
+        case OFD_DEST_WIDTH: title = u"OFD FitH"_ustr; break;
+        case OFD_DEST_HEIGHT: title = u"OFD FitV"_ustr; break;
     }
-    if (title.isEmpty() && stableAnchor)
+    // ABI 1 has no fit-destination detail. Still create a stable anchor for an
+    // internal page target so cross-page links keep a resolvable bookmark.
+    if (title.isEmpty() && (stableAnchor || link.DestinationType == 0))
         title = u"OFD page"_ustr;
     if (!title.isEmpty())
     {
         const auto& dest = link.Destination;
-        const tools::Rectangle position(Point(drawUnit(dest.X), drawUnit(dest.Y)),
-            link.DestinationType == DestinationRectangle
-                ? Size(std::max(1L, drawUnit(dest.Width)),
-                             std::max(1L, drawUnit(dest.Height)))
+        const tools::Rectangle position(Point(drawUnit(dest.x), drawUnit(dest.y)),
+            link.DestinationType == OFD_DEST_RECTANGLE
+                ? Size(std::max(1L, drawUnit(dest.width)),
+                             std::max(1L, drawUnit(dest.height)))
                       : Size(1, 1));
         rtl::Reference<SdrRectObj> anchor = new SdrRectObj(document, position);
         anchor->SetMergedItem(XLineStyleItem(css::drawing::LineStyle_NONE));
