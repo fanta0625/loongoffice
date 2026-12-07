@@ -14,8 +14,6 @@ OFFICE_HOME := /opt/loongoffice
 
 BATCH_PRINT_SOURCE ?= $(CURDIR)/vendor/libreoffice-batch-print
 LO_TARBALLS ?= $(CURDIR)/vendor/libreoffice-tarballs
-OFD_OXT ?= $(CURDIR)/debian/prebuilt/loongoffice-ofd-extension.oxt
-OFD_OXT_SHA256 ?= $(OFD_OXT).sha256
 OFD_ENGINE_SOURCE ?= $(CURDIR)/vendor/ofd-engine
 OFD_EDIT_ENGINE_SOURCE ?= $(CURDIR)/vendor/ofd-engine-edit
 OFD_ENGINE_BUILD := $(CURDIR)/debian/.ofd-engine-build
@@ -38,7 +36,6 @@ override_dh_auto_configure:
 	OFD_ENGINE_SOURCE="$(OFD_ENGINE_SOURCE)" OFD_EDIT_ENGINE_SOURCE="$(OFD_EDIT_ENGINE_SOURCE)" debian/scripts/check-vendor-sources
 	cmake -S "$(OFD_ENGINE_SOURCE)" -B "$(OFD_ENGINE_BUILD)" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
 	cmake -S sd/source/filter/ofd -B "$(OFD_EDIT_BUILD)" -DCMAKE_BUILD_TYPE=Release -DOFD_ENGINE_SOURCE="$(OFD_EDIT_ENGINE_SOURCE)"
-	debian/scripts/check-ofd-oxt "$(OFD_OXT)" "$(OFD_OXT_SHA256)"
 	debian/scripts/configure-libreoffice "$(LO_TARBALLS)"
 	debian/scripts/check-libreoffice-tarballs "$(LO_TARBALLS)"
 
@@ -53,12 +50,16 @@ override_dh_auto_install:
 	DESTDIR="$(PKGDIR)" $(MAKE) distro-pack-install
 	find "$(PKGDIR)" -maxdepth 1 -type f -name 'gid_Module_*' -delete
 	debian/scripts/install-custom-components \
-		"$(PKGDIR)" "$(OFD_OXT)" "$(BATCH_PRINT_SOURCE)"
+		"$(PKGDIR)" "$(BATCH_PRINT_SOURCE)"
 	install -m 0644 "$(OFD_ENGINE_BUILD)/libofd.so.0" "$(PKGDIR)$(OFFICE_HOME)/program/libofd.so.0"
 	install -m 0644 "$(OFD_EDIT_BUILD)/libloongofdedit.so.0" "$(PKGDIR)$(OFFICE_HOME)/program/libloongofdedit.so.0"
 	debian/scripts/isolate-loongoffice-installation "$(PKGDIR)"
 
 override_dh_auto_clean:
+	# dh_clean restores files it bucketed during a previous build.  The
+	# buckets point into workdir/ and instdir/, which $(MAKE) clean removes
+	# below, so drop the stale debhelper state first.
+	rm -rf debian/.debhelper
 	if [ -f Makefile ]; then $(MAKE) clean; fi
 	rm -rf "$(OFD_ENGINE_BUILD)" "$(OFD_EDIT_BUILD)"
 

@@ -18,8 +18,8 @@ if output == root or root in output.parents:
 
 # Copy packaging inputs only, not debhelper state or a staged binary package.
 names = (
-    "patches", "prebuilt", "scripts", "source", "tests",
-    "batch-print-loongoffice-only.patch", "build-variant", "changelog",
+    "patches", "scripts", "source", "tests",
+    "build-variant", "changelog",
     "control", "copyright", "loongoffice-batch-print", "loongoffice.conffiles",
     "loongoffice.postinst", "README.source", "rules", "vendor-sources.lock",
 )

@@ -14464,8 +14464,6 @@ if test "x$with_java" != "xno"; then
     libo_CHECK_EXTENSION([NLPSolver],[NLPSOLVER],[nlpsolver],[nlpsolver],[])
 fi
 
-libo_CHECK_EXTENSION([OFDReader],[OFDREADER],[ofdreader],[ofdreader],[])
-
 dnl ===================================================================
 dnl BatchPrint extension (pre-built deb with Python extension + native binary)
 dnl ===================================================================

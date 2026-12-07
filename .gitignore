@@ -204,3 +204,11 @@ gdbtrace.log
 # Java Language Server / Eclipse build output
 /qadevOOo/bin/
 .acceptance-images/
+
+# Debian packaging build products
+/debian/.debhelper/
+/debian/.ofd-engine-build/
+/debian/.ofd-edit-build/
+/debian/loongoffice/
+/debian/files
+/debian/debhelper-build-stamp

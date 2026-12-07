@@ -1,4 +1,3 @@
 # Private OFD preparation checkouts may coexist with this tree on trusted
-# release hosts. They are never part of the Debian source package; the only
-# releasable OFD input is debian/prebuilt/loongoffice-ofd-extension.oxt.
+# release hosts. They are never part of the Debian source package.
 extend-diff-ignore = ^vendor/(libreoffice-ofd-extension|ofdrw|maven-repository)(/|$)

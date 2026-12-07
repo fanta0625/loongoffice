@@ -74,6 +74,7 @@ Depends:
  python3-fitz <!pkg.loongoffice.qt6-only>,
  python3-lru-dict <!pkg.loongoffice.qt6-only>,
  python3-magic <!pkg.loongoffice.qt6-only>,
+ python3-pypdfium2 <!pkg.loongoffice.qt6-only>,
  python3-pyside6.qtwidgets <!pkg.loongoffice.qt6-only>
 Recommends:
  cups-client
@@ -119,10 +120,10 @@ Conflicts:
  loongofficebasis-kde-integration,
  loongofficebasis-zh-cn,
  loongofficebasis-zh-cn-help
-Description: office productivity suite with an OFD reader
+Description: office productivity suite with native OFD support
  LoongOffice is a full-featured office productivity suite with Writer, Calc,
  Impress, Draw, Math, Chinese localization, Chinese help, and the SDK.
  .
- This all-in-one package includes the OFD reader extension, which requires a
- Java 17 capable runtime. Builds with KDE Frameworks 6 also include the batch
+ The OFD import and export filters are built into the office itself; no
+ extension is bundled. Builds with KDE Frameworks 6 also include the batch
  printing tool, which uses the distribution Python and Qt 6 bindings.

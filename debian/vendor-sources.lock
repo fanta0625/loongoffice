@@ -2,8 +2,8 @@
 
 LO_DICTIONARIES_COMMIT=9925407d67e752a75cff6a1b2d7b713b7ef0380c
 LO_DICTIONARIES_URL=https://github.com/LibreOffice/dictionaries.git
-BATCH_PRINT_COMMIT=dba41a490f22221fc7c9ed73c89792ba82f1ca8d
-BATCH_PRINT_URL=https://github.com/fanta0625/libreoffice-batch-print.git
+BATCH_PRINT_COMMIT=67da0a46b30790c570a0f38130d13c59e80edf0b
+BATCH_PRINT_URL=https://github.com/loongson-community/libreoffice-batch-print.git
 LO_HELP_COMMIT=e040abb737f1aeee1b30ddffdac407535033d2b6
 LO_HELP_URL=https://github.com/LibreOffice/help.git
 LO_TRANSLATIONS_COMMIT=767aed986038ca632ce2a7285a04f4d4b9a9c29e

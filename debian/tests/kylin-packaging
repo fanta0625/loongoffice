@@ -25,14 +25,8 @@ grep -Fxq -- --disable-kf6 "$work/options"
 grep -Fxq -- --disable-qt6-multimedia "$work/options"
 ! grep -Fxq -- --enable-kf6 "$work/options"
 mkdir -p "$work/staged/opt/loongoffice/program"
-python3 - "$work/ofd.oxt" <<'PY'
-import sys
-from zipfile import ZipFile
-with ZipFile(sys.argv[1], 'w') as archive:
-    archive.writestr('description.xml', '<description/>')
-PY
-sh debian/scripts/install-custom-components "$work/staged" "$work/ofd.oxt"
-test -f "$work/staged/opt/loongoffice/share/extensions/org.loongoffice.ofd.extension/description.xml"
+sh debian/scripts/install-custom-components "$work/staged"
+test ! -e "$work/staged/opt/loongoffice/share/extensions/org.loongoffice.ofd.extension"
 test ! -e "$work/staged/opt/loongoffice/share/extensions/org.loongoffice.batchprint"
 test ! -e "$work/staged/usr/bin/loongoffice-batch-print"
 if python3 debian/scripts/export-kylin-packaging "$work/export" >/dev/null 2>&1; then

@@ -6,8 +6,7 @@ version is 26.2.6.3-1.lnd.3. See README.26.2.6.md for migration details and
 the remaining target-platform validation.
 
 The package is intentionally built without network access. debian/rules never
-clones a repository and does not build the proprietary OFD extension from
-source.
+clones a repository; the OFD engines are built from the pinned vendor sources.
 
 Connected preparation checkout
 ------------------------------
@@ -46,38 +45,20 @@ LibreOffice's pre-commit hook rejects gitlink changes, and gitlinks alone are
 unusable in an isolated CI. Updating a source therefore requires an intentional
 lock-file update.
 
-Proprietary OFD input
----------------------
+OFD implementation
+------------------
 
-The private OFD and OFDRW sources must never be included in the exported
-vendor archive or a public source package. On a connected preparation host,
-download and import the prebuilt v1.1.0-ofd-pdffast-rc1 release artifact:
+The package no longer ships the OFD extension (OXT) with its prebuilt binary
+input. OFD import, editable import and PDF export are implemented natively:
+vendor/ofd-engine is built into libofd.so.0 and sd/source/filter/ofd into
+libloongofdedit.so.0, both installed into the program directory. See the
+"Native OFD reading" section below.
 
-    debian/scripts/import-ofd-oxt
-
-The download URL is:
-
-    https://github.com/fanta0625/libreoffice-ofd-extension/releases/download/v1.1.0-ofd-pdffast-rc1/loongoffice-ofd-extension.oxt
-
-The release must be accessible to the preparation host. For the private
-repository, install GitHub CLI and run gh auth login with an account that has
-repository access; the import script prefers gh when available. Otherwise it
-uses curl or wget, which require a publicly accessible release. A failed
-download leaves the existing artifact and checksum unchanged. To import an
-already downloaded artifact instead, run:
-
-    debian/scripts/import-ofd-oxt /path/to/loongoffice-ofd-extension.oxt
-
-This writes debian/prebuilt/loongoffice-ofd-extension.oxt and its SHA256 file.
-Commit both files before preparing the orig tarball.
-The OXT is explicitly listed in debian/source/include-binaries and the text
-checksum is included with the other debian/ files, so an upstream builder can
-create the complete binary package without access to OFD source. debian/rules
-validates the digest and rejects OXT archives containing common
-implementation-source file types before the LibreOffice build starts.
-debian/source/options also excludes any private OFD, OFDRW, and Maven working
-directories left on a trusted release host. This is defence in depth; do not
-add those directories to Git or an uploaded vendor archive.
+Because no prebuilt OXT is imported any more, debian/source/include-binaries
+is gone and the importer/validator scripts were removed. debian/source/options
+still excludes private OFD, OFDRW and Maven working directories left on a
+trusted release host. This is defence in depth; do not add those directories
+to Git or an uploaded vendor archive.
 
 LibreOffice external tarballs
 -----------------------------
@@ -110,10 +91,9 @@ CI without access to GitHub
 ---------------------------
 
 The orig tarball made by prepare-orig-tarball already contains all Git and
-tarball inputs required by the offline build. The OFD OXT is carried by the
-debian/ directory, rather than by the orig tarball. The older
-export-vendor-sources helper remains available only for environments that
-manage the vendor archive independently.
+tarball inputs required by the offline build. The older export-vendor-sources
+helper remains available only for environments that manage the vendor archive
+independently.
 
 Build layout
 ------------
@@ -183,8 +163,7 @@ The distribution installer reads generated desktop inputs from the configured
 INSTALLDIRNAME path, currently workdir/CustomTarget/sysui/share/loongoffice.
 It fails before packaging if MIME, desktop, or template inputs are incomplete.
 
-The OFD OXT is unpacked as a bundled extension. Batch print is installed as
-Python source and uses the system Python selected explicitly for PyUNO, plus
+Batch print is installed as Python source and uses the system Python selected explicitly for PyUNO, plus
 distribution-provided PySide6, PyMuPDF, CUPS, libmagic, and lru-dict modules.
 Its packaged executable lookup never falls back to /usr/lib/libreoffice. No
 intermediate DEB is generated or unpacked.
