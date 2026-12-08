@@ -31,6 +31,13 @@ override_dh_autoreconf:
 override_dh_autoreconf_clean:
 	@:
 
+# dh_update_autotools_config would overwrite the config.guess/config.sub shipped
+# by upstream LibreOffice with the copies from autotools-dev, dirtying this git
+# checkout on every build. The upstream copies already support loongarch64, so
+# keep them untouched.
+override_dh_update_autotools_config:
+	@:
+
 override_dh_auto_configure:
 	debian/scripts/check-vendor-sources
 	debian/scripts/check-ofd-sdk "$(OFD_SDK_DEB)" "$(OFD_SDK_DEB_SHA256)" "$(OFD_SDK_DIR)"
