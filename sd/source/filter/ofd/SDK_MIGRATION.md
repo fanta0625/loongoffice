@@ -3,20 +3,13 @@
 ## 资产与版本
 
 - 目标包：`debian/prebuilt/ofd-engine_0.1.0_loong64.deb`
-- SHA-256：`cbbf6c6671ae7ba3f70993b14e430ac795d5fdb206734da30720f7d2b8c251a1`
+- SHA-256：`d81008f934b3639511f56e66402f40475a25bf05f65593d484b1c3ac70a9b659`
 - 包内 `usr/include/ofd.h` 与 `external/ofd-sdk/include/ofd.h` 逐字节一致。
 - `libofd.so.0` 导出本轮需要的 41 个 `ofd_*` 符号，包括
   `ofd_visit_page_objects_v10`、`ofd_visit_navigation`、`ofd_write_pdf_page`。
 - `ofd_abi_version()` 返回 `1`。阅读和编辑都通过 `sd/inc/ofdsdk.hxx` 检查该值。
 
-`ofd-engine` 的 `v0.1.0` Git 标签本身仍是没有 visitor 的旧源码；私有 Release 中的
-`v0.1.0` 资产已由 `main` 刷新（`2977aef Refresh the private v0.1.0 loong64 SDK from main`）。
-因此本轮不需要重新发版，但不要把旧标签源码重新打成同名 SDK。若后续修改
-`include/ofd.h` 的 ABI，需要发布新的 SDK 版本（不能继续复用 `v0.1.0` 文件名）。
-
-与旧 `v0.1.0` 标签源码的差异：新增 `OFD_WARNING_DRAW_FLATTENED`、全部
-`ofd_draw_object`/`ofd_draw_command`/`ofd_draw_clip`/`ofd_draw_stop` 定义、
-`ofd_visit_page_objects_v10`、`ofd_visit_navigation`。这些正是本轮调用方使用的接口。
+当前 SDK 由 `ofd-engine` 的 `main` CI（运行 `48180484790`）构建，源码提交为 `319f90a049dfc48a79a3f67df5fe2f0cf846578e`，对应标签 `v0.1.0`。
 
 ## 共用适配层
 

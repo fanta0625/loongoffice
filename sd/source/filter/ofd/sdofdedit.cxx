@@ -910,7 +910,16 @@ rtl::Reference<SdrObject> importOfdText(SdrModel& model, const OfdDrawObject& it
     {
         advances.resize(text.getLength());
         device->GetTextArray(text, &advances);
-        double laidOutWidth = (advances.back() - advances[text.getLength() - 2]) * widthScale;
+        // GetTextArray reports the cumulative position of every UTF-16 code
+        // unit, so the natural width of the last glyph is the difference to
+        // its predecessor. A single glyph has no predecessor: its own
+        // position is its width. Empty text yields no advances at all, and a
+        // failed layout can leave fewer entries than text_advance_count.
+        const double lastNatural = advances.empty()
+            ? 0.0
+            : (advances.size() > 1 ? advances.back() - advances[advances.size() - 2]
+                                   : advances.back());
+        double laidOutWidth = lastNatural * widthScale;
         for (size_t i = 0; i < item.text_advance_count; ++i)
             laidOutWidth += item.text_advances_mm[i] * 100;
         width = std::max(width, std::lround(laidOutWidth));
@@ -957,7 +966,8 @@ rtl::Reference<SdrObject> importOfdText(SdrModel& model, const OfdDrawObject& it
         outliner.SetText(*object->GetOutlinerParaObject());
         auto tracking = SfxItemSet::makeFixedSfxItemSet<EE_CHAR_KERNING, EE_CHAR_KERNING>(
             *attributes.GetPool());
-        for (size_t i = 0; i < item.text_advance_count; ++i)
+        const size_t kernCount = std::min<size_t>(item.text_advance_count, advances.size());
+        for (size_t i = 0; i < kernCount; ++i)
         {
             const auto natural = (advances[i] - (i ? advances[i - 1] : 0.0)) * widthScale;
             const auto extra = std::clamp(std::lround(item.text_advances_mm[i] * 100 - natural),
