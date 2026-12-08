@@ -18,7 +18,7 @@
 ## 单页转换的四段
 
 1. **文档初始化**：页序、页尺寸、稳定页标识（`SdrPage::GetUniqueID()`）、阅读预览对象（`OfdPageObject`，每页一个）。
-2. **单页数据准备（后台线程）**：`OfdEditSource::visitPageData()` 在 worker 线程调用公共 `ofd_visit_page_objects_v10()`，把 `ofd_draw_object` 深拷贝为 `OfdDrawRecord`/`OfdPageData`（引擎载荷只在回调期间有效）。图片裁剪区域由 `item.clips`/`rectangular_clip` 计算，不再依赖私有图片填充记录。产出与 Draw 模型完全解耦。
+2. **单页数据准备（后台线程）**：`OfdEditSource::visitPageData()` 在 worker 线程调用公共 `ofd_visit_page_objects_v10()`，把 `ofd_draw_object` 深拷贝为 `OfdDrawRecord`/`OfdPageData`（引擎载荷只在回调期间有效）。图片裁剪区域由 `item.clips`、`rectangular_clip` 与带 CTM 时的 `image_matrix` 计算，不再依赖私有图片填充记录。产出与 Draw 模型完全解耦。
 3. **单页对象创建（主线程，按时间预算分批）**：`OfdPageBuilder` 逐条记录调用 `importOfdObject`（文字、路径、PNG 图片、分组、裁剪、渐变、混合、链接/批注元数据），每批约 8 ms 后交还事件循环。ABI 1 不发送字体资源，`activateFonts()` 因此是兼容空实现；文字使用系统可用字体。对象先进入未挂接的临时 `SdrPage`，因此界面看不到半成品。
 4. **提交（主线程，一次，可回滚）**：核对会话/页标识/页未被用户改动后，由 `applyOfdPageCommit()` 按「链接区域（暂存页）→ **页面快照** → 链接目标准备 → 主控页与尺寸 → 对象交换 → 点击动作 → 批注 → 文档属性」顺序执行，全部成功才算完成。ABI 1 的链接只有页内目标或外部 URI，没有嵌入动作和 fit 目标，因此动作资源分支不再产生新属性。快照必须在准备之前：链接指向本页时锚点会插进当前页，若先建锚点再快照，回滚会把它重新插回。点击动作必须放在交换之后：链接区域的 UNO shape 只在其属于活动页面时才存在。每一步都记入 `OfdPageCommit`：失败时先恢复 `ActionResourceNames`/`ActionCount`/`DestinationCount`（否则重试会引用已被回滚删除的属性名，或跳过锚点编号），再恢复预览对象与原始对象列表、还原页面尺寸/边框/主控页/版式、删除本次写入的 `OFD destination` 锚点、删除新增批注、移除新增用户属性，页面回到重试前状态（日志 `ofd-edit-rollback`）。提交不进入撤销栈，也不把文档标记为已修改。
 
@@ -63,13 +63,14 @@
 - ABI 1 不发送 `OFD_DRAW_FONT`，嵌入字体不会安装到 Draw；文字回退到系统字体，字形度量可能与 OFD 内嵌字体不同。需要 SDK 增加字体资源访问接口。
 - ABI 1 不发送 `OFD_DRAW_BEGIN_OBJECT`/`END_OBJECT`，链接和批注不再与具体对象分组；链接按页面区域建立透明热点，批注只保留作者、时间、类型和几何。
 - ABI 1 不发送链接的 `action_type`/`action_bytes`/`action_extension`/`action_operator`/`action_volume`/`action_repeat`，也不发送 `destination_type` 的 fit 细节和 `destination_zoom`。附件/声音/影片动作、XYZ/FitR/FitH/FitV 目标位置会丢失，只保留内部页目标或外部 URI。需要 SDK 扩展 `ofd_draw_object` 的链接字段。
-- ABI 1 不发送 `OFD_DRAW_PICTURE_CLIP`/`PICTURE_FILL`，新 visitor 改为完整 PNG + `clips`。矩形裁剪转成图片源裁剪；非矩形裁剪转成位图填充路径；带仿射变换的非矩形裁剪会保留未裁剪图片并记录日志。
+- ABI 1 不发送 `OFD_DRAW_PICTURE_CLIP`/`PICTURE_FILL`，新 visitor 改为完整 PNG + `clips`。无变换图片：矩形裁剪转成图片源裁剪，非矩形裁剪转成位图填充路径。带 CTM 的图片以 `image_matrix` 为准（`bounds` 只是 `Boundary` 盒，不是绘制区域）：可见区在图片坐标里是矩形时保留图片对象并做源图裁切；不是矩形时（如旋转图片 + 三角形裁剪）降级为「精确轮廓 + 烘焙位图」，此时该对象不再是图片对象，像素按源图密度重采样（上限 300 dpi / 4096²），详见 `SDK_MIGRATION.md`。
+- 路径的 `<Clips>` 列表与 `rectangular_clip` 走同一个 `ofdApplyClip()`：填充与描边都展开成裁剪后的面积形状，因此带裁剪的虚线描边失去可编辑的虚线样式，只保留外观。ABI 1 总是把对象边界作为 `rectangular_clip` 上报，所以这个分支实际上一直生效；`clip_count` 现在也单独触发它，避免将来 SDK 只发裁剪列表时静默跳过裁剪，`tryOfdShapedText()` 同样拒绝带裁剪的路径。
 - ABI 1 的 `OFD_DRAW_TEXT` 只设置 `OFD_DRAW_FILL`，不发送字体的粗体/斜体标志或合成斜体 skew；导入文字统一为常规字重。需要 SDK 在文字对象中暴露字重、斜体和 skew。
 - ABI 1 不发送 `source_text` 的图形文字回退，`tryOfdShapedText()` 只对将来带该字段的路径生效。
 - 阅读模式的原生 GUI 打开在本机 WSL 环境会停在错误对话框（关闭 `OfdFastDocument::Attach` 的基线分支同样卡住），因此点「编辑」、保存确认框、真实 `Ctrl+P` 仍需在可用 GUI 或目标平台上验收。
 
 ## 本地测量入口
 
-- `make CppunitTest_sd_ofd_edit_test`：功能覆盖（当前页优先、重复请求合并、切页保留编辑、保存屏障、重开校验、转换中销毁文档、提交失败回滚与重试）。
+- `make CppunitTest_sd_ofd_edit_test`：功能覆盖（当前页优先、重复请求合并、切页保留编辑、保存屏障、重开校验、转换中销毁文档、提交失败回滚与重试、裁剪形状保持阅读器可见区域）。裁剪回归样本 `sd/qa/unit/data/ofd/clip-shapes.ofd` 由 `validation/make-ofd-clip-sample.py` 生成（固定时间戳，可重复生成）。
 - `LO_OFD_PERF_FILE=/path/x.ofd LO_OFD_PERF_PAGE=9 SAL_LOG="+INFO.sd.ofd" make CppunitTest_sd_ofd_edit_test CPPUNIT_TEST_NAME=testConversionTiming`：打印 `ofd timing:` 并输出 `ofd-edit-parse`/`ofd-edit-batch`/`ofd-edit-ready` 计时。
-- `validation/` 下的脚本：同步/异步 ODG 等价比较、整文件耗时对比、驱动原生 UI 的 UNO 验收脚本，以及 `make-ofd-link-sample.py`（在四页样本上注入 `Goto/Dest` 链接，`links` 为跨页、`self` 为自引用；`attachment` 变体尚未跑通，见下）。
+- `validation/` 下的脚本：同步/异步 ODG 等价比较、整文件耗时对比、驱动原生 UI 的 UNO 验收脚本，以及 `make-ofd-link-sample.py`（在四页样本上注入 `Goto/Dest` 链接，`links` 为跨页、`self` 为自引用；`attachment` 变体尚未跑通，见下）和 `make-ofd-clip-sample.py`（生成 `clip-shapes.ofd`：只有 `<Clips>` 的路径、矩形/非矩形裁剪、带 CTM 的矩形与非矩形裁剪、完全裁掉的对象）。

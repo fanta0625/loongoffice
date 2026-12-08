@@ -16,6 +16,8 @@
 #include <basegfx/polygon/b2dpolygontools.hxx>
 #include <basegfx/polygon/b2dpolypolygontools.hxx>
 #include <basegfx/matrix/b2dhommatrix.hxx>
+#include <basegfx/numeric/ftools.hxx>
+#include <basegfx/range/b2drange.hxx>
 #include <basegfx/utils/bgradient.hxx>
 #include <basegfx/vector/b2enums.hxx>
 #include <comphelper/scopeguard.hxx>
@@ -68,6 +70,7 @@
 #include <svx/xlineit0.hxx>
 #include <svx/xlntrit.hxx>
 #include <svx/xlnwtit.hxx>
+#include <vcl/bitmap.hxx>
 #include <vcl/graphicfilter.hxx>
 #include <vcl/embeddedfontsmanager.hxx>
 #include <vcl/metric.hxx>
@@ -474,39 +477,54 @@ basegfx::B2DPolyPolygon readOfdPath(const OfdDrawCommand* commands, size_t count
     return geometry;
 }
 
-// Resolves the projected area of a clipped picture. The engine asks the
-// visitor for this area so that it can rasterize exactly the visible part, so
-// the same computation runs while a page is parsed and when a page is built.
-// Visible area of an image. ABI 1 emits the full PNG plus the intersected clip
-// geometry, while the projected picture-fill records of the private fork are
-// gone.
+// One <Clip> element: its areas are a union and share the element's fill rule.
+// The SDK already hands the paths over in page millimetres.
+basegfx::B2DPolyPolygon ofdClipArea(const OfdDrawClip& clip)
+{
+    auto area = readOfdPath(clip.commands, clip.count);
+    if (!area.count())
+        return {};
+    area.setClosed(true);
+    if (!clip.even_odd)
+        area = basegfx::utils::createNonzeroConform(area);
+    return area;
+}
+
+// Intersects a page-space area with the clip rectangle and with every clip
+// element of the object. Draw evaluates both as areas, so a path and a clipped
+// picture share this one implementation.
+basegfx::B2DPolyPolygon ofdApplyClip(const OfdDrawObject& item, basegfx::B2DPolyPolygon area)
+{
+    if (item.rectangular_clip)
+    {
+        const basegfx::B2DRange rect(item.clip.x * 100, item.clip.y * 100,
+            (item.clip.x + item.clip.width) * 100,
+            (item.clip.y + item.clip.height) * 100);
+        area = basegfx::utils::clipPolyPolygonOnRange(area, rect, true, false);
+    }
+    for (size_t i = 0; i < item.clip_count && area.count(); ++i)
+    {
+        auto clipping = ofdClipArea(item.clips[i]);
+        if (!clipping.count())
+            return {};
+        area = basegfx::utils::clipPolyPolygonOnPolyPolygon(area, clipping, true, false);
+    }
+    return area;
+}
+
+// Visible area of a plain image: its bounds intersected with the clip rectangle
+// and every clip element. ABI 1 emits the full PNG plus that clip geometry,
+// while the projected picture-fill records of the private fork are gone.
 basegfx::B2DPolyPolygon ofdImageClip(const OfdDrawObject& item)
 {
     if (!item.rectangular_clip && !item.clip_count)
         return {};
-    basegfx::B2DRange range(item.bounds.x * 100, item.bounds.y * 100,
+    const basegfx::B2DRange range(item.bounds.x * 100, item.bounds.y * 100,
         (item.bounds.x + item.bounds.width) * 100,
         (item.bounds.y + item.bounds.height) * 100);
-    if (item.rectangular_clip)
-    {
-        basegfx::B2DRange rect(item.clip.x * 100, item.clip.y * 100,
-            (item.clip.x + item.clip.width) * 100,
-            (item.clip.y + item.clip.height) * 100);
-        range.intersect(rect);
-    }
     if (range.isEmpty())
         return {};
-    auto geometry = basegfx::B2DPolyPolygon(basegfx::utils::createPolygonFromRect(range));
-    for (size_t i = 0; i < item.clip_count && geometry.count(); ++i)
-    {
-        const auto& clip = item.clips[i];
-        auto area = readOfdPath(clip.commands, clip.count);
-        area.setClosed(true);
-        if (!clip.even_odd)
-            area = basegfx::utils::createNonzeroConform(area);
-        geometry = basegfx::utils::clipPolyPolygonOnPolyPolygon(geometry, area, true, false);
-    }
-    return geometry;
+    return ofdApplyClip(item, basegfx::B2DPolyPolygon(basegfx::utils::createPolygonFromRect(range)));
 }
 
 // Rectangular source crop as fractions of the embedded image. Returns false
@@ -741,7 +759,12 @@ bool importOfdPath(SdrModel& model, SdrObjList& destination, const OfdDrawObject
     if (!geometry.count())
         return false;
     const bool normalizeFill = fill && !(item.flags & OFD_DRAW_EVEN_ODD);
-    const bool expandStroke = item.rectangular_clip || (item.flags & OFD_DRAW_CUSTOM_MITER);
+    // Clips are applied by expanding the fill and the stroke to their exact
+    // area: a clip path has no Draw counterpart on a path object. The SDK also
+    // reports the object boundary as rectangular_clip, so a clip list alone has
+    // to select the same branch.
+    const bool clipped = item.rectangular_clip || item.clip_count;
+    const bool expandStroke = clipped || (item.flags & OFD_DRAW_CUSTOM_MITER);
     if (item.dash_count && !expandStroke)
     {
         auto dashes = cutOfdDashes(geometry, item);
@@ -758,29 +781,8 @@ bool importOfdPath(SdrModel& model, SdrObjList& destination, const OfdDrawObject
     }
     if (expandStroke)
     {
-        const auto& clip = item.clip;
-        const basegfx::B2DRange range(clip.x * 100, clip.y * 100,
-            (clip.x + clip.width) * 100, (clip.y + clip.height) * 100);
-        std::vector<basegfx::B2DPolyPolygon> clipPaths;
-        for (size_t i = 0; i < item.clip_count; ++i)
-        {
-            const auto& outline = item.clips[i];
-            auto clippingPath = readOfdPath(outline.commands, outline.count);
-            clippingPath.setClosed(true);
-            if (!outline.even_odd)
-                clippingPath = basegfx::utils::createNonzeroConform(clippingPath);
-            clipPaths.push_back(std::move(clippingPath));
-        }
         const auto clipArea = [&](basegfx::B2DPolyPolygon area) {
-            if (item.rectangular_clip)
-                area = basegfx::utils::clipPolyPolygonOnRange(area, range, true, false);
-            for (const auto& clippingPath : clipPaths)
-            {
-                if (!area.count() || !clippingPath.count())
-                    return basegfx::B2DPolyPolygon{};
-                area = basegfx::utils::clipPolyPolygonOnPolyPolygon(area, clippingPath, true, false);
-            }
-            return area;
+            return ofdApplyClip(item, std::move(area));
         };
         rtl::Reference<SdrObject> fillObject, strokeObject;
         if (fill)
@@ -794,7 +796,7 @@ bool importOfdPath(SdrModel& model, SdrObjList& destination, const OfdDrawObject
             {
                 auto style = item;
                 std::vector<OfdDrawStop> stops;
-                if (item.fill_stop_count && item.rectangular_clip)
+                if (item.fill_stop_count && clipped)
                 {
                     stops = rebaseOfdGradient(item, geometry.getB2DRange(), area.getB2DRange());
                     style.fill_stops = stops.data();
@@ -977,8 +979,10 @@ rtl::Reference<SdrObject> importOfdText(SdrModel& model, const OfdDrawObject& it
 
 rtl::Reference<SdrObject> tryOfdShapedText(SdrModel& model, const OfdDrawObject& item)
 {
+    // The fast path replaces the path with editable text and therefore has no
+    // way to keep a clip: fall back to the clipped path for those objects.
     if (!item.source_text || !item.font_utf8 || !item.font_mm || (item.fill_argb >> 24) != 255
-        || item.rectangular_clip)
+        || item.rectangular_clip || item.clip_count)
         return {};
     const OUString text = OUString::fromUtf8(item.source_text);
     ScopedVclPtrInstance<VirtualDevice> device;
@@ -1254,10 +1258,216 @@ bool activateOfdFont(OfdPageImport& import, const OfdDrawObject& item)
     return true;
 }
 
+// Source crop as fractions of the embedded image. A source crop and a bitmap
+// fill both stretch the kept source region over their own geometry, so a
+// clipped image has to be placed at the visible part itself.
+Graphic ofdCropGraphic(const Graphic& graphic, double left, double top, double right,
+                       double bottom)
+{
+    left = std::clamp(left, 0.0, 1.0);
+    top = std::clamp(top, 0.0, 1.0);
+    right = std::clamp(right, 0.0, 1.0);
+    bottom = std::clamp(bottom, 0.0, 1.0);
+    if (right - left >= 1.0 && bottom - top >= 1.0)
+        return graphic;
+    Bitmap bitmap = graphic.GetBitmap();
+    const Size pixels = bitmap.GetSizePixel();
+    const tools::Rectangle crop(
+        Point(std::lround(left * pixels.Width()), std::lround(top * pixels.Height())),
+        Size(std::lround((right - left) * pixels.Width()),
+             std::lround((bottom - top) * pixels.Height())));
+    if (crop.GetWidth() <= 0 || crop.GetHeight() <= 0 || !bitmap.Crop(crop))
+        return graphic;
+    return Graphic(bitmap);
+}
+
+void applyOfdSourceCrop(SdrObject& object, const Graphic& graphic, const ofd_box& crop)
+{
+    const MapMode map(MapUnit::Map100thMM);
+    const auto& prefMap = graphic.GetPrefMapMode();
+    const auto prefSize = graphic.GetPrefSize();
+    const auto size = prefMap.GetMapUnit() == MapUnit::MapPixel
+        ? Application::GetDefaultDevice()->PixelToLogic(prefSize, map)
+        : OutputDevice::LogicToLogic(prefSize, prefMap, map);
+    object.SetMergedItem(SdrGrafCropItem(
+        std::lround(size.Width() * crop.x), std::lround(size.Height() * crop.y),
+        std::lround(size.Width() * (1 - crop.x - crop.width)),
+        std::lround(size.Height() * (1 - crop.y - crop.height))));
+}
+
+rtl::Reference<SdrObject> makeOfdBitmapShape(SdrModel& model, basegfx::B2DPolyPolygon geometry,
+                                            const Graphic& fill, const OfdDrawObject& item)
+{
+    rtl::Reference<SdrObject> shape = new SdrPathObj(model, SdrObjKind::PathFill,
+                                                     std::move(geometry));
+    shape->SetMergedItem(XLineStyleItem(css::drawing::LineStyle_NONE));
+    shape->SetMergedItem(XFillStyleItem(css::drawing::FillStyle_BITMAP));
+    shape->SetMergedItem(XFillBitmapItem(OUString(), fill));
+    shape->SetMergedItem(XFillBmpTileItem(false));
+    shape->SetMergedItem(XFillBmpStretchItem(true));
+    if (item.blend_mode)
+    {
+        SvXMLAttrContainerItem attributes(SDRATTR_XMLATTRIBUTES);
+        attributes.AddAttr(u"loongofd"_ustr, u"urn:loongoffice:ofd:1.0"_ustr,
+                           u"ofd-blend-mode"_ustr, OUString::fromUtf8(item.blend_mode));
+        shape->SetMergedItem(attributes);
+    }
+    if (item.source_text && *item.source_text)
+        shape->SetDescription(OUString::fromUtf8(item.source_text));
+    return shape;
+}
+
+// Placement of an image whose geometry comes from image_matrix. ABI 1 maps the
+// object's unit square through that matrix and reports the clips in page
+// millimetres, so the drawn area, the visible area and the visible source
+// rectangle are all derived from it. bounds only covers the Boundary box of the
+// image and is not the drawn area when a CTM is present.
+struct OfdImagePlacement
+{
+    basegfx::B2DHomMatrix ToPage;    // unit square -> page, 1/100 mm
+    basegfx::B2DRange Source;        // visible part in unit-square fractions
+    basegfx::B2DPolyPolygon Visible; // visible part in page space, 1/100 mm
+    bool Rectangle = false;          // the visible part is exactly Source
+};
+
+// Returns false when the clips remove the whole image.
+bool ofdPlaceTransformedImage(const OfdDrawObject& item, OfdImagePlacement& placement)
+{
+    const auto& m = item.image_matrix;
+    placement.ToPage.set3x2(m.xx * 100, m.xy * 100, m.x0 * 100,
+                            m.yx * 100, m.yy * 100, m.y0 * 100);
+    if (!placement.ToPage.isInvertible())
+        return false;
+    auto visible = basegfx::B2DPolyPolygon(
+        basegfx::utils::createPolygonFromRect(basegfx::B2DRange(0, 0, 1, 1)));
+    visible.transform(placement.ToPage);
+    visible = ofdApplyClip(item, std::move(visible));
+    if (!visible.count())
+        return false;
+    basegfx::B2DHomMatrix toImage(placement.ToPage);
+    toImage.invert();
+    auto source = visible;
+    source.transform(toImage);
+    auto range = source.getB2DRange();
+    range.intersect(basegfx::B2DRange(0, 0, 1, 1));
+    if (range.getWidth() <= 0 || range.getHeight() <= 0)
+        return false;
+    placement.Source = range;
+    placement.Visible = std::move(visible);
+    // A rectangle in image space is what a source crop can reproduce exactly.
+    // getArea returns the sum of the cross products, which is twice the area.
+    const double visibleArea = basegfx::utils::getArea(source) * 0.5;
+    placement.Rectangle = visibleArea
+        >= range.getWidth() * range.getHeight() * 0.999;
+    return true;
+}
+
+// Draw cannot rotate or shear a bitmap fill, so a transformed image whose
+// visible part is not a rectangle in its own coordinates is sampled through
+// image_matrix into page space. The raster covers pageRange exactly, which
+// makes the stretched bitmap fill of the clipped outline match the reader.
+Graphic ofdBakedImage(const Graphic& graphic, const basegfx::B2DHomMatrix& toPage,
+                     const basegfx::B2DRange& pageRange)
+{
+    const Bitmap source = graphic.GetBitmap();
+    const Size sourcePixels = source.GetSizePixel();
+    if (sourcePixels.Width() < 1 || sourcePixels.Height() < 1
+        || pageRange.getWidth() <= 0 || pageRange.getHeight() <= 0)
+        return {};
+    // Stay at the source resolution and cap the density at 300 dpi, then keep
+    // the raster inside a fixed pixel budget so one image cannot exhaust memory.
+    const double width100 = std::hypot(toPage.get(0, 0), toPage.get(1, 0));
+    const double height100 = std::hypot(toPage.get(0, 1), toPage.get(1, 1));
+    double scale = 300.0 / 25.4 / 100.0;
+    if (width100 > 0)
+        scale = std::min(scale, sourcePixels.Width() / width100);
+    if (height100 > 0)
+        scale = std::min(scale, sourcePixels.Height() / height100);
+    constexpr double maxPixels = 4096.0 * 4096.0;
+    double width = std::max(2.0, pageRange.getWidth() * scale);
+    double height = std::max(2.0, pageRange.getHeight() * scale);
+    if (width * height > maxPixels)
+    {
+        const double shrink = std::sqrt(maxPixels / (width * height));
+        width *= shrink;
+        height *= shrink;
+    }
+    width = std::min(width, 8192.0);
+    height = std::min(height, 8192.0);
+    if (width < 2.0 || height < 2.0)
+        return {};
+    basegfx::B2DHomMatrix back; // destination pixel -> source pixel
+    back.scale(pageRange.getWidth() / width, pageRange.getHeight() / height);
+    back.translate(pageRange.getMinX(), pageRange.getMinY());
+    basegfx::B2DHomMatrix toImage(toPage);
+    toImage.invert();
+    back *= toImage;
+    back.scale(sourcePixels.Width(), sourcePixels.Height());
+    Bitmap baked = source.TransformBitmap(width, height, back);
+    if (baked.IsEmpty())
+        return {};
+    return Graphic(baked);
+}
+
 tools::Rectangle ofdObjectBounds(const OfdDrawObject& item)
 {
     return tools::Rectangle(Point(drawUnit(item.bounds.x), drawUnit(item.bounds.y)),
                             Size(drawUnit(item.bounds.width), drawUnit(item.bounds.height)));
+}
+
+// ABI 1 reduces a transparent group to a blend mode plus an optional backdrop
+// object or bitmap. Draw keeps the mode as a document property and paints the
+// backdrop below the image, which is why the image goes last.
+rtl::Reference<SdrObject> wrapOfdBlendImage(SdrModel& model, const OfdDrawObject& item,
+                                            rtl::Reference<SdrObject> image)
+{
+    if (item.blend_mode)
+    {
+        rtl::Reference<SdrObjGroup> group = new SdrObjGroup(model);
+        auto& children = *group->GetSubList();
+        if (item.blend_source)
+        {
+            rtl::Reference<SdrObjGroup> paths = new SdrObjGroup(model);
+            auto& source = *paths->GetSubList();
+            if (importOfdPath(model, source, *item.blend_source))
+            {
+                if (source.GetObjCount() == 1)
+                    children.NbcInsertObject(source.NbcRemoveObject(0).get());
+                else if (source.GetObjCount())
+                    children.NbcInsertObject(paths.get());
+            }
+        }
+        if (!children.GetObjCount() && item.blend_length)
+        {
+            SvMemoryStream sourceStream(const_cast<void*>(item.blend_bytes), item.blend_length,
+                                        StreamMode::READ);
+            Graphic foreground;
+            if (!GraphicFilter::GetGraphicFilter().ImportGraphic(foreground, u"object.png",
+                                                                sourceStream))
+            {
+                rtl::Reference<SdrObject> source
+                    = new SdrGrafObj(model, foreground, ofdObjectBounds(item));
+                children.NbcInsertObject(source.get());
+            }
+        }
+        if (children.GetObjCount() == 1)
+        {
+            SvXMLAttrContainerItem attributes(SDRATTR_XMLATTRIBUTES);
+            attributes.AddAttr(u"loongofd"_ustr, u"urn:loongoffice:ofd:1.0"_ustr,
+                               u"ofd-blend-mode"_ustr, OUString::fromUtf8(item.blend_mode));
+            image->SetMergedItem(attributes);
+            children.NbcInsertObject(image.get());
+            return group;
+        }
+    }
+    if (!item.blend_source && !item.blend_length && item.blend_mode)
+    {
+        SvXMLAttrContainerItem attributes(SDRATTR_XMLATTRIBUTES);
+        attributes.AddAttr(u"loongofd"_ustr, u"urn:loongoffice:ofd:1.0"_ustr,
+                           u"ofd-blend-mode"_ustr, OUString::fromUtf8(item.blend_mode));
+        image->SetMergedItem(attributes);
+    }
+    return image;
 }
 
 int32_t importOfdObject(void* target, const OfdDrawObject* item)
@@ -1375,139 +1585,98 @@ int32_t importOfdObject(void* target, const OfdDrawObject* item)
                 return 0;
             }
             // ABI 1 sends the complete PNG and the intersected clip geometry.
-            // A non-rectangular clip becomes a bitmap-filled path. A
-            // rectangular clip stays an image and is expressed as a source
-            // crop when the image has no additional affine transform.
-            if (item->clip_count && !item->transformed_image)
+            if (item->transformed_image)
+            {
+                // A CTM image fills its unit square, so the drawn area, the
+                // clips and the source crop all follow image_matrix instead of
+                // bounds. The clips can remove the image completely.
+                OfdImagePlacement placement;
+                if (!ofdPlaceTransformedImage(*item, placement))
+                    return 0;
+                rtl::Reference<SdrObject> image;
+                if (placement.Rectangle)
+                {
+                    // The visible part is a rectangle in image space, so it
+                    // stays an image: place the object at that part and crop
+                    // the source to the same fractions. Both stretch the kept
+                    // source region, which is why the geometry has to shrink.
+                    basegfx::B2DHomMatrix geometry;
+                    geometry.scale(placement.Source.getWidth(), placement.Source.getHeight());
+                    geometry.translate(placement.Source.getMinX(), placement.Source.getMinY());
+                    geometry = placement.ToPage * geometry;
+                    auto pageBounds = basegfx::B2DRange(0, 0, 1, 1);
+                    pageBounds.transform(geometry);
+                    rtl::Reference<SdrGrafObj> graf = new SdrGrafObj(model, graphic,
+                        tools::Rectangle(Point(std::lround(pageBounds.getMinX()),
+                                               std::lround(pageBounds.getMinY())),
+                            Size(std::max<tools::Long>(1, std::lround(pageBounds.getWidth())),
+                                 std::max<tools::Long>(1, std::lround(pageBounds.getHeight())))));
+                    graf->TRSetBaseGeometry(geometry, {});
+                    const ofd_box crop{placement.Source.getMinX(), placement.Source.getMinY(),
+                                       placement.Source.getWidth(), placement.Source.getHeight()};
+                    applyOfdSourceCrop(*graf, graphic, crop);
+                    if (item->source_text && *item->source_text)
+                        graf->SetDescription(OUString::fromUtf8(item->source_text));
+                    image = std::move(graf);
+                }
+                else
+                {
+                    // The visible part is not a rectangle in image space.
+                    // Keep the exact clipped outline and fill it with the
+                    // source; a rotated or skewed image cannot be expressed by
+                    // a stretched bitmap fill, so its affine transform is baked
+                    // into the fill instead.
+                    const auto& m = item->image_matrix;
+                    Graphic fill;
+                    if (!basegfx::fTools::equalZero(m.xy) || !basegfx::fTools::equalZero(m.yx))
+                    {
+                        fill = ofdBakedImage(graphic, placement.ToPage,
+                                             placement.Visible.getB2DRange());
+                        if (fill.GetType() == GraphicType::NONE)
+                            SAL_INFO("sd.ofd", "OFD clipped transformed image could not be "
+                                                "baked; keeping the source rectangle");
+                    }
+                    if (fill.GetType() == GraphicType::NONE)
+                        fill = ofdCropGraphic(graphic, placement.Source.getMinX(),
+                                              placement.Source.getMinY(),
+                                              placement.Source.getMaxX(),
+                                              placement.Source.getMaxY());
+                    image = makeOfdBitmapShape(model, std::move(placement.Visible), fill, *item);
+                }
+                import.destination().NbcInsertObject(
+                    wrapOfdBlendImage(model, *item, std::move(image)).get());
+                return 0;
+            }
+            // A non-rectangular clip becomes a bitmap-filled path: Draw has no
+            // clip path on an image object, so the visible outline carries the
+            // pixels instead. The bitmap fill stretches over the outline
+            // bounds, so the source is cropped to the same box.
+            if (item->clip_count)
             {
                 auto geometry = ofdImageClip(*item);
                 if (!geometry.count())
                     return 0;
-                Graphic fillGraphic = graphic;
                 const auto visible = geometry.getB2DRange();
+                Graphic fill = graphic;
                 if (!visible.isEmpty() && item->bounds.width > 0 && item->bounds.height > 0)
                 {
-                    // The bitmap fill stretches over the path bounds. Crop the
-                    // source to the clip's bounding box so the full image is
-                    // not stretched into the non-rectangular clip.
-                    const double left = (visible.getMinX() / 100 - item->bounds.x)
-                                        / item->bounds.width;
-                    const double top = (visible.getMinY() / 100 - item->bounds.y)
-                                       / item->bounds.height;
-                    const double right = (visible.getMaxX() / 100 - item->bounds.x)
-                                         / item->bounds.width;
-                    const double bottom = (visible.getMaxY() / 100 - item->bounds.y)
-                                          / item->bounds.height;
-                    Bitmap bitmap = graphic.GetBitmap();
-                    const Size pixels = bitmap.GetSizePixel();
-                    const tools::Rectangle crop(
-                        Point(std::lround(std::clamp(left, 0.0, 1.0) * pixels.Width()),
-                              std::lround(std::clamp(top, 0.0, 1.0) * pixels.Height())),
-                        Size(std::lround((std::clamp(right, 0.0, 1.0)
-                                          - std::clamp(left, 0.0, 1.0)) * pixels.Width()),
-                             std::lround((std::clamp(bottom, 0.0, 1.0)
-                                          - std::clamp(top, 0.0, 1.0)) * pixels.Height())));
-                    if (crop.GetWidth() > 0 && crop.GetHeight() > 0 && bitmap.Crop(crop))
-                        fillGraphic = Graphic(bitmap);
+                    fill = ofdCropGraphic(graphic,
+                        (visible.getMinX() / 100 - item->bounds.x) / item->bounds.width,
+                        (visible.getMinY() / 100 - item->bounds.y) / item->bounds.height,
+                        (visible.getMaxX() / 100 - item->bounds.x) / item->bounds.width,
+                        (visible.getMaxY() / 100 - item->bounds.y) / item->bounds.height);
                 }
-                rtl::Reference<SdrObject> shape = new SdrPathObj(model, SdrObjKind::PathFill,
-                                                                 std::move(geometry));
-                shape->SetMergedItem(XLineStyleItem(css::drawing::LineStyle_NONE));
-                shape->SetMergedItem(XFillStyleItem(css::drawing::FillStyle_BITMAP));
-                shape->SetMergedItem(XFillBitmapItem(OUString(), fillGraphic));
-                shape->SetMergedItem(XFillBmpTileItem(false));
-                shape->SetMergedItem(XFillBmpStretchItem(true));
-                if (item->blend_mode)
-                {
-                    SvXMLAttrContainerItem attributes(SDRATTR_XMLATTRIBUTES);
-                    attributes.AddAttr(u"loongofd"_ustr, u"urn:loongoffice:ofd:1.0"_ustr,
-                                       u"ofd-blend-mode"_ustr,
-                                       OUString::fromUtf8(item->blend_mode));
-                    shape->SetMergedItem(attributes);
-                }
-                if (item->source_text && *item->source_text)
-                    shape->SetDescription(OUString::fromUtf8(item->source_text));
-                import.destination().NbcInsertObject(shape.get());
+                import.destination().NbcInsertObject(
+                    makeOfdBitmapShape(model, std::move(geometry), fill, *item).get());
                 return 0;
             }
-            if (item->clip_count && item->transformed_image)
-                SAL_INFO("sd.ofd", "OFD transformed image with a non-rectangular clip; "
-                                   "keeping the untransformed clip area");
             object = new SdrGrafObj(model, graphic, ofdObjectBounds(*item));
-            if (item->blend_mode)
-            {
-                rtl::Reference<SdrObjGroup> group = new SdrObjGroup(model);
-                auto& children = *group->GetSubList();
-                if (item->blend_source)
-                {
-                    rtl::Reference<SdrObjGroup> paths = new SdrObjGroup(model);
-                    auto& source = *paths->GetSubList();
-                    if (importOfdPath(model, source, *item->blend_source))
-                    {
-                        if (source.GetObjCount() == 1)
-                            children.NbcInsertObject(source.NbcRemoveObject(0).get());
-                        else if (source.GetObjCount())
-                            children.NbcInsertObject(paths.get());
-                    }
-                }
-                if (!children.GetObjCount() && item->blend_length)
-                {
-                    SvMemoryStream sourceStream(const_cast<void*>(item->blend_bytes),
-                                                item->blend_length, StreamMode::READ);
-                    Graphic foreground;
-                    if (!GraphicFilter::GetGraphicFilter().ImportGraphic(
-                            foreground, u"object.png", sourceStream))
-                    {
-                        rtl::Reference<SdrObject> source
-                            = new SdrGrafObj(model, foreground, ofdObjectBounds(*item));
-                        children.NbcInsertObject(source.get());
-                    }
-                }
-                if (children.GetObjCount() == 1)
-                {
-                    SvXMLAttrContainerItem attributes(SDRATTR_XMLATTRIBUTES);
-                    attributes.AddAttr(u"loongofd"_ustr, u"urn:loongoffice:ofd:1.0"_ustr,
-                                       u"ofd-blend-mode"_ustr, OUString::fromUtf8(item->blend_mode));
-                    object->SetMergedItem(attributes);
-                    children.NbcInsertObject(object.get());
-                    object = std::move(group);
-                }
-            }
             if (item->source_text && *item->source_text)
                 object->SetDescription(OUString::fromUtf8(item->source_text));
-            if (!item->blend_source && !item->blend_length && item->blend_mode)
-            {
-                SvXMLAttrContainerItem attributes(SDRATTR_XMLATTRIBUTES);
-                attributes.AddAttr(u"loongofd"_ustr, u"urn:loongoffice:ofd:1.0"_ustr,
-                                   u"ofd-blend-mode"_ustr, OUString::fromUtf8(item->blend_mode));
-                object->SetMergedItem(attributes);
-            }
             ofd_box crop{};
             if (ofdImageCrop(*item, crop))
-            {
-                const MapMode map(MapUnit::Map100thMM);
-                const auto& prefMap = graphic.GetPrefMapMode();
-                const auto prefSize = graphic.GetPrefSize();
-                const auto size = prefMap.GetMapUnit() == MapUnit::MapPixel
-                    ? Application::GetDefaultDevice()->PixelToLogic(prefSize, map)
-                    : OutputDevice::LogicToLogic(prefSize, prefMap, map);
-                object->SetMergedItem(SdrGrafCropItem(
-                    std::lround(size.Width() * crop.x), std::lround(size.Height() * crop.y),
-                    std::lround(size.Width() * (1 - crop.x - crop.width)),
-                    std::lround(size.Height() * (1 - crop.y - crop.height))));
-            }
-            if (item->transformed_image)
-            {
-                const auto& m = item->image_matrix;
-                basegfx::B2DHomMatrix transform;
-                transform.set(0, 0, m.xx * 100);
-                transform.set(0, 1, m.xy * 100);
-                transform.set(0, 2, m.x0 * 100);
-                transform.set(1, 0, m.yx * 100);
-                transform.set(1, 1, m.yy * 100);
-                transform.set(1, 2, m.y0 * 100);
-                object->TRSetBaseGeometry(transform, {});
-            }
+                applyOfdSourceCrop(*object, graphic, crop);
+            object = wrapOfdBlendImage(model, *item, std::move(object));
         }
         if (!object)
             return 1;

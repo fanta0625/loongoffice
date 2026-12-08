@@ -16,9 +16,23 @@ if output.exists():
 if output == root or root in output.parents:
     sys.exit("ERROR: export outside the source checkout to avoid copying build files")
 
+# The orig tarball drops the whole debian/ directory, so the precompiled OFD
+# SDK has to travel with the packaging. debian/rules validates and unpacks the
+# package from this path during dh_auto_configure, so export exactly the file
+# that its default OFD_SDK_DEB points at.
+rules_text = (root / "debian" / "rules").read_text(encoding="utf-8")
+sdk_match = re.search(r"^OFD_SDK_DEB \?= \$\(CURDIR\)/(\S+)$", rules_text, re.MULTILINE)
+if not sdk_match:
+    sys.exit("ERROR: debian/rules does not define a default OFD_SDK_DEB")
+sdk_relative = sdk_match[1]
+sdk_inputs = (sdk_relative, sdk_relative + ".sha256")
+for name in sdk_inputs:
+    if not (root / name).is_file():
+        sys.exit(f"ERROR: prebuilt OFD SDK input is missing: {name}")
+
 # Copy packaging inputs only, not debhelper state or a staged binary package.
 names = (
-    "patches", "scripts", "source", "tests",
+    "patches", "prebuilt", "scripts", "source", "tests",
     "build-variant", "changelog",
     "control", "copyright", "loongoffice-batch-print", "loongoffice.conffiles",
     "loongoffice.postinst", "README.source", "rules", "vendor-sources.lock",
@@ -32,6 +46,13 @@ for name in names:
         shutil.copytree(source, debian / name)
     else:
         shutil.copy2(source, debian / name)
+
+# Keep the export self-contained: the packaged SDK and its checksum must be the
+# exact file that debian/rules looks for, or the offline build stops in
+# dh_auto_configure with a missing precompiled SDK.
+for name in sdk_inputs:
+    if not (output / name).is_file():
+        sys.exit(f"ERROR: the Kylin export does not contain {name}")
 
 # The submitted control file contains literal dependencies. The CI's dependency
 # resolver does not need Build Profiles or an environment-specific probe.

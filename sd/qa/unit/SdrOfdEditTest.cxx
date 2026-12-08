@@ -19,9 +19,17 @@
 #include <unotools/tempfile.hxx>
 
 #include <svx/svdorect.hxx>
+#include <svx/svdograf.hxx>
+#include <svx/svdogrp.hxx>
+#include <svx/svdopath.hxx>
+#include <svx/sdgcpitm.hxx>
+#include <svx/xfillit0.hxx>
 #include <svx/svdview.hxx>
 #include <svx/svdpagv.hxx>
 #include <vcl/svapp.hxx>
+
+#include <basegfx/polygon/b2dpolypolygon.hxx>
+#include <basegfx/polygon/b2dpolypolygontools.hxx>
 
 #include <DrawDocShell.hxx>
 #include <OfdFastDocument.hxx>
@@ -50,6 +58,22 @@ void pump(unsigned milliseconds)
 // Returns the number of standard page objects of the page. A deferred OFD page
 // holds nothing but the reader preview until it is converted.
 size_t objectCount(const SdrPage& page) { return page.GetObjCount(); }
+
+// Compares a page-space rectangle in 1/100 mm, which is the unit the OFD
+// conversion and the Draw model share.
+void assertRect(const tools::Rectangle& rect, tools::Long left, tools::Long top,
+                tools::Long width, tools::Long height, double tolerance = 60)
+{
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(double(left), double(rect.Left()), tolerance);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(double(top), double(rect.Top()), tolerance);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(double(width), double(rect.GetWidth()), tolerance);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(double(height), double(rect.GetHeight()), tolerance);
+}
+
+bool isBitmapFill(const SdrObject& object)
+{
+    return object.GetMergedItem(XATTR_FILLSTYLE).GetValue() == css::drawing::FillStyle_BITMAP;
+}
 }
 
 class SdrOfdEditTest : public UnoApiTest
@@ -473,6 +497,133 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testSelfLinkAnchorRollbackAndRetry)
             bookmarksCurrentPage = true;
     }
     CPPUNIT_ASSERT(bookmarksCurrentPage);
+}
+
+// The OFD reader renders a page exactly like the edit conversion, so a clip
+// that only exists as <Clips> geometry, and a clip on a transformed image, both
+// have to stay visible in the same area after the page is materialized. The
+// sample is written by sd/source/filter/ofd/validation/make-ofd-clip-sample.py.
+CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testClipShapesKeepTheReaderClip)
+{
+    SdDrawDocument& doc = loadOfd(u"ofd/clip-shapes.ofd"_ustr);
+    auto* shell = doc.GetDocSh();
+    CPPUNIT_ASSERT(shell);
+    auto* controller = doc.GetOfdFastDocument();
+    CPPUNIT_ASSERT(controller);
+    CPPUNIT_ASSERT_EQUAL(sal_uInt16(3), doc.GetSdPageCount(PageKind::Standard));
+    shell->SetReadOnlyUI(false);
+    controller->SetEditMode(true);
+    SdrView view(doc);
+    comphelper::ScopeGuard forget([&] { controller->ForgetView(view); });
+
+    // Page 1: the six squares, one of them removed by its clip area.
+    auto* paths = doc.GetSdPage(0, PageKind::Standard);
+    view.ShowSdrPage(paths);
+    controller->RequestCurrentPage(view);
+    waitForReady(*controller, view, *paths, std::chrono::seconds(120));
+    CPPUNIT_ASSERT_EQUAL(size_t(5), objectCount(*paths));
+    {
+        // Only the non-rectangular clip keeps the lower left triangle, so the
+        // opposite corner has to be outside the materialized geometry.
+        auto* clipped = dynamic_cast<SdrPathObj*>(paths->GetObj(0));
+        CPPUNIT_ASSERT(clipped);
+        const basegfx::B2DPolyPolygon& geometry = clipped->GetPathPoly();
+        CPPUNIT_ASSERT(basegfx::utils::isInside(geometry, basegfx::B2DPoint(1200, 1200)));
+        CPPUNIT_ASSERT(!basegfx::utils::isInside(geometry, basegfx::B2DPoint(2900, 1900)));
+        // Half of the 20 x 20 mm square; getArea returns twice the area.
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(4000000.0, basegfx::utils::getArea(geometry), 40000.0);
+    }
+    {
+        // The rectangle clip keeps the upper half through the same path.
+        auto* clipped = dynamic_cast<SdrPathObj*>(paths->GetObj(1));
+        CPPUNIT_ASSERT(clipped);
+        assertRect(clipped->GetCurrentBoundRect(), 4000, 1000, 2000, 1000);
+        // Fill and stroke of the square with two clip elements end up in one
+        // group, and the group stays inside the second clip.
+        auto* group = dynamic_cast<SdrObjGroup*>(paths->GetObj(3));
+        CPPUNIT_ASSERT(group);
+        const tools::Rectangle inside = group->GetCurrentBoundRect();
+        CPPUNIT_ASSERT(inside.Left() >= 1000 && inside.Top() >= 4000);
+        CPPUNIT_ASSERT(inside.Right() <= 3000 && inside.Bottom() <= 5500);
+    }
+
+    // Page 2: images. The plain image keeps the bitmap fill of the reading
+    // path, the transformed images keep their placement and crop.
+    auto* images = doc.GetSdPage(1, PageKind::Standard);
+    view.ShowSdrPage(images);
+    controller->RequestCurrentPage(view);
+    waitForReady(*controller, view, *images, std::chrono::seconds(120));
+    // The image whose clip area lies beside it is dropped instead of being
+    // inserted unclipped, so five of the six images are left.
+    CPPUNIT_ASSERT_EQUAL(size_t(5), objectCount(*images));
+    {
+        auto* plain = dynamic_cast<SdrPathObj*>(images->GetObj(0));
+        CPPUNIT_ASSERT(plain);
+        CPPUNIT_ASSERT(isBitmapFill(*plain));
+        assertRect(plain->GetCurrentBoundRect(), 500, 4500, 2000, 500);
+    }
+    {
+        // Scaled image clipped to its right half: an image object placed at the
+        // visible part with a 50% source crop, not the whole image.
+        auto* cropped = dynamic_cast<SdrGrafObj*>(images->GetObj(1));
+        CPPUNIT_ASSERT(cropped);
+        assertRect(cropped->GetCurrentBoundRect(), 4000, 4500, 500, 2000);
+        const SdrGrafCropItem& crop = cropped->GetMergedItem(SDRATTR_GRAFCROP);
+        CPPUNIT_ASSERT(crop.GetLeft() > 0);
+        CPPUNIT_ASSERT_EQUAL(sal_Int32(0), crop.GetRight());
+        CPPUNIT_ASSERT_EQUAL(sal_Int32(0), crop.GetTop());
+        CPPUNIT_ASSERT_EQUAL(sal_Int32(0), crop.GetBottom());
+    }
+    {
+        // Rotated image clipped to its top half: the rotation stays, the crop
+        // removes the other half.
+        auto* cropped = dynamic_cast<SdrGrafObj*>(images->GetObj(2));
+        CPPUNIT_ASSERT(cropped);
+        assertRect(cropped->GetCurrentBoundRect(), 5500, 4500, 500, 1000);
+        const SdrGrafCropItem& crop = cropped->GetMergedItem(SDRATTR_GRAFCROP);
+        CPPUNIT_ASSERT(crop.GetBottom() > 0);
+        CPPUNIT_ASSERT_EQUAL(sal_Int32(0), crop.GetTop());
+    }
+    {
+        // A triangle clip on a rotated image cannot be a source crop. The page
+        // keeps the exact visible outline with the pixels baked into it.
+        auto* clipped = dynamic_cast<SdrPathObj*>(images->GetObj(3));
+        CPPUNIT_ASSERT(clipped);
+        CPPUNIT_ASSERT(isBitmapFill(*clipped));
+        assertRect(clipped->GetCurrentBoundRect(), 6538, 5000, 1262, 800, 30);
+        // The visible part is about half of the 10 x 10 mm image; getArea
+        // returns twice the area.
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(982544.0,
+                                     basegfx::utils::getArea(clipped->GetPathPoly()), 20000.0);
+    }
+    {
+        // An image without a clip keeps its placement and needs no crop.
+        auto* plain = dynamic_cast<SdrGrafObj*>(images->GetObj(4));
+        CPPUNIT_ASSERT(plain);
+        assertRect(plain->GetCurrentBoundRect(), 500, 2500, 1000, 1500);
+        const SdrGrafCropItem& crop = plain->GetMergedItem(SDRATTR_GRAFCROP);
+        CPPUNIT_ASSERT_EQUAL(sal_Int32(0), crop.GetLeft());
+        CPPUNIT_ASSERT_EQUAL(sal_Int32(0), crop.GetRight());
+    }
+
+    // Page 3 still shows the reader preview, so exporting has to materialize it
+    // first. Skipped objects must not abort that conversion.
+    CPPUNIT_ASSERT_EQUAL(sal_uInt16(1), controller->GetPendingPageCount());
+    uno::Reference<view::XRenderable> renderable(mxComponent, uno::UNO_QUERY_THROW);
+    uno::Any selection;
+    selection <<= mxComponent;
+    const uno::Sequence<beans::PropertyValue> options{
+        comphelper::makePropertyValue(u"MaterializeDeferredPages"_ustr, true),
+        comphelper::makePropertyValue(u"PerPageSize"_ustr, true)
+    };
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(3), renderable->getRendererCount(selection, options));
+    CPPUNIT_ASSERT_EQUAL(sal_uInt16(0), controller->GetPendingPageCount());
+    auto* band = doc.GetSdPage(2, PageKind::Standard);
+    CPPUNIT_ASSERT_EQUAL(size_t(1), objectCount(*band));
+    auto* clipped = dynamic_cast<SdrPathObj*>(band->GetObj(0));
+    CPPUNIT_ASSERT(clipped);
+    assertRect(clipped->GetCurrentBoundRect(), 1000, 1500, 3000, 1000);
+    CPPUNIT_ASSERT(!shell->IsModified());
 }
 
 CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testConversionTiming)

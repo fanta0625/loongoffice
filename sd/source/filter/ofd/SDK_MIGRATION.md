@@ -36,10 +36,10 @@
 
 | 能力 | 旧私有 visitor | ABI 1 | 迁移处理 |
 |---|---|---|---|
-| 对象几何 | `x/y/width/height` 字段 | `bounds` | 全部改用 `object.bounds` |
-| 裁剪 | `rectangular_clip`/`clips` | 同左 | 路径继续按裁剪区域展开描边；图片新增 `ofdImageClip()` |
-| 图片裁剪 | `PICTURE_CLIP` + `PICTURE_FILL` | 完整 PNG + `clips` | 矩形裁剪转 `SdrGrafCropItem`；非矩形裁剪转位图填充路径 |
-| 图片缩放/矩阵 | `transformed_image`/`image_matrix` | 同左 | 保留 `TRSetBaseGeometry` |
+| 对象几何 | `x/y/width/height` 字段 | `bounds` | 全部改用 `object.bounds`；带 CTM 的图片例外，见下 |
+| 裁剪 | `rectangular_clip`/`clips` | 同左 | 路径按 `ofdApplyClip()` 展开填充与描边；图片走 `ofdImageClip()` |
+| 图片裁剪 | `PICTURE_CLIP` + `PICTURE_FILL` | 完整 PNG + `clips` | 无变换图片：矩形裁剪转 `SdrGrafCropItem`，非矩形裁剪转位图填充路径 |
+| 图片缩放/矩阵 | `transformed_image`/`image_matrix` | 同左 | 见“带 CTM 的图片”一节 |
 | 文字 | `OFD_DRAW_TEXT` + `source_text`，粗体/斜体 flags | `OFD_DRAW_TEXT`，`source_text` 同步文字，flags 只有 `OFD_DRAW_FILL` | 文字分组/字距逻辑保留；粗体/斜体降级为常规字重 |
 | 字体 | `OFD_DRAW_FONT` 携带字体字节 | 不发送 | 嵌入字体不激活，使用系统字体；需 SDK 增加字体访问 |
 | 对象/链接关联 | `BEGIN_OBJECT`/`END_OBJECT` + 链接 flags | 不发送 | 链接按页面区域建立透明热点；批注只保留元数据 |
@@ -52,6 +52,30 @@
 需要 SDK 修复的项：字体资源、文字字重/斜体/skew、链接动作、fit 目标、批注文字、
 目录外部 URI/书签。
 在这些字段加入 ABI 前，不应把这些丢失项当作 LoongOffice 回归。
+
+## 带 CTM 的图片
+
+`image_matrix` 把图片的**单位正方形**映射到页面毫米（cairo 约定：`x' = xx*x + xy*y + x0`，
+`y' = yx*x + yy*y + y0`），而 `bounds` 是 `Boundary` 盒经过同一矩阵的结果，因此对带 CTM 的
+图片**不是绘制区域**。`rectangular_clip` 也是 `Boundary` 盒（与父裁剪相交），阅读器把它作为硬
+裁剪套在对象上，所以旋转后的图片可能被它切掉一角。编辑导入因此以 `image_matrix` 为准：
+
+- 绘制区 = `image_matrix` 作用在单位正方形上的平行四边形；
+- 可见区 = 绘制区 ∩ `rectangular_clip` ∩ 每个 `clips` 元素（`ofdApplyClip()`）；
+- 可见区为空（完全被裁掉）的对象直接跳过，页面转换继续。
+
+可见区在图片自身坐标里是矩形时，保留图片对象：几何放在可见子矩形经过 `image_matrix` 的位置，
+源图用 `SdrGrafCropItem` 裁到同一比例。两者都会把保留的源区域拉伸到自身几何，所以几何必须
+收缩到可见部分，否则被裁掉的区域会被放大铺满整个对象。
+
+可见区在图片坐标里不是矩形（例如旋转图片遇到三角形裁剪）时，Draw 无法用源图裁切表达，
+改为“精确轮廓 + 位图填充”：
+
+- 图片矩阵只含缩放/平移时，位图填充用按可见包围盒裁切的源图（与无 CTM 的既有行为一致）；
+- 含旋转或错切时，用 `Bitmap::TransformBitmap()` 把仿射烘焙进页面空间的位图，再用它填充轮廓，
+  因此外观与阅读器一致但该对象不再是图片对象。分辨率取源图密度、上限 300 dpi，光栅总量
+  上限 4096×4096 像素。若烘焙失败则退回“图片对象 + 可见包围盒裁切”（近似，会显示包围盒内
+  被裁掉的部分），并写 `sd.ofd` 的 `SAL_INFO` 日志。
 
 ## 已验证行为
 

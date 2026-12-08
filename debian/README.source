@@ -115,6 +115,13 @@ tracked full-build debian/. The source tree stays unchanged and no second
 development branch is needed. The generated changelog uses a +kylin
 upstream suffix and a Kylin Debian revision to distinguish the artifacts.
 
+The orig tarball drops the whole debian/ directory, so the generated
+packaging carries the precompiled OFD SDK itself:
+debian/prebuilt/ofd-engine_0.1.0_loong64.deb and its .sha256 file. The
+exporter copies the package that debian/rules validates through the default
+OFD_SDK_DEB, then checks the exported directory contains it. Without that
+file the offline build stops in dh_auto_configure.
+
 The CI runs its normal dpkg-buildpackage command. No parameters,
 environment variables, selection script, or build.sh are required in CI.
 The generated control contains literal dependencies without KF6, Qt 6
