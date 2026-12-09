@@ -37,6 +37,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -53,7 +54,7 @@ class OfdSource
 
     struct Key
     {
-        int Page, Width, Height, X, Y;
+        int Page, Width, Height, X, Y, Factor;
         auto operator<=>(const Key&) const = default;
     };
     struct Tile { Key Index; Bitmap Image; };
@@ -109,6 +110,22 @@ class OfdSource
 public:
     static constexpr int TileSize = 512;
     std::vector<Size> PageSizes;
+
+    // Optional supersampling of the bitmap tiles. The engine rasterizes at
+    // `factor` times the device resolution and the result is box-filtered back
+    // down, which keeps hairline strokes and the smallest glyphs smooth: the
+    // engine's one-pixel minimum line width ends up as a fraction of a device
+    // pixel instead of a full one. Values above 4 are pointless, 1 disables it.
+    static int supersampleFactor()
+    {
+        static const int factor = [] {
+            const char* text = std::getenv("LO_OFD_TILE_SUPERSAMPLE");
+            if (!text || !*text)
+                return 2;
+            return std::clamp(int(std::strtol(text, nullptr, 10)), 1, 4);
+        }();
+        return factor;
+    }
 
     ~OfdSource()
     {
@@ -228,13 +245,14 @@ public:
 
     Bitmap printTile(int index, int width, int height, const ofd_rect& rect)
     {
-        const Key key{index, width, height, rect.x, rect.y};
+        const Key key{index, width, height, rect.x, rect.y, 1};
         return makeBitmap(rect, render(key, rect, nullptr));
     }
 
-    Bitmap tile(int index, int width, int height, const ofd_rect& rect, bool async, bool preview)
+    Bitmap tile(int index, int width, int height, const ofd_rect& rect, bool async, bool preview,
+                int factor)
     {
-        const Key key{index, width, height, rect.x, rect.y};
+        const Key key{index, width, height, rect.x, rect.y, std::clamp(factor, 1, 4)};
         {
             std::lock_guard guard(mCacheMutex);
             Bitmap image = cached(key);
@@ -325,7 +343,7 @@ private:
                                  const ofd_cancel_token* cancel)
     {
         const auto& api = sd::ofd::api();
-        const auto [index, width, height, x, y] = key;
+        const auto [index, width, height, x, y, factor] = key;
         ofd_page* page = nullptr;
         if (api.load_page(mDocument, index, &page))
             return {};
@@ -335,19 +353,66 @@ private:
         if (api.page_size(page, &mmWidth, &mmHeight))
             return {};
         ofd_matrix matrix{width / mmWidth, 0, 0, height / mmHeight, 0, 0};
-        std::vector<uint32_t> pixels(size_t(rect.width) * rect.height);
-        const int32_t stride = rect.width * sizeof(uint32_t);
+
+        // Render above the device resolution and box-filter back down. The
+        // engine keeps a one-device-pixel minimum line width, so an unresampled
+        // tile draws every hairline and the smallest glyphs with a full pixel;
+        // filtering the extra pixels down keeps that detail instead.
+        ofd_rect target = rect;
+        if (factor > 1)
+        {
+            matrix = ofd_matrix{width * factor / mmWidth, 0, 0, height * factor / mmHeight, 0, 0};
+            target = ofd_rect{rect.x * factor, rect.y * factor, rect.width * factor,
+                              rect.height * factor};
+        }
+        std::vector<uint32_t> pixels(size_t(target.width) * target.height);
+        const int32_t stride = target.width * sizeof(uint32_t);
         const size_t length = pixels.size() * sizeof(uint32_t);
         const auto status = cancel
-            ? api.render_region_ex(page, &matrix, &rect, pixels.data(), length, stride, 0xffffffff,
+            ? api.render_region_ex(page, &matrix, &target, pixels.data(), length, stride, 0xffffffff,
                                   nullptr, cancel, nullptr, nullptr)
-            : api.render_region(page, &matrix, &rect, pixels.data(), length, stride, 0xffffffff,
+            : api.render_region(page, &matrix, &target, pixels.data(), length, stride, 0xffffffff,
                                 nullptr);
         if (status)
             return {};
         SAL_INFO("sd.ofd", "Page " << index << " raster " << width << 'x' << height << " tile "
-                                    << x << ',' << y << ' ' << rect.width << 'x' << rect.height);
-        return pixels;
+                                    << x << ',' << y << ' ' << rect.width << 'x' << rect.height
+                                    << " supersample " << factor);
+        return downsample(pixels, rect.width, rect.height, factor);
+    }
+
+    // Box filter over `factor` x `factor` blocks. The engine paints an opaque
+    // background, so a plain channel average is exact here.
+    static std::vector<uint32_t> downsample(const std::vector<uint32_t>& source, int width,
+                                            int height, int factor)
+    {
+        if (factor <= 1 || width <= 0 || height <= 0
+            || source.size() != size_t(width) * size_t(height) * size_t(factor) * size_t(factor))
+            return source;
+        std::vector<uint32_t> result(size_t(width) * height);
+        const int sourceWidth = width * factor;
+        const uint32_t samples = uint32_t(factor) * uint32_t(factor);
+        const uint32_t half = samples / 2;
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x)
+            {
+                uint32_t r = 0, g = 0, b = 0;
+                for (int dy = 0; dy < factor; ++dy)
+                {
+                    const uint32_t* row
+                        = &source[size_t(y * factor + dy) * sourceWidth + size_t(x * factor)];
+                    for (int dx = 0; dx < factor; ++dx)
+                    {
+                        r += (row[dx] >> 16) & 0xff;
+                        g += (row[dx] >> 8) & 0xff;
+                        b += row[dx] & 0xff;
+                    }
+                }
+                result[size_t(y) * width + x]
+                    = 0xff000000u | (((r + half) / samples) << 16) | (((g + half) / samples) << 8)
+                      | ((b + half) / samples);
+            }
+        return result;
     }
 
     static Bitmap makeBitmap(const ofd_rect& rect, const std::vector<uint32_t>& pixels)
@@ -481,6 +546,13 @@ public:
         const int endX = std::min(width, int(std::ceil((visible.getMaxX() - mBounds.getMinX()) / logicalX)));
         const int endY = std::min(height, int(std::ceil((visible.getMaxY() - mBounds.getMinY()) / logicalY)));
         const int size = mPrinting ? 1024 : OfdSource::TileSize;
+        // Supersample the tiles only while the page is small on screen: above
+        // ~200 dpi every stroke is wider than a device pixel anyway, so the
+        // extra samples would cost time without changing the result.
+        const int tileFactor
+            = !mPrinting && pixelWidth / mBounds.getWidth() * 25.4 <= 200.0
+                  ? OfdSource::supersampleFactor()
+                  : 1;
         const auto paint = [&](Bitmap bitmap, double w, double h, double x, double y) {
             if (!bitmap.IsEmpty())
                 visitor.visit(new drawinglayer::primitive2d::BitmapPrimitive2D(
@@ -495,7 +567,7 @@ public:
             const int pw = std::max(1, int(std::lround(mBounds.getWidth() * factor)));
             const int ph = std::max(1, int(std::lround(mBounds.getHeight() * factor)));
             const ofd_rect preview{0, 0, pw, ph};
-            paint(mSource->tile(mIndex, pw, ph, preview, true, true),
+            paint(mSource->tile(mIndex, pw, ph, preview, true, true, 1),
                   mBounds.getWidth(), mBounds.getHeight(), 0, 0);
         }
         std::vector<ofd_rect> regions;
@@ -506,7 +578,7 @@ public:
             mSource->requestViewport(mIndex, width, height, regions);
         for (const auto& rect : regions)
             paint(mPrinting ? mSource->printTile(mIndex, width, height, rect)
-                            : mSource->tile(mIndex, width, height, rect, async, false),
+                            : mSource->tile(mIndex, width, height, rect, async, false, tileFactor),
                   rect.width * logicalX, rect.height * logicalY, rect.x * logicalX, rect.y * logicalY);
 
     }
