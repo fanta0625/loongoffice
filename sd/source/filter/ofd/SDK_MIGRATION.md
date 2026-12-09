@@ -1,5 +1,18 @@
 # OFD SDK 迁移记录（ABI 1 / v0.1.0 loong64）
 
+## 文字行文方向（ABI 1 内新增）
+
+`ofd_draw_object` 末尾新增 `double text_direction_degrees`：文字行文方向（页面坐标，
+度）。`rotation_degrees` 仍是字形角度，两者在 `ReadDirection` 为 90/270 时相差 90°，
+例如 Foxit 用 `CTM = rotate(-90)` + `ReadDirection="90"` 表示“行文向右、字形各转
+−90°”的标签和标题。可编辑导入据此按字拆成多个文本对象：每个字按 `rotation_degrees`
+旋转、沿 `text_direction_degrees` 排布，因此与阅读模式外观一致（见 `EDITOR.md`）。
+
+开发阶段 ABI 仍为 1，字段直接加在结构体末尾；`ofd_abi_version()` 与
+`sd/inc/ofdsdk.hxx` 的 `ABI_VERSION` 都不变。SDK 与 LoongOffice 必须使用同一次构建，
+`external/ofd-sdk/include/ofd.h` 已同步；`debian/prebuilt` 里的 ABI 1 包需要重新
+构建后才能带上该字段（在此之前编辑模式的这类文字会退化为“整段一次旋转”）。
+
 ## 资产与版本
 
 - 目标包：`debian/prebuilt/ofd-engine_0.1.0_loong64.deb`

@@ -163,6 +163,7 @@ OfdDrawRecord::OfdDrawRecord(const OfdDrawObject& source)
     Item.font_mm = source.font_mm;
     Item.baseline_mm = source.baseline_mm;
     Item.rotation_degrees = source.rotation_degrees;
+    Item.text_direction_degrees = source.text_direction_degrees;
     Item.dash_mm = source.dash_mm;
     Item.gap_mm = source.gap_mm;
     Item.fill_angle_tenths = source.fill_angle_tenths;
@@ -889,21 +890,118 @@ vcl::Font ofdTextFont(const OfdDrawObject& item)
     return font;
 }
 
-rtl::Reference<SdrObject> importOfdText(SdrModel& model, const OfdDrawObject& item)
+// Character formatting shared by every text object of one OFD run.
+SfxItemSet ofdTextAttributes(SdrRectObj& object, const OfdDrawObject& item, const vcl::Font& font,
+                             tools::Long size, sal_uInt16 charScale)
+{
+    auto attributes = SfxItemSet::makeFixedSfxItemSet<EE_ITEMS_START, EE_ITEMS_END>(
+        *object.GetMergedItemSet().GetPool());
+    const OUString& family = font.GetFamilyName();
+    attributes.Put(SvxFontItem(FAMILY_DONTKNOW, family, OUString(), PITCH_DONTKNOW,
+                               RTL_TEXTENCODING_UNICODE, EE_CHAR_FONTINFO));
+    attributes.Put(SvxFontItem(FAMILY_DONTKNOW, family, OUString(), PITCH_DONTKNOW,
+                               RTL_TEXTENCODING_UNICODE, EE_CHAR_FONTINFO_CJK));
+    attributes.Put(SvxFontItem(FAMILY_DONTKNOW, family, OUString(), PITCH_DONTKNOW,
+                               RTL_TEXTENCODING_UNICODE, EE_CHAR_FONTINFO_CTL));
+    attributes.Put(SvxFontHeightItem(size, 100, EE_CHAR_FONTHEIGHT));
+    attributes.Put(SvxFontHeightItem(size, 100, EE_CHAR_FONTHEIGHT_CJK));
+    attributes.Put(SvxFontHeightItem(size, 100, EE_CHAR_FONTHEIGHT_CTL));
+    attributes.Put(SvxWeightItem(font.GetWeight(), EE_CHAR_WEIGHT));
+    attributes.Put(SvxWeightItem(font.GetWeight(), EE_CHAR_WEIGHT_CJK));
+    attributes.Put(SvxWeightItem(font.GetWeight(), EE_CHAR_WEIGHT_CTL));
+    attributes.Put(SvxPostureItem(font.GetItalic(), EE_CHAR_ITALIC));
+    attributes.Put(SvxPostureItem(font.GetItalic(), EE_CHAR_ITALIC_CJK));
+    attributes.Put(SvxPostureItem(font.GetItalic(), EE_CHAR_ITALIC_CTL));
+    attributes.Put(SvxColorItem(drawColor(item.fill_argb), EE_CHAR_COLOR));
+    if (charScale != 100)
+        attributes.Put(SvxCharScaleWidthItem(charScale, EE_CHAR_FONTWIDTH));
+    return attributes;
+}
+
+// One text object per character, for a run whose reading direction turns the
+// glyphs away from the run axis. A Draw text object rotates all of its
+// characters at once, so a single shape cannot show a horizontal run of rotated
+// glyphs; the reader draws each glyph rotated by the object matrix, and the
+// editable import reproduces that by placing one rotated shape per character
+// along the run direction.
+std::vector<rtl::Reference<SdrObject>> importOfdSplitText(SdrModel& model, const OfdDrawObject& item,
+                                                          const OUString& text, const vcl::Font& font,
+                                                          const FontMetric& metric, sal_uInt16 charScale)
+{
+    const auto size = font.GetFontSize().Height();
+    const double widthScale = charScale / 100.0;
+    ScopedVclPtrInstance<VirtualDevice> device;
+    device->SetMapMode(MapMode(MapUnit::Map100thMM));
+    device->SetFont(font);
+    KernArray measured;
+    measured.resize(text.getLength());
+    device->GetTextArray(text, &measured);
+    const auto naturalAdvance = [&](sal_Int32 start, sal_Int32 end) {
+        return (measured[end - 1] - (start ? measured[start - 1] : 0.0)) * widthScale;
+    };
+    constexpr double pi = 3.14159265358979323846;
+    const double radians = item.text_direction_degrees * pi / 180;
+    const double stepX = std::cos(radians), stepY = std::sin(radians);
+    double penX = item.bounds.x;
+    double penY = item.baseline_mm;
+    std::vector<rtl::Reference<SdrObject>> objects;
+    for (sal_Int32 start = 0; start < text.getLength();)
+    {
+        sal_Int32 end = start + 1;
+        if (end < text.getLength() && text[start] >= 0xd800 && text[start] <= 0xdbff
+            && text[end] >= 0xdc00 && text[end] <= 0xdfff)
+            ++end;
+        const double natural = naturalAdvance(start, end);
+        const double advance = size_t(start) < item.text_advance_count
+                && item.text_advances_mm[start] > 0
+            ? item.text_advances_mm[start] * 100
+            : natural;
+        const tools::Rectangle box(
+            Point(drawUnit(penX), drawUnit(penY) - metric.GetAscent()),
+            Size(std::lround(advance) + 3, metric.GetLineHeight()));
+        rtl::Reference<SdrRectObj> object = new SdrRectObj(model, box, SdrObjKind::Text);
+        object->SetMergedItem(XFillStyleItem(css::drawing::FillStyle_NONE));
+        object->SetMergedItem(XLineStyleItem(css::drawing::LineStyle_NONE));
+        object->SetMergedItem(makeSdrTextUpperDistItem(0));
+        object->SetMergedItem(makeSdrTextLowerDistItem(0));
+        object->SetMergedItem(makeSdrTextRightDistItem(0));
+        object->SetMergedItem(makeSdrTextLeftDistItem(0));
+        object->SetMergedItem(makeSdrTextAutoGrowHeightItem(false));
+        object->SetMergedItem(makeSdrTextAutoGrowWidthItem(false));
+        object->SetMergedItem(makeSdrTextWordWrapItem(false));
+        object->NbcSetText(text.copy(start, end - start));
+        object->SetMergedItemSet(ofdTextAttributes(*object, item, font, size, charScale));
+        object->SetMergedItem(SdrTextHorzAdjustItem(SDRTEXTHORZADJUST_LEFT));
+        object->SetSnapRect(box);
+        // Draw measures a positive shape rotation counter-clockwise on screen,
+        // the OFD matrix angle clockwise (y axis down), so the angle is negated.
+        if (item.rotation_degrees)
+            object->SdrAttrObj::NbcRotate(Point(drawUnit(penX), drawUnit(penY)),
+                                          Degree100(std::lround(-item.rotation_degrees * 100)));
+        objects.push_back(std::move(object));
+        penX += advance / 100 * stepX;
+        penY += advance / 100 * stepY;
+        start = end;
+    }
+    return objects;
+}
+
+std::vector<rtl::Reference<SdrObject>> importOfdText(SdrModel& model, const OfdDrawObject& item)
 {
     const auto font = ofdTextFont(item);
-    const OUString& family = font.GetFamilyName();
     const OUString text = OUString::fromUtf8(
         std::string_view(static_cast<const char*>(item.bytes), item.length));
     const auto size = font.GetFontSize().Height();
-    const auto weight = font.GetWeight();
-    const auto posture = font.GetItalic();
     ScopedVclPtrInstance<VirtualDevice> device;
     device->SetMapMode(MapMode(MapUnit::Map100thMM));
     device->SetFont(font);
     const auto metric = device->GetFontMetric();
     const auto charScale = static_cast<sal_uInt16>(std::lround(item.char_scale * 100));
     const double widthScale = charScale / 100.0;
+    const double runAngle = item.text_direction_degrees;
+    if (std::abs(item.rotation_degrees - runAngle) > 0.5 && text.getLength() > 1)
+        return importOfdSplitText(model, item, text, font, metric, charScale);
+
     auto width = std::lround(device->GetTextWidth(text) * widthScale);
     KernArray advances;
     if (item.text_advance_count)
@@ -938,26 +1036,7 @@ rtl::Reference<SdrObject> importOfdText(SdrModel& model, const OfdDrawObject& it
     object->SetMergedItem(makeSdrTextAutoGrowWidthItem(false));
     object->SetMergedItem(makeSdrTextWordWrapItem(false));
     object->NbcSetText(text);
-    auto attributes = SfxItemSet::makeFixedSfxItemSet<EE_ITEMS_START, EE_ITEMS_END>(
-        *object->GetMergedItemSet().GetPool());
-    attributes.Put(SvxFontItem(FAMILY_DONTKNOW, family, OUString(), PITCH_DONTKNOW,
-                               RTL_TEXTENCODING_UNICODE, EE_CHAR_FONTINFO));
-    attributes.Put(SvxFontItem(FAMILY_DONTKNOW, family, OUString(), PITCH_DONTKNOW,
-                               RTL_TEXTENCODING_UNICODE, EE_CHAR_FONTINFO_CJK));
-    attributes.Put(SvxFontItem(FAMILY_DONTKNOW, family, OUString(), PITCH_DONTKNOW,
-                               RTL_TEXTENCODING_UNICODE, EE_CHAR_FONTINFO_CTL));
-    attributes.Put(SvxFontHeightItem(size, 100, EE_CHAR_FONTHEIGHT));
-    attributes.Put(SvxFontHeightItem(size, 100, EE_CHAR_FONTHEIGHT_CJK));
-    attributes.Put(SvxFontHeightItem(size, 100, EE_CHAR_FONTHEIGHT_CTL));
-    attributes.Put(SvxWeightItem(weight, EE_CHAR_WEIGHT));
-    attributes.Put(SvxWeightItem(weight, EE_CHAR_WEIGHT_CJK));
-    attributes.Put(SvxWeightItem(weight, EE_CHAR_WEIGHT_CTL));
-    attributes.Put(SvxPostureItem(posture, EE_CHAR_ITALIC));
-    attributes.Put(SvxPostureItem(posture, EE_CHAR_ITALIC_CJK));
-    attributes.Put(SvxPostureItem(posture, EE_CHAR_ITALIC_CTL));
-    attributes.Put(SvxColorItem(drawColor(item.fill_argb), EE_CHAR_COLOR));
-    if (charScale != 100)
-        attributes.Put(SvxCharScaleWidthItem(charScale, EE_CHAR_FONTWIDTH));
+    const auto attributes = ofdTextAttributes(*object, item, font, size, charScale);
     object->SetMergedItemSet(attributes);
     object->SetMergedItem(SdrTextHorzAdjustItem(SDRTEXTHORZADJUST_LEFT));
     if (item.text_advance_count)
@@ -981,10 +1060,11 @@ rtl::Reference<SdrObject> importOfdText(SdrModel& model, const OfdDrawObject& it
         object->NbcSetOutlinerParaObject(outliner.CreateParaObject(), false);
     }
     object->SetSnapRect(bounds);
-    if (item.rotation_degrees)
+    // See importOfdSplitText(): the OFD angle counts clockwise on screen.
+    if (runAngle)
         object->SdrAttrObj::NbcRotate(Point(drawUnit(item.bounds.x), drawUnit(item.baseline_mm)),
-                                     Degree100(std::lround(item.rotation_degrees * 100)));
-    return object;
+                                     Degree100(std::lround(-runAngle * 100)));
+    return {std::move(object)};
 }
 
 rtl::Reference<SdrObject> tryOfdShapedText(SdrModel& model, const OfdDrawObject& item)
@@ -1037,7 +1117,9 @@ rtl::Reference<SdrObject> tryOfdShapedText(SdrModel& model, const OfdDrawObject&
     converted.baseline_mm = baseline / 100;
     converted.bytes = item.source_text;
     converted.length = std::char_traits<char>::length(item.source_text);
-    return importOfdText(model, converted);
+    auto objects = importOfdText(model, converted);
+    // A run that needs one object per character cannot replace a clipped path.
+    return objects.size() == 1 ? std::move(objects.front()) : rtl::Reference<SdrObject>();
 }
 
 struct OfdPageMetadata
@@ -1119,8 +1201,8 @@ void OfdPageImport::flushText()
     run.Item.font_utf8 = run.Font.c_str();
     run.Item.text_advances_mm = run.Advances.data();
     run.Item.text_advance_count = run.ApplyAdvances ? run.Advances.size() : 0;
-    auto object = importOfdText(Page.getSdrModelFromSdrPage(), run.Item);
-    destination().NbcInsertObject(object.get());
+    for (auto& object : importOfdText(Page.getSdrModelFromSdrPage(), run.Item))
+        destination().NbcInsertObject(object.get());
     PendingText.reset();
 }
 
@@ -1137,8 +1219,8 @@ void OfdPageImport::appendText(const OfdDrawObject& item)
                                     }))
     {
         flushText();
-        auto object = importOfdText(Page.getSdrModelFromSdrPage(), item);
-        destination().NbcInsertObject(object.get());
+        for (auto& object : importOfdText(Page.getSdrModelFromSdrPage(), item))
+            destination().NbcInsertObject(object.get());
         return;
     }
 

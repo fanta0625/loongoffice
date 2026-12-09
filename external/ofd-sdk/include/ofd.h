@@ -227,6 +227,13 @@ typedef struct ofd_draw_object {
     const void* blend_bytes;
     size_t blend_length;
     ofd_box* projected_bounds;
+    /* Page direction the text run advances in, in degrees. It equals
+     * rotation_degrees for horizontal text. ReadDirection 90/270 advances the
+     * run across the glyph's own x axis, so rotation_degrees (the glyph angle)
+     * and this value differ by 90 degrees; a consumer that lays text out along
+     * its own x axis rotates the shape by this angle. Zero when the library
+     * still reports ABI 1. */
+    double text_direction_degrees;
 } ofd_draw_object;
 
 /* Emits the objects of a page in paint order, in page millimetres. Every
