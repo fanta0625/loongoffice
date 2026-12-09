@@ -1512,8 +1512,9 @@ int32_t importOfdObject(void* target, const OfdDrawObject* item)
                                                       item->length))
                 : OUString();
             const bool pageLink = item->destination_type == OFD_LINK_GOTO;
-            const int32_t target = pageLink && item->target_page >= 0 ? item->target_page : -1;
-            import.Metadata.Links.push_back({ofdObjectBounds(*item), text, target, {},
+            const int32_t targetPage
+                = pageLink && item->target_page >= 0 ? item->target_page : -1;
+            import.Metadata.Links.push_back({ofdObjectBounds(*item), text, targetPage, {},
                 0, 0, {}, 0, {}});
             return 0;
         }
@@ -1833,18 +1834,10 @@ bool applyOfdPageLayout(OfdImportContext& context, size_t index, SdPage& page, c
     return true;
 }
 
-// Creates destination anchors for cross-page links. The target page only needs
-// to exist; it does not have to be converted yet. Resolving by stable page
-// identity keeps a link valid when the page order is the same but the target
-// page is still a reader preview.
-SdPage* resolveOfdPage(SdDrawDocument& document, size_t index)
-{
-    if (index >= document.GetSdPageCount(PageKind::Standard))
-        return nullptr;
-    return document.GetSdPage(index, PageKind::Standard);
-}
-
 // Applies link targets and annotations of one OFD page to its Draw page.
+// Creates destination anchors for cross-page links. The target page only needs
+// to exist; it does not have to be converted yet, so the caller resolves it by
+// stable page identity.
 OUString makeOfdDestination(SdDrawDocument& document, const OfdPageMetadata::Link& link,
                             size_t& destinationCount, bool stableAnchor,
                             const std::function<SdPage*(int)>& resolveTarget,
@@ -2190,12 +2183,6 @@ bool applyOfdPageCommit(OfdImportContext& context, size_t index, const Size& siz
     transaction.commit();
     page.GetViewContact().ActionChanged();
     return true;
-}
-
-// Destinations of "OFD destination " anchors carry the PDF-like fit mode.
-bool isOfdDestination(const SdrObject& object)
-{
-    return object.GetName().startsWith("OFD destination ");
 }
 
 struct OfdNavigationEntry
