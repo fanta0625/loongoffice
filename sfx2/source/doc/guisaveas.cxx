@@ -82,6 +82,8 @@
 #include <unotools/useroptions.hxx>
 
 #include <sfx2/docfile.hxx>
+#include <sfx2/docfilt.hxx>
+#include <sfx2/fcontnr.hxx>
 #include <sfx2/objsh.hxx>
 #include <sfx2/sfxsids.hrc>
 #include <sfx2/strings.hrc>
@@ -123,6 +125,9 @@
 #define SAVEACOPY_REQUESTED         64
 #define EPUBEXPORT_REQUESTED       128
 #define EPUBDIRECTEXPORT_REQUESTED 256
+// Export as OFD: the save dialog is preselected with the OFD filter of the
+// document type, no filter options dialog is involved.
+#define OFDEXPORT_REQUESTED        512
 #define SAVEASREMOTE_REQUESTED      -1
 
 // possible statuses of save operation
@@ -156,6 +161,8 @@ sal_uInt16 getSlotIDFromMode( sal_Int16 nStoreMode )
         nResult = SID_DIRECTEXPORTDOCASPDF;
     else if ( nStoreMode == ( EXPORT_REQUESTED | EPUBEXPORT_REQUESTED | EPUBDIRECTEXPORT_REQUESTED ) )
         nResult = SID_DIRECTEXPORTDOCASEPUB;
+    else if ( nStoreMode == ( EXPORT_REQUESTED | OFDEXPORT_REQUESTED ) )
+        nResult = SID_EXPORTDOCASOFD;
     else if ( nStoreMode == SAVEAS_REQUESTED || nStoreMode == ( EXPORT_REQUESTED | WIDEEXPORT_REQUESTED ) )
         nResult = SID_SAVEASDOC;
     else if ( nStoreMode == SAVEASREMOTE_REQUESTED )
@@ -181,6 +188,8 @@ sal_Int16 getStoreModeFromSlotName( std::u16string_view aSlotName )
         nResult = EXPORT_REQUESTED | EPUBEXPORT_REQUESTED;
     else if ( aSlotName == u"ExportDirectToEPUB" )
         nResult = EXPORT_REQUESTED | EPUBEXPORT_REQUESTED | EPUBDIRECTEXPORT_REQUESTED;
+    else if ( aSlotName == u"ExportToOFD" )
+        nResult = EXPORT_REQUESTED | OFDEXPORT_REQUESTED;
     else if ( aSlotName == u"Save" )
         nResult = SAVE_REQUESTED;
     else if ( aSlotName == u"SaveAs" )
@@ -210,7 +219,6 @@ SfxFilterFlags getDontFlags( sal_Int16 nStoreMode )
             | SfxFilterFlags::NOTINFILEDLG
             | ( ( ( nStoreMode & EXPORT_REQUESTED ) && !( nStoreMode & WIDEEXPORT_REQUESTED ) ) ? SfxFilterFlags::IMPORT : SfxFilterFlags::NONE ) );
 }
-
 
 
 
@@ -268,6 +276,35 @@ public:
     }
 };
 } // anonymous namespace
+
+namespace sfx2
+{
+// The OFD export filter of a document service. The filters are named after the
+// module, the "Export as OFD" command routes through the same filter the save
+// dialog preselects.
+static OUString OfdExportFilterName(std::u16string_view rDocumentService)
+{
+    if (rDocumentService == u"com.sun.star.text.TextDocument")
+        return u"writer_ofd_export"_ustr;
+    if (rDocumentService == u"com.sun.star.sheet.SpreadsheetDocument")
+        return u"calc_ofd_export"_ustr;
+    if (rDocumentService == u"com.sun.star.presentation.PresentationDocument")
+        return u"impress_ofd_export"_ustr;
+    if (rDocumentService == u"com.sun.star.drawing.DrawingDocument")
+        return u"draw_ofd_export"_ustr;
+    return {};
+}
+
+bool HasOfdExportFilter(std::u16string_view rDocumentService)
+{
+    const OUString aFilterName = OfdExportFilterName(rDocumentService);
+    if (aFilterName.isEmpty())
+        return false;
+    // The filter has to be installed for the command to be usable; the save
+    // dialog looks the filter of the document type up in the configuration.
+    return SfxFilter::GetFilterByName(aFilterName) != nullptr;
+}
+}
 
 
 
@@ -543,6 +580,19 @@ uno::Sequence< beans::PropertyValue > ModelData_Impl::GetPreselectedFilter_Impl(
         uno::Sequence<beans::NamedValue> aSearchRequest
         {
             { u"Type"_ustr, css::uno::Any(u"writer_EPUB_Document"_ustr) },
+            { u"DocumentService"_ustr, css::uno::Any(GetDocServiceName()) }
+        };
+
+        aFilterProps = ::comphelper::MimeConfigurationHelper::SearchForFilter( m_pOwner->GetFilterQuery(), aSearchRequest, nMust, nDont );
+    }
+    else if ( ( nStoreMode != SAVEASREMOTE_REQUESTED ) && ( nStoreMode & OFDEXPORT_REQUESTED ) )
+    {
+        // Preselect the OFD export filter of this document type. All OFD filters
+        // share the type, the document service decides between Writer, Calc,
+        // Impress and Draw, and the export flags exclude the reading filters.
+        uno::Sequence<beans::NamedValue> aSearchRequest
+        {
+            { u"Type"_ustr, css::uno::Any(u"ofd_NativeReading"_ustr) },
             { u"DocumentService"_ustr, css::uno::Any(GetDocServiceName()) }
         };
 
@@ -932,7 +982,8 @@ bool ModelData_Impl::OutputFileDialog( sal_Int16 nStoreMode,
 
     if( ( nStoreMode & EXPORT_REQUESTED ) && !( nStoreMode & WIDEEXPORT_REQUESTED ) )
     {
-        if ( (nStoreMode & PDFEXPORT_REQUESTED) || (nStoreMode & EPUBEXPORT_REQUESTED) )
+        if ( (nStoreMode & PDFEXPORT_REQUESTED) || (nStoreMode & EPUBEXPORT_REQUESTED)
+             || (nStoreMode & OFDEXPORT_REQUESTED) )
             aDialogMode = css::ui::dialogs::TemplateDescription::
                 FILESAVE_AUTOEXTENSION;
         else
@@ -989,6 +1040,14 @@ bool ModelData_Impl::OutputFileDialog( sal_Int16 nStoreMode,
             // This is an EPUB export, the filter options has been shown already.
             const OUString aFilterUIName = aPreselectedFilterPropsHM.getUnpackedValueOrDefault( u"UIName"_ustr, OUString() );
             pFileDlg.reset(new sfx2::FileDialogHelper(aDialogMode, aDialogFlags, aFilterUIName, u"epub", sPreselectedDir, rDenyList, pFrameWin));
+            pFileDlg->SetCurrentFilter(aFilterUIName);
+        }
+        else if ((nStoreMode & OFDEXPORT_REQUESTED) && !aPreselectedFilterPropsHM.empty())
+        {
+            // This is an OFD export: the filter is fixed, so the dialog only
+            // handles the file name and the .ofd extension.
+            const OUString aFilterUIName = aPreselectedFilterPropsHM.getUnpackedValueOrDefault( u"UIName"_ustr, OUString() );
+            pFileDlg.reset(new sfx2::FileDialogHelper(aDialogMode, aDialogFlags, aFilterUIName, u"ofd", sPreselectedDir, rDenyList, pFrameWin));
             pFileDlg->SetCurrentFilter(aFilterUIName);
         }
         else
@@ -1745,7 +1804,8 @@ bool SfxStoringHelper::FinishGUIStoreModel(::comphelper::SequenceAsHashMap::cons
     bool bFilterFlagsSet = ( aIter != aModelData.GetMediaDescr().end() );
 
     // check if the filter Dialog has not been called before
-    if( !( nStoreMode & PDFEXPORT_REQUESTED ) && !( nStoreMode & EPUBEXPORT_REQUESTED ) && !bFilterFlagsSet
+    if( !( nStoreMode & PDFEXPORT_REQUESTED ) && !( nStoreMode & EPUBEXPORT_REQUESTED )
+        && !( nStoreMode & OFDEXPORT_REQUESTED ) && !bFilterFlagsSet
         && ( ( nStoreMode & EXPORT_REQUESTED ) || bUseFilterOptions ) )
     {
         // execute filter options dialog

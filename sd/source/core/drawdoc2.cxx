@@ -44,6 +44,7 @@
 
 #include <sdresid.hxx>
 #include <drawdoc.hxx>
+#include <sdoffilter.hxx>
 #include <sdpage.hxx>
 #include <strings.hrc>
 #include <glob.hxx>
@@ -1335,6 +1336,9 @@ sal_uInt16 SdDrawDocument::DuplicatePage (
     // Create duplicates of a standard page and the associated notes page
     pStandardPage = static_cast<SdPage*>( pPreviousStandardPage->CloneSdrPage(*this).get() );
     pNotesPage = static_cast<SdPage*>( pPreviousNotesPage->CloneSdrPage(*this).get() );
+    // The copy is a new page: the destination anchors of the OFD reading session
+    // belong to the page it was made from, not to the copy.
+    RemoveOfdDestinationAnchors(*pStandardPage);
 
     return InsertPageSet (
         pActualPage,

@@ -139,6 +139,7 @@
 #include <sdmod.hxx>
 #include <sdresid.hxx>
 #include <sdpage.hxx>
+#include <sdoffilter.hxx>
 
 #include <strings.hrc>
 #include <strings.hxx>
@@ -2109,6 +2110,11 @@ SdPage* SdXImpressDocument::InsertSdPage( sal_uInt16 nPage, bool bDuplicate )
             pStandardPage = static_cast<SdPage*>( pPreviousStandardPage->CloneSdrPage(*mpDoc).get() );
         else
             pStandardPage = mpDoc->AllocSdPage(false);
+
+        if( bDuplicate )
+            // The destination anchors of the OFD reading session belong to the
+            // page the copy was made from; the copy is a new page identity.
+            RemoveOfdDestinationAnchors(*pStandardPage);
 
         pStandardPage->SetSize( pPreviousStandardPage->GetSize() );
         pStandardPage->SetBorder( pPreviousStandardPage->GetLeftBorder(),

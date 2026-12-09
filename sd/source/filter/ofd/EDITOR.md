@@ -37,11 +37,26 @@
 
 `PrepareForSave()` 在写目标文件之前完成所有未转换页：
 
-1. 页数必须与导入的 OFD 页数一致，否则终止保存。
+1. 按**当前 Draw 页序**遍历（`PrepareForExport()`）：只物化仍存在于文档中的预览页；用户新增的页没有 OFD 内容，保持原样；被删除的页直接消失。页数不再要求与导入时一致。
 2. 逐页 `waitForPage()`（后台解析，前台用 `SfxProgress` + `Reschedule()` 驱动进度、保持响应），随后整页同步建模并提交。
-3. 最后写入 `LoongOffice OFD Navigation` 文档属性，并用稳定页标识解析跨页目标的锚点。
+3. 最后写入或更新 `LoongOffice OFD Navigation` 文档属性，并用稳定页标识解析跨页目标的锚点。
 
-保存被取消（GUI 下确认框回答「否」）、页码不符或任一页转换失败时返回 `false`：`Save`/`SaveAs` 置错误码并直接返回，目标文件保持原样，编辑会话与已完成的转换、用户编辑、撤销历史都保留，可再次保存重试。转换本身不产生撤销项，也不改变「已修改」状态。
+稳定的页身份是唯一的绑定：`OfdFastDocument::Impl` 按导入的 OFD 页索引保存 `SdrPage::GetUniqueID()`，之后每次定位都按该标识在当前文档里查找（`pageById()` / `pageOf()` / `stateOf()`），不再假设「OFD 第 k 页 = Draw 第 k 页」。因此增页、删页、移动页之后预览仍与自己的页面对应，整页提交也不会把内容写到占用了旧位置的另一页上；`GetPendingPageCount()`/`HasPendingPages()` 只统计仍存在的预览页，删掉的预览页不参与保存确认和进度。
+
+跨页链接与目录跳转：
+
+- 目标页仍存在时按页标识解析，锚点属于目标页对象，页移动后一起移动，`Bookmark`/`target` 仍然有效。
+- 目标页被删除时解析返回空：不再生成锚点（链接区域保留但不再带跳转；目录项保留标题但没有 `target`），因此不会误指到占用了旧位置的另一页。只有被重排时按名字仍能解析，跳转跟着原页走。已经转换过的源页在保存时也会被清理：`clearDanglingOfdLinks()` 在写文件前重新解析导入器写下的跨页动作，目标页不在时清空跳转（链接区域和对象本身保留），因此保存的 ODG 里不会留下指向已删除页的动作。
+- 清理只针对 OFD 导入器自己的动作：`OfdImportContext::ImportedLinkActions` 按对象记录导入时写入的 `ClickAction` 与 `Bookmark`，只有仍在文档里、且当前动作仍等于该记录的对象才会被清理。用户自建的书签、以及在导入对象上重新设置过的跳转都不会被清掉——`BOOKMARK` 动作本身、无法解析的目标名、对象名前缀都不能证明动作来自导入器。单页提交失败时这些记录随 `OfdPageCommit::rollback()` 一起撤销。
+- 模型里的跳转动作保存**裸名字**（`OFD destination N`）：`DrawDocShell::GotoBookmark()` 直接按页名/对象名解析，幻灯片放映也按名字比较，而 `SID_NAVIGATOR_OBJECT` 等派发器自己会补 `#` 组成跳转 URL。ODG 写出时由 `xmloff/source/draw/shapeexport.cxx` 把它变成**同文档片段**：`#` + URI 转义后的目标名（例如 `#OFD%20destination%201`，`tools/urlobj.hxx` 的 `INetURLObject::encode(..., PART_URIC, EncodeMechanism::All)`）。裸名字写进 `draw:a` 的 `xlink:href` 会被当成相对文档路径，重开后读成 DOCUMENT 动作，点击时走 `SID_OPENDOC` 去打开一个叫这个名字的文件（实测提示 “cannot be passed to an external application”），并不会跳页。
+- 重开后的点击路径：Draw 的形状链接由 `SdrView` 的 UrlField 命中交给 `FuSelection`，由它用 `SID_FILE_NAME` 执行 `SID_OPENDOC`；`SfxApplication` 对以 `#` 开头的文件名走 `JumpToMark()` → `SID_JUMPTOMARK` → 解码片段名 → `DrawDocShell::GotoBookmark()` 跳页。因此 ODG 只需保证片段形式，重开后不需要 OFD 会话参与。注意 `FuExecuteInteraction`（`OnClick` 动作）对 `GraphicDocShell` 直接返回，Draw 里真正可点的路径是形状超链接。
+- 保存是幂等的：`LoongOffice OFD Navigation` 已存在时改用 `setPropertyValue` 更新而不是再次 `addProperty`（否则第二次保存抛 `PropertyExistException`）；目录锚点按目标页复用（`Impl::NavigationAnchors`），第二次保存不叠加隐藏的 `OFD destination` 对象，也不重新编号。
+
+复制页的语义：复制预览页（`DuplicatePage`/`.uno:DuplicatePage`）产生的是普通 Draw 页——页标识（`SdrPage::GetUniqueID()`）是新的，预览对象仍指向原来的 OFD 页。它按需注册成独立的转换状态（`Impl::stateOf()`），因此保存/导出时会从同一 OFD 页各自转换，原页和复制页互不影响。导航身份只属于导入时的那一页：锚点写在 `Sources[index].TargetId` 对应的页上，跨页链接和目录目标也按该页标识解析，所以复制页不会抢占原页的导航/链接目标（已有锚点留在原页，跳转不会落到紧跟其后的复制页）。也因此，在同一会话里转换复制页会把它自己的 OFD 页链接再导入一次（目标页上会多一个指向同一页的锚点）；副本的内容按原页 OFD 内容生成，之后对副本的编辑就是普通 Draw 编辑，与原页无关。
+
+锚点不会被复制：`SdDrawDocument::DuplicatePage()`（页面面板/幻灯片排序器/`SID_DUPLICATE_PAGE`）和 `SdXImpressDocument::InsertSdPage(..., bDuplicate)`（`XDrawPageDuplicator`）在克隆标准页后调用 `sd::RemoveOfdDestinationAnchors()`，把副本继承来的 `OFD destination …` 对象删掉。书签按对象名在全文档里查找并取第一个匹配项（`SdDrawDocument::GetObj()`），所以如果副本带着同名锚点并且排在原页前面（或原页被删掉），已有的跨页链接就会跳到副本；删掉副本上的锚点后，链接目标只会落在导入时那一页上。
+
+保存被取消（GUI 下确认框回答「否」）或任一页转换失败时返回 `false`：目标文件保持原样，编辑会话与已完成的转换、用户编辑、撤销历史都保留，可再次保存重试。单页失败仍按上面的提交事务回滚到预览（`ofd-edit-rollback`），下一次保存或该页请求即重试；已全部转换的会话再次保存只重写导航属性，不重新转换任何页。转换本身不产生撤销项，也不改变「已修改」状态。
 
 注意语义边界：屏障在写文件之前就把当前文档的页面物化为 Draw 对象。若之后 ODG 写出本身失败，目标文件不受影响，但本次会话已经是「全部转换完成」的状态——这是有意的取舍，避免写出半成品 ODG；需要严格事务语义时应改为先写临时文档模型。
 
@@ -49,7 +64,7 @@
 
 未转换页仍是单个 `OfdPageObject`：`sd::IsNativeOfdPage()` 允许该类页面上额外的 `OFD destination` 锚点（跨页链接写入目标页），因此阅读模式与仅转换了部分页面的会话仍走矢量 OFD 打印/PDF 导出路径。已转换页按普通 Draw 对象输出。
 
-导出 OFD（`draw_ofd_export`）时不再使用预览页：过滤器在 `getRendererCount()` 里带 `MaterializeDeferredPages = true`，`SdXImpressDocument` 据此调用 `OfdFastDocument::PrepareForExport()`，先逐页 `waitForPage()` + 整页建模，再分页导出，因此已修改页与未修改页都会按当前 Draw 内容完整输出。`PrepareForExport()` 与保存屏障 `PrepareForSave()` 共用同一段物化代码，区别只是不写 `LoongOffice OFD Navigation` 文档属性。物化失败时抛 `RuntimeException`，导出不生成目标文件。详见 `filter/source/ofd/README.md`。
+导出 OFD（`draw_ofd_export`）时不再使用预览页：过滤器在 `getRendererCount()` 里带 `MaterializeDeferredPages = true`，`SdXImpressDocument` 据此调用 `OfdFastDocument::PrepareForExport()`，先按当前页序逐页 `waitForPage()` + 整页建模，再分页导出，因此已修改页与未修改页都会按当前 Draw 内容完整输出。`PrepareForExport()` 与保存屏障 `PrepareForSave()` 共用同一段物化代码，区别只是不写 `LoongOffice OFD Navigation` 文档属性；两者都接受增删页和重排后的页数。物化失败时抛 `RuntimeException`，导出不生成目标文件。详见 `filter/source/ofd/README.md`。
 
 ## 线程与生命周期约束
 
@@ -71,6 +86,6 @@
 
 ## 本地测量入口
 
-- `make CppunitTest_sd_ofd_edit_test`：功能覆盖（当前页优先、重复请求合并、切页保留编辑、保存屏障、重开校验、转换中销毁文档、提交失败回滚与重试、裁剪形状保持阅读器可见区域）。裁剪回归样本 `sd/qa/unit/data/ofd/clip-shapes.ofd` 由 `validation/make-ofd-clip-sample.py` 生成（固定时间戳，可重复生成）。
+- `make CppunitTest_sd_ofd_edit_test`：功能覆盖（当前页优先、重复请求合并、切页保留编辑、保存屏障、重开校验、转换中销毁文档、提交失败回滚与重试、裁剪形状保持阅读器可见区域、全部转换后增删页与重排保存、部分转换时重排并删除预览页、复制预览页后的转换与导航身份、复制带锚点的目标页并验证重开后的跳转（`testDuplicatedTargetPageKeepsTheOriginalLinkTarget`）、删除目标页后清除失效跳转且保留用户书签（`testDeletedTargetPageDropsTheLinkAction`）、删除原页只留副本时同样清除（`testDeletedTargetPageWithACopyDropsTheLinkAction`）、用户在导入链接上重设跳转不被清理（`testRetargetedImportedLinkKeepsTheUserJump`）、带目录样本的首次另存与再次保存、页结构变化后的 OFD 导出）。裁剪回归样本 `sd/qa/unit/data/ofd/clip-shapes.ofd` 由 `validation/make-ofd-clip-sample.py` 生成（固定时间戳，可重复生成）。目录样本 `sd/qa/unit/data/ofd/deferred-edit-nav.ofd` 由 `validation/make-ofd-nav-sample.py` 从 `deferred-edit.ofd` 注入 `<ofd:Outlines>` 生成：四个条目（Cover/Chapter 1/Section 1.1/Appendix，深度 0/0/1/0，目标页 1/2/3/4），ABI 1 的 `ofd_visit_navigation` 能读出这四项，因此首次另存会写入导航属性，第二次保存会命中「属性已存在」的路径。
 - `LO_OFD_PERF_FILE=/path/x.ofd LO_OFD_PERF_PAGE=9 SAL_LOG="+INFO.sd.ofd" make CppunitTest_sd_ofd_edit_test CPPUNIT_TEST_NAME=testConversionTiming`：打印 `ofd timing:` 并输出 `ofd-edit-parse`/`ofd-edit-batch`/`ofd-edit-ready` 计时。
 - `validation/` 下的脚本：同步/异步 ODG 等价比较、整文件耗时对比、驱动原生 UI 的 UNO 验收脚本，以及 `make-ofd-link-sample.py`（在四页样本上注入 `Goto/Dest` 链接，`links` 为跨页、`self` 为自引用；`attachment` 变体尚未跑通，见下）和 `make-ofd-clip-sample.py`（生成 `clip-shapes.ofd`：只有 `<Clips>` 的路径、矩形/非矩形裁剪、带 CTM 的矩形与非矩形裁剪、完全裁掉的对象）。

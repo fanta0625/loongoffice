@@ -47,14 +47,22 @@ public:
     void RequestCurrentPage(SdrView&, const Link<bool, void>& = {});
     EditState GetEditState(const SdrView&) const;
     void ForgetView(const SdrView&);
-    // Converts every remaining page before an ODG destination is written.
+    // Converts every remaining preview page before an ODG destination is written
+    // and then stores the source outline. Pages the user added are kept as they
+    // are, deleted pages are not converted and the current page order is
+    // preserved. Calling it again after the document was edited stores the same
+    // document again: the outline property is updated, not added twice.
     bool PrepareForSave();
-    // Converts every remaining page without writing document properties; used
-    // before the document is exported to another format.
+    // Converts every remaining preview page without writing document properties;
+    // used before the document is exported to another format. Page structure
+    // changes are allowed here too: only previews of pages that still exist are
+    // converted.
     bool PrepareForExport();
-    // True while at least one page still shows the reader preview.
+    // True while at least one page of the document still shows the reader
+    // preview. Previews of pages the user deleted do not count.
     bool HasPendingPages() const;
-    // Number of pages that still show the reader preview.
+    // Number of pages of the current document that still show the reader
+    // preview.
     sal_uInt16 GetPendingPageCount() const;
     // Testing hook: the next conversion of this page fails after the objects and
     // metadata were swapped in, so the rollback path can be verified.

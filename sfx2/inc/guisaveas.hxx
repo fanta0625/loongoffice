@@ -50,6 +50,9 @@ class ModelData_Impl;
 
 namespace sfx2 {
     bool UseODFWholesomeEncryption(SvtSaveOptions::ODFSaneDefaultVersion const nODFVersion);
+    // True when the document type has an OFD export filter, which is what the
+    // "Export as OFD" command exports with.
+    bool HasOfdExportFilter(std::u16string_view rDocumentService);
 } // namespace sfx2
 
 class SfxStoringHelper

@@ -107,6 +107,7 @@
 #include <tools/debug.hxx>
 #include <tools/globname.hxx>
 #include <tools/helpers.hxx>
+#include <tools/urlobj.hxx>
 #include <comphelper/diagnose_ex.hxx>
 #include <vcl/graph.hxx>
 
@@ -651,6 +652,26 @@ void XMLShapeExport::exportShape(const uno::Reference< drawing::XShape >& xShape
 
                 if( !sURL.isEmpty() )
                 {
+                    if( eAction == presentation::ClickAction_BOOKMARK )
+                    {
+                        // A bookmark jumps inside this document. The property
+                        // holds the bare target name, which Draw resolves
+                        // directly (DrawDocShell::GotoBookmark) and which the
+                        // slideshow compares with page names. Written as it is
+                        // the href becomes a relative document reference, so the
+                        // file is read back as a document action and the click
+                        // tries to open a file of that name. Store the same
+                        // document fragment the dispatcher builds for an
+                        // internal jump (SID_NAVIGATOR_OBJECT prefixes '#', the
+                        // jump mark is URI decoded again), escaping the name of
+                        // pages and objects that contain spaces or reserved
+                        // characters.
+                        sURL = u"#"_ustr
+                               + INetURLObject::encode(
+                                   sURL.startsWith("#") ? sURL.copy(1) : sURL,
+                                   INetURLObject::PART_URIC,
+                                   INetURLObject::EncodeMechanism::All);
+                    }
                     mrExport.AddAttribute( XML_NAMESPACE_XLINK, XML_HREF, sURL );
                     mrExport.AddAttribute( XML_NAMESPACE_XLINK, XML_TYPE, XML_SIMPLE );
                     mrExport.AddAttribute( XML_NAMESPACE_XLINK, XML_SHOW, XML_EMBED );

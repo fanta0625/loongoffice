@@ -163,6 +163,8 @@ class SvxZoomItem;
 #define SID_DIRECTEXPORTDOCASPDF            (SID_SFX_START + 1674)
 #define SID_EXPORTDOCASEPUB                 (SID_SFX_START + 1677)
 #define SID_DIRECTEXPORTDOCASEPUB           (SID_SFX_START + 1678)
+// Export through the save dialog with the OFD filter of the document type.
+#define SID_EXPORTDOCASOFD                  (SID_SFX_START + 1754)
 #define SID_REDACTDOC                       (SID_SFX_START + 1732)
 #define SID_AUTOREDACTDOC                   (SID_SFX_START + 1736)
 #define SID_UPDATEDOCMODE                   TypedWhichId<SfxUInt16Item>(SID_SFX_START + 1668)

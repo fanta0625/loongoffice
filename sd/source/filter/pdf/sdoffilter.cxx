@@ -589,31 +589,71 @@ public:
 
     rtl::Reference<SdrObject> CloneSdrObject(SdrModel& model) const override
     {
+        // A duplicated page keeps its own page identity and gets its own preview
+        // object that still names the OFD source page, so the deferred editor can
+        // convert the copy from the same page as the original.
         return new OfdPageObject(model, *this);
     }
-};
-}
 
-bool sd::IsNativeOfdPage(const SdrPage& page)
+    int OfdIndex() const { return mIndex; }
+    const void* Source() const { return mSource.get(); }
+};
+
+// The single reader preview object of a page, or nullptr when the page holds
+// Draw content. Destination anchors of cross-page links live on the target page
+// and must not turn an untouched reader page into a native Draw composite:
+// printing and export keep using the vector OFD page for those pages.
+const OfdPageObject* findOfdPreview(const SdrPage& page)
 {
-    // Destination anchors of cross-page links live on the target page and must
-    // not turn an untouched reader page into a native Draw composite: printing
-    // and export keep using the vector OFD page for those pages.
-    const SdrObject* preview = nullptr;
+    const OfdPageObject* preview = nullptr;
     for (sal_uInt32 i = 0; i < page.GetObjCount(); ++i)
     {
         const SdrObject* object = page.GetObj(i);
-        if (dynamic_cast<const OfdPageObject*>(object))
+        if (const auto* candidate = dynamic_cast<const OfdPageObject*>(object))
         {
             if (preview)
-                return false;
-            preview = object;
+                return nullptr;
+            preview = candidate;
             continue;
         }
         if (!object->GetName().startsWith("OFD destination "))
-            return false;
+            return nullptr;
     }
-    return preview != nullptr;
+    return preview;
+}
+}
+
+bool sd::IsNativeOfdPage(const SdrPage& page) { return findOfdPreview(page) != nullptr; }
+
+sd::OfdPagePreview sd::GetOfdPagePreview(SdrPage& page)
+{
+    OfdPageObject* preview = const_cast<OfdPageObject*>(findOfdPreview(page));
+    if (!preview)
+        return {};
+    return { preview, preview->OfdIndex(), preview->Source() };
+}
+
+void sd::RemoveOfdDestinationAnchors(SdrPage& page)
+{
+    // Destination anchors are written into the target page by the conversion of
+    // a linking page. Cloning a page clones them too, and a bookmark is resolved
+    // by object name over the whole document (SdDrawDocument::GetObj takes the
+    // first match), so a copy that comes before the original would catch the
+    // jumps of the original. The copy gets a new page identity, so it must not
+    // carry the anchors of the page it was made from.
+    std::vector<rtl::Reference<SdrObject>> anchors;
+    for (sal_uInt32 index = 0; index < page.GetObjCount(); ++index)
+    {
+        SdrObject* object = page.GetObj(index);
+        if (object->GetName().startsWith("OFD destination "))
+            anchors.push_back(object);
+    }
+    for (auto& anchor : anchors)
+    {
+        SAL_INFO("sd.ofd", "ofd-anchor-drop page=" << (page.GetPageNum() + 1) / 2 << " name="
+                                                  << anchor->GetName());
+        page.NbcRemoveObject(anchor->GetOrdNum());
+    }
 }
 
 Graphic sd::CreateOfdPrintGraphic(const SdrPage& page, sal_Int32 fallbackDpiX,

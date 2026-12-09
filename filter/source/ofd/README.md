@@ -39,7 +39,14 @@ soffice --headless --convert-to 'ofd:impress_ofd_export' --outdir out doc.odp
 soffice --headless --convert-to 'ofd:calc_ofd_export'    --outdir out doc.ods
 ```
 
-GUI：对应模块的「文件 → 导出」列表里出现上面 UIName 的条目。`validation/check-export-filters.py` 会把 `DrawingDocument` 的导出过滤器打印出来用于核对；Writer 与 Impress 的同一列表由 `validation/ofd-uno-acceptance.py` 打印，Calc 的由 `validation/calc-ofd-acceptance.py` 打印（`FilterFactory` 的 `EXPORT` 项即导出对话框的数据来源）。
+GUI 有两个入口，都走上面同一个过滤器：
+
+- 「文件 → 导出」（`.uno:ExportTo`）：列表里出现上面 UIName 的条目，用户可再选别的格式。
+- 「文件 → 导出为 → 导出为 OFD…」（`.uno:ExportToOFD`，Windows/Linux 菜单位置在 PDF 项之后）：不再询问格式，保存对话框直接预选 OFD（`.ofd` 扩展名、自动补扩展名、覆盖确认、取消都沿用现有对话框），命令按当前文档服务选过滤器：Writer→`writer_ofd_export`、Calc→`calc_ofd_export`、Impress→`impress_ofd_export`、Draw→`draw_ofd_export`。
+
+`.uno:ExportToOFD` 的接线：`SfxVoidItem ExportToOFD SID_EXPORTDOCASOFD`（`sfx2/sdi/sfx.sdi`）、`SfxObjectShell` 槽（`sfx2/sdi/docslots.sdi`）、`SfxObjectShell::ExecFile_Impl`/`GetState_Impl`，以及保存对话框一侧的 `OFDEXPORT_REQUESTED` 模式（`sfx2/source/doc/guisaveas.cxx`：按 `Type=ofd_NativeReading` + 当前 `DocumentService` 选过滤器，`FILESAVE_AUTOEXTENSION` + `ofd` 扩展名）。`GetState_Impl` 用 `sfx2::HasOfdExportFilter()` 判断该文档类型是否有 OFD 导出过滤器，没有（例如 Writer/Web 文档）时命令不可用。标签在 `officecfg/.../UI/GenericCommands.xcu`：英文 `Export as ~OFD...`、中文 `导出为 OFD…`。
+
+`validation/check-export-filters.py` 会把 `DrawingDocument` 的导出过滤器打印出来用于核对；Writer 与 Impress 的同一列表由 `validation/ofd-uno-acceptance.py` 打印，Calc 的由 `validation/calc-ofd-acceptance.py` 打印（`FilterFactory` 的 `EXPORT` 项即导出对话框的数据来源）。
 
 ## 分页与绘制操作
 
@@ -176,7 +183,7 @@ Doc_0/Res/image_N.png
 
 ## 按需编辑会话（OFD 阅读模式）的导出
 
-阅读会话的页面仍是 `OfdPageObject` 预览。导出过滤器在 `getRendererCount()` 里带 `MaterializeDeferredPages = true`，`SdXImpressDocument::getRendererCount/getRenderer` 收到后调用 `OfdFastDocument::PrepareForExport()`：逐页完成转换（GUI 下带进度条并保持响应），不做 ODG 的导航属性写入。因此导出结果中，已修改页用当前 Draw 内容，其余页完整输出；失败时抛 `RuntimeException`，导出不产生目标文件。
+阅读会话的页面仍是 `OfdPageObject` 预览。导出过滤器在 `getRendererCount()` 里带 `MaterializeDeferredPages = true`，`SdXImpressDocument::getRendererCount/getRenderer` 收到后调用 `OfdFastDocument::PrepareForExport()`：按当前 Draw 页序逐页完成转换（GUI 下带进度条并保持响应），不做 ODG 的导航属性写入。增删页和重排不会阻止导出：用户新增的页按原样输出，被删除的页不再出现，只有仍存在的预览页被物化。因此导出结果中，已修改页用当前 Draw 内容，其余页完整输出；失败时抛 `RuntimeException`，导出不产生目标文件。
 
 ## 已知限制
 

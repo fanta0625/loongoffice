@@ -1769,6 +1769,21 @@ struct OfdImportContext
     std::map<std::pair<tools::Long, tools::Long>, MasterPages> Masters;
     // Optional stable page-identity resolver for cross-page destinations.
     std::function<SdPage*(int)> ResolveTarget;
+    // Cross page click actions written by the importer, keyed by the object that
+    // carries them, together with the exact action and bookmark the import set.
+    // The bookmark property alone cannot tell an imported link from one the user
+    // created, so only an object listed here whose current action still equals
+    // the recorded one may be repaired when its target page is deleted.
+    struct ImportedLinkAction
+    {
+        // Keeping the object alive after the user deleted it means its
+        // address cannot be reused by a new object, which the save barrier
+        // would then take for the imported link.
+        rtl::Reference<SdrObject> Object;
+        css::presentation::ClickAction Action;
+        OUString Bookmark;
+    };
+    std::map<const SdrObject*, ImportedLinkAction> ImportedLinkActions;
 
     OfdImportContext(SdDrawDocument& document, SfxMedium& medium)
         : Document(document)
@@ -1835,13 +1850,14 @@ bool applyOfdPageLayout(OfdImportContext& context, size_t index, SdPage& page, c
 }
 
 // Applies link targets and annotations of one OFD page to its Draw page.
-// Creates destination anchors for cross-page links. The target page only needs
-// to exist; it does not have to be converted yet, so the caller resolves it by
-// stable page identity.
+// The target page is resolved by stable page identity, so a link stays valid
+// while its target page still exists, even when it is still a reader preview or
+// when pages were moved around it.
 OUString makeOfdDestination(SdDrawDocument& document, const OfdPageMetadata::Link& link,
                             size_t& destinationCount, bool stableAnchor,
                             const std::function<SdPage*(int)>& resolveTarget,
-                            struct OfdPageCommit* commit);
+                            struct OfdPageCommit* commit,
+                            std::map<int, rtl::Reference<SdrObject>>* reusableAnchors);
 
 // Records every mutation of a page commit. A failed conversion must leave the
 // page exactly as it was: the reader preview stays visible, no half imported
@@ -1888,10 +1904,15 @@ struct OfdPageCommit
         rtl::Reference<SdrObject> Object;
         bool Bookmark;
         OUString Url;
+        // True for a destination inside this document that the importer resolved
+        // to a page or object anchor. Only these actions are recorded as
+        // imported links and repaired when their target page disappears.
+        bool CrossPage;
     };
-    void addAction(rtl::Reference<SdrObject> object, bool bookmark, const OUString& url)
+    void addAction(rtl::Reference<SdrObject> object, bool bookmark, const OUString& url,
+                   bool crossPage)
     {
-        Actions.push_back({ std::move(object), bookmark, url });
+        Actions.push_back({ std::move(object), bookmark, url, crossPage });
     }
 
     bool applyActions()
@@ -1909,6 +1930,16 @@ struct OfdPageCommit
                                       ? css::presentation::ClickAction_BOOKMARK
                                       : css::presentation::ClickAction_DOCUMENT));
                 properties->setPropertyValue(u"Bookmark"_ustr, css::uno::Any(action.Url));
+                if (action.CrossPage)
+                {
+                    // The link is the importer's own only as long as the action
+                    // keeps the value written here. The record also gives the
+                    // save barrier the object identity it needs, which a
+                    // bookmark name or an object name prefix cannot provide.
+                    RecordedActions.push_back(action.Object.get());
+                    Context.ImportedLinkActions[action.Object.get()]
+                        = { action.Object, css::presentation::ClickAction_BOOKMARK, action.Url };
+                }
             }
             catch (const css::uno::Exception& error)
             {
@@ -1981,6 +2012,9 @@ struct OfdPageCommit
     std::vector<std::pair<OUString, css::uno::Any>> Properties;
     std::vector<OUString> AddedProperties;
     std::vector<ClickAction> Actions;
+    // Objects whose imported link action this commit recorded, so a rollback can
+    // hand the document back without claiming them for the save barrier.
+    std::vector<const SdrObject*> RecordedActions;
     // Metadata bookkeeping to restore on rollback.
     std::map<OUString, OUString> ActionResourceNames;
     size_t ActionCount = 0;
@@ -1995,6 +2029,11 @@ void OfdPageCommit::rollback()
     Context.ActionResourceNames = ActionResourceNames;
     Context.ActionCount = ActionCount;
     Context.DestinationCount = DestinationCount;
+    // Imported link records are bookkeeping as well: the objects they name keep
+    // their previous action after the rollback below.
+    for (const SdrObject* object : RecordedActions)
+        Context.ImportedLinkActions.erase(object);
+    RecordedActions.clear();
     // Undo the document properties next: they are the only change outside the
     // pages and they are cheap to remove.
     if (!AddedProperties.empty() && Document.GetDocSh())
@@ -2057,6 +2096,12 @@ bool prepareOfdPageMetadata(OfdImportContext& context, OfdPageMetadata& metadata
     SdDrawDocument& document = context.Document;
     if (!document.GetDocSh())
         return false;
+    // The bookmark property of a click action holds the plain page or object
+    // name: DrawDocShell::GotoBookmark() resolves it directly and the slideshow
+    // compares it with page names, while the dispatcher adds the '#' when it
+    // builds the jump URL. The ODG writer turns this name into a same document
+    // fragment (xmloff draw:a), so the model keeps the bare name and the stored
+    // link still jumps after the document was opened again.
     for (auto& link : metadata.Links)
     {
         OUString url = link.Uri;
@@ -2080,19 +2125,19 @@ bool prepareOfdPageMetadata(OfdImportContext& context, OfdPageMetadata& metadata
                                         + OUString::number(action.Repeat ? 1 : 0) + u"\n"
                                         + resource->second;
             commit.addProperty(u"LoongOffice "_ustr + name, css::uno::Any(descriptor));
-            url = u"#" + name;
+            url = name;
         }
         else if (link.Target >= 0)
         {
             url = makeOfdDestination(document, link, context.DestinationCount, false,
-                                     context.ResolveTarget, &commit);
+                                     context.ResolveTarget, &commit, nullptr);
             if (url.isEmpty())
                 continue;
-            url = u"#" + url;
         }
         if (!link.Object || url.isEmpty())
             continue;
-        commit.addAction(link.Object, link.Target >= 0 || link.EmbeddedAction, url);
+        commit.addAction(link.Object, link.Target >= 0 || link.EmbeddedAction, url,
+                         link.Target >= 0);
     }
     return true;
 }
@@ -2217,7 +2262,8 @@ int32_t collectOfdNavigation(void* target, const OfdDrawObject* item)
 OUString makeOfdDestination(SdDrawDocument& document, const OfdPageMetadata::Link& link,
                             size_t& destinationCount, bool stableAnchor,
                             const std::function<SdPage*(int)>& resolveTarget,
-                            OfdPageCommit* commit)
+                            OfdPageCommit* commit,
+                            std::map<int, rtl::Reference<SdrObject>>* reusableAnchors)
 {
     // Link targets are resolved by stable page identity: the target page may
     // still show the reader preview while the source page is converted.
@@ -2225,6 +2271,17 @@ OUString makeOfdDestination(SdDrawDocument& document, const OfdPageMetadata::Lin
                                  : document.GetSdPage(link.Target, PageKind::Standard);
     if (!target)
         return {};
+    // A repeated navigation save must not add a second anchor for the same
+    // outline target. The anchor of the previous save is reused while it still
+    // lives on that page; a deleted or moved page invalidates it, so a bookmark
+    // can never end up on a page that merely took over the old position.
+    if (reusableAnchors)
+    {
+        const auto found = reusableAnchors->find(link.Target);
+        if (found != reusableAnchors->end() && found->second.is()
+            && found->second->getSdrPageFromSdrObject() == target)
+            return found->second->GetName();
+    }
     OUString url = target->GetName();
     OUString title;
     switch (link.DestinationType)
@@ -2263,14 +2320,101 @@ OUString makeOfdDestination(SdDrawDocument& document, const OfdPageMetadata::Lin
         target->NbcInsertObject(anchor.get());
         if (commit)
             commit->noteAnchor(*target, *anchor);
+        if (reusableAnchors)
+            (*reusableAnchors)[link.Target] = anchor.get();
         url = anchor->GetName();
     }
     return url;
 }
 
+// A page that is deleted takes its destination anchors with it, but the pages
+// that link to it keep the ClickAction and Bookmark that were written when they
+// were converted. Every imported cross page link is resolved again before the
+// document is written: one whose target page is gone loses only the action, the
+// link area itself stays, so a saved link cannot jump to whichever page took
+// over the position of the deleted target. A target that was only moved still
+// resolves by name, so its jump follows the original page.
+//
+// The repair is limited to what the OFD importer wrote. OfdImportContext keeps
+// the object and the exact action of every imported cross page link, and only an
+// object whose current action still equals that record is touched. A bookmark
+// the user created, or one the user re-set on an imported link area, therefore
+// survives even though its target name does not resolve either; neither a
+// BOOKMARK action alone nor an unresolvable name nor an object name prefix can
+// prove where the action came from.
+bool clearDanglingOfdLinks(OfdImportContext& context)
+{
+    SdDrawDocument& document = context.Document;
+    bool repaired = false;
+    const sal_uInt16 pageCount = document.GetSdPageCount(PageKind::Standard);
+    for (sal_uInt16 pageIndex = 0; pageIndex < pageCount; ++pageIndex)
+    {
+        SdPage* page = document.GetSdPage(pageIndex, PageKind::Standard);
+        if (!page)
+            continue;
+        for (sal_uInt32 objectIndex = 0; objectIndex < page->GetObjCount(); ++objectIndex)
+        {
+            SdrObject* object = page->GetObj(objectIndex);
+            if (!object)
+                continue;
+            const auto imported = context.ImportedLinkActions.find(object);
+            if (imported == context.ImportedLinkActions.end())
+                continue;
+            css::uno::Reference<css::beans::XPropertySet> properties(
+                object->getUnoShape(), css::uno::UNO_QUERY);
+            if (!properties.is())
+                continue;
+            try
+            {
+                // An action the user changed is no longer the imported one, no
+                // matter whether its target resolves.
+                css::presentation::ClickAction action = css::presentation::ClickAction_NONE;
+                if (!(properties->getPropertyValue(u"OnClick"_ustr) >>= action)
+                    || action != imported->second.Action)
+                    continue;
+                OUString bookmark;
+                if (!(properties->getPropertyValue(u"Bookmark"_ustr) >>= bookmark)
+                    || bookmark != imported->second.Bookmark)
+                    continue;
+                // The same order the jump uses: a page name first, then an object
+                // name. A page name may carry a leading '#'.
+                const OUString name = bookmark.startsWith("#") ? bookmark.copy(1) : bookmark;
+                bool resolvable = false;
+                for (sal_uInt16 index = 0; index < pageCount && !resolvable; ++index)
+                {
+                    const SdPage* pageNamed = document.GetSdPage(index, PageKind::Standard);
+                    resolvable = pageNamed && pageNamed->GetName() == name;
+                }
+                if (!resolvable)
+                    resolvable = document.GetObj(name) != nullptr;
+                if (resolvable)
+                    continue;
+                // Clearing the bookmark first, then the action, is what the action
+                // dialog does when the user removes a link.
+                properties->setPropertyValue(u"Bookmark"_ustr, css::uno::Any(OUString()));
+                properties->setPropertyValue(
+                    u"OnClick"_ustr, css::uno::Any(css::presentation::ClickAction_NONE));
+                repaired = true;
+                SAL_INFO("sd.ofd", "ofd-link-repair page="
+                                        << pageIndex + 1 << " bookmark=" << bookmark);
+            }
+            catch (const css::uno::Exception& error)
+            {
+                SAL_WARN("sd.ofd", "OFD link repair failed: " << error.Message);
+            }
+        }
+    }
+    return repaired;
+}
+
+// Writes the outline of the source OFD as a user defined document property. A
+// session may be stored more than once, so the write has to be repeatable: the
+// property is updated when it already exists instead of being added again, and
+// `reusableAnchors` keeps the destination anchors stable across saves.
 void saveOfdNavigation(SdDrawDocument& document, const std::vector<OfdNavigationEntry>& entries,
                        size_t& destinationCount,
-                       const std::function<SdPage*(int)>& resolveTarget)
+                       const std::function<SdPage*(int)>& resolveTarget,
+                       std::map<int, rtl::Reference<SdrObject>>* reusableAnchors)
 {
     if (entries.empty() || !document.GetDocSh())
         return;
@@ -2283,16 +2427,27 @@ void saveOfdNavigation(SdDrawDocument& document, const std::vector<OfdNavigation
             json.put("title", entry.Title);
             json.put("depth", entry.Depth);
             json.put("bookmark", entry.Bookmark);
+            // A target whose page was deleted yields no anchor. The entry keeps
+            // its title but gets no bookmark, so the navigator cannot jump to
+            // whichever page moved into the deleted page's position.
             if (entry.Link.Target >= 0)
                 json.put("target", makeOfdDestination(document, entry.Link, destinationCount, true,
-                                                      resolveTarget, nullptr));
+                                                      resolveTarget, nullptr, reusableAnchors));
             else if (!entry.Link.Uri.isEmpty())
                 json.put("uri", entry.Link.Uri);
         }
     }
-    auto properties = document.GetDocSh()->getDocProperties()->getUserDefinedProperties();
-    properties->addProperty(sd::OFD_NAVIGATION_PROPERTY, css::beans::PropertyAttribute::REMOVABLE,
-        css::uno::Any(OStringToOUString(json.finishAndGetAsOString(), RTL_TEXTENCODING_UTF8)));
+    const css::uno::Any value(
+        OStringToOUString(json.finishAndGetAsOString(), RTL_TEXTENCODING_UTF8));
+    auto container = document.GetDocSh()->getDocProperties()->getUserDefinedProperties();
+    css::uno::Reference<css::beans::XPropertySet> properties(container, css::uno::UNO_QUERY);
+    if (!properties.is())
+        return;
+    if (properties->getPropertySetInfo()->hasPropertyByName(sd::OFD_NAVIGATION_PROPERTY))
+        properties->setPropertyValue(sd::OFD_NAVIGATION_PROPERTY, value);
+    else
+        container->addProperty(sd::OFD_NAVIGATION_PROPERTY,
+                               css::beans::PropertyAttribute::REMOVABLE, value);
 }
 
 }
@@ -2357,7 +2512,10 @@ bool sd::ImportOfdForEditing(SfxMedium& medium, SdDrawDocument& document)
                                 metadata[index], nullptr, {}))
             return false;
     }
-    saveOfdNavigation(document, navigation, context.DestinationCount, context.ResolveTarget);
+    // A full import starts from an empty document, so there is nothing to
+    // reuse: every outline anchor is created by this import.
+    saveOfdNavigation(document, navigation, context.DestinationCount, context.ResolveTarget,
+                      nullptr);
     return true;
 }
 namespace
@@ -2397,10 +2555,21 @@ namespace sd
 
 struct OfdFastDocument::Impl
 {
-    struct Page
+    // One page of the OFD reader source. The Draw page that was imported for it
+    // keeps the link target identity, so a duplicate of that page converts from
+    // the same source page without inheriting cross page link targets.
+    struct Source
     {
-        sal_uInt64 Id = 0;
         Size PageSize;
+        sal_uInt64 TargetId = 0;
+    };
+    // The deferred conversion state of one Draw page, keyed by its stable page
+    // identity. A page that is duplicated from an unconverted page is registered
+    // on first use: it shares the OFD source page of the original and converts
+    // on its own.
+    struct PageState
+    {
+        int Index = -1;
         rtl::Reference<SdrObject> Preview;
         bool Prepared = false;
         bool Failed = false;
@@ -2415,8 +2584,11 @@ struct OfdFastDocument::Impl
     };
     struct Build
     {
+        // The OFD source page provides the content, the stable Draw page identity
+        // decides which page is written. Keeping both apart lets the original
+        // page and a duplicate of it convert independently.
         int Index = -1;
-        sal_uInt64 Id = 0;
+        sal_uInt64 PageId = 0;
         std::shared_ptr<OfdPageData> Data;
         std::unique_ptr<OfdPageMetadata> Metadata;
         // The builder references the staged page and the metadata, so both must
@@ -2439,13 +2611,23 @@ struct OfdFastDocument::Impl
     SdDrawDocument& Doc;
     SfxMedium& Medium;
     OUString Path;
-    std::vector<Page> Pages;
+    std::vector<Source> Sources;
+    // Deferred state per Draw page, keyed by SdrPage::GetUniqueID().
+    std::map<sal_uInt64, PageState> Pages;
+    // Identity of the reader source whose previews this session converts.
+    const void* SourceId = nullptr;
     OfdImportContext Context;
     bool LayoutReady = false;
     bool EditMode = false;
+    // Parse priority of the OFD page whose data the worker should look at first.
     std::atomic<int> Focus{ -1 };
+    // Draw page of the last explicit request, the target of the next build.
+    sal_uInt64 FocusPage = 0;
     std::map<SdrView*, Gate> Gates;
     std::unique_ptr<Build> Current;
+    // Outline destination anchors per OFD page index, so a second save reuses
+    // the anchors of the first one instead of stacking hidden objects.
+    std::map<int, rtl::Reference<SdrObject>> NavigationAnchors;
     Timer Batch{ "OFD page conversion" };
 
     // Background parsing. The OFD handle belongs to the worker thread.
@@ -2471,20 +2653,30 @@ struct OfdFastDocument::Impl
         , Context(document, medium)
     {
         const sal_uInt16 count = Doc.GetSdPageCount(PageKind::Standard);
-        Pages.reserve(count);
+        Sources.reserve(count);
         for (sal_uInt16 i = 0; i < count; ++i)
         {
-            const auto* page = Doc.GetSdPage(i, PageKind::Standard);
-            Page entry;
-            if (page)
-            {
-                entry.Id = page->GetUniqueID();
-                entry.PageSize = page->GetSize();
-                if (page->GetObjCount() == 1 && IsNativeOfdPage(*page))
-                    entry.Preview = page->GetObj(0);
-                entry.Prepared = !entry.Preview.is();
-            }
-            Pages.push_back(std::move(entry));
+            auto* page = Doc.GetSdPage(i, PageKind::Standard);
+            if (!page)
+                continue;
+            Sources.push_back({ page->GetSize(), page->GetUniqueID() });
+            // Every preview of one import shares the source identity, which is
+            // how a duplicated page is recognised later.
+            if (!SourceId)
+                SourceId = sd::GetOfdPagePreview(*page).Source;
+        }
+        for (sal_uInt16 i = 0; i < count; ++i)
+        {
+            auto* page = Doc.GetSdPage(i, PageKind::Standard);
+            if (!page)
+                continue;
+            PageState state;
+            state.Index = int(i);
+            if (auto preview = previewOf(*page))
+                state.Preview = preview.Object;
+            else
+                state.Prepared = true;
+            Pages.emplace(page->GetUniqueID(), std::move(state));
         }
         Context.ResolveTarget = [this](int index) { return resolvePage(index); };
         Batch.SetTimeout(1);
@@ -2593,7 +2785,7 @@ struct OfdFastDocument::Impl
     {
         {
             std::scoped_lock lock(Mutex);
-            if (Stop || index < 0 || size_t(index) >= Pages.size())
+            if (Stop || index < 0 || size_t(index) >= Sources.size())
                 return;
             Focus = index;
             if (Parsed.count(index) || Running == index)
@@ -2639,15 +2831,14 @@ struct OfdFastDocument::Impl
         gate.Changed.Call(blocked);
     }
 
-    void setGate(int index, OfdFastDocument::EditState state)
+    void setGate(sal_uInt64 pageId, OfdFastDocument::EditState state)
     {
         for (auto& [view, gate] : Gates)
         {
             auto* pageView = view->GetSdrPageView();
             if (!pageView || pageView->GetPage()->IsMasterPage())
                 continue;
-            const int current = (int(pageView->GetPage()->GetPageNum()) - 1) / 2;
-            if (current == index)
+            if (pageView->GetPage()->GetUniqueID() == pageId)
                 updateGate(*view, state);
         }
     }
@@ -2656,32 +2847,34 @@ struct OfdFastDocument::Impl
     {
         if (!Current)
             return;
-        const int index = Current->Index;
+        const sal_uInt64 pageId = Current->PageId;
         Current.reset();
         Batch.Stop();
-        setGate(index, OfdFastDocument::EditState::Ready);
+        setGate(pageId, OfdFastDocument::EditState::Ready);
     }
 
     void failBuild()
     {
-        const int index = Current ? Current->Index : -1;
+        const sal_uInt64 pageId = Current ? Current->PageId : 0;
         Current.reset();
         Batch.Stop();
-        if (index >= 0)
+        if (pageId)
         {
-            Pages[index].Failed = true;
-            setGate(index, OfdFastDocument::EditState::Failed);
+            if (auto* state = findPage(pageId))
+                state->Failed = true;
+            setGate(pageId, OfdFastDocument::EditState::Failed);
         }
     }
 
-    void startBuild(int index, std::shared_ptr<OfdPageData> data, bool force, bool synchronous)
+    // Starts the conversion of one Draw page from its OFD source page.
+    void startBuild(sal_uInt64 pageId, int index, std::shared_ptr<OfdPageData> data, bool force,
+                    bool synchronous)
     {
-        auto* page = Doc.GetSdPage(index, PageKind::Standard);
-        if (!page || page->GetUniqueID() != Pages[index].Id)
+        if (!pageById(pageId) || index < 0 || size_t(index) >= Sources.size())
             return;
         auto build = std::make_unique<Build>();
         build->Index = index;
-        build->Id = Pages[index].Id;
+        build->PageId = pageId;
         build->Data = std::move(data);
         build->Metadata = std::make_unique<OfdPageMetadata>();
         build->Staged = new SdrPage(Doc);
@@ -2695,7 +2888,7 @@ struct OfdFastDocument::Impl
             failBuild();
             return;
         }
-        setGate(index, OfdFastDocument::EditState::Preparing);
+        setGate(pageId, OfdFastDocument::EditState::Preparing);
         const auto result = runBatch();
         if (result == BatchResult::More)
             Batch.Start();
@@ -2760,14 +2953,17 @@ struct OfdFastDocument::Impl
     bool commit(Build& build)
     {
         const auto commitStarted = OfdClock::now();
-        auto* page = Doc.GetSdPage(build.Index, PageKind::Standard);
-        if (!page || page->GetUniqueID() != build.Id)
+        auto* page = pageById(build.PageId);
+        if (!page)
         {
             SAL_WARN("sd.ofd", "OFD page conversion discarded, page " << build.Index + 1
                                                                     << " no longer exists");
             return false;
         }
-        auto& entry = Pages[build.Index];
+        auto* state = findPage(build.PageId);
+        if (!state)
+            return false;
+        auto& entry = *state;
         SdrObject* preview = entry.Preview.get();
         if (preview && preview->getSdrPageFromSdrObject() != page)
             preview = nullptr;
@@ -2784,13 +2980,23 @@ struct OfdFastDocument::Impl
         // document properties, so a retry starts from the same state.
         if (!LayoutReady)
         {
-            if (!Context.initLayout(Pages.front().PageSize))
+            // The first remaining page of the source document defines the
+            // default master page. If the user deleted it, the page being
+            // converted does.
+            Size layoutSize = Sources[build.Index].PageSize;
+            for (size_t index = 0; index < Sources.size(); ++index)
+                if (sourceInUse(int(index)))
+                {
+                    layoutSize = Sources[index].PageSize;
+                    break;
+                }
+            if (!Context.initLayout(layoutSize))
                 return false;
             LayoutReady = true;
         }
         const int faultPage = FailPage;
-        if (!applyOfdPageCommit(Context, build.Index, entry.PageSize, *page, *build.Staged,
-                                *build.Metadata, preview,
+        if (!applyOfdPageCommit(Context, build.Index, Sources[build.Index].PageSize, *page,
+                                *build.Staged, *build.Metadata, preview,
                                 [this, faultPage, index = build.Index] {
                                     if (faultPage != index)
                                         return false;
@@ -2845,11 +3051,12 @@ struct OfdFastDocument::Impl
         }
         if (!committed)
         {
-            Pages[build->Index].Failed = true;
-            setGate(build->Index, OfdFastDocument::EditState::Failed);
+            if (auto* state = findPage(build->PageId))
+                state->Failed = true;
+            setGate(build->PageId, OfdFastDocument::EditState::Failed);
             return false;
         }
-        setGate(build->Index, OfdFastDocument::EditState::Ready);
+        setGate(build->PageId, OfdFastDocument::EditState::Ready);
         return true;
     }
 
@@ -2857,22 +3064,21 @@ struct OfdFastDocument::Impl
     {
         if (!EditMode || !Doc.GetDocSh())
             return;
-        const int focus = Focus.load();
-        if (focus < 0 || size_t(focus) >= Pages.size())
+        const sal_uInt64 pageId = FocusPage;
+        auto* state = pageId ? findPage(pageId) : nullptr;
+        if (!state || state->Prepared || state->Failed)
             return;
-        auto& entry = Pages[focus];
-        if (entry.Prepared || entry.Failed)
-            return;
+        const int index = state->Index;
         if (Current)
         {
             // The data of the new current page is ready, so an older conversion
             // must not hold it back.
-            if (Current->Index == focus || !hasParsed(focus))
+            if (Current->PageId == pageId || !hasParsed(index))
                 return;
             cancelBuild();
         }
-        if (auto data = takeParsed(focus))
-            startBuild(focus, std::move(data), false, false);
+        if (auto data = takeParsed(index))
+            startBuild(pageId, index, std::move(data), false, false);
     }
 
     void setEditMode(bool enabled)
@@ -2884,6 +3090,7 @@ struct OfdFastDocument::Impl
             return;
         cancelBuild();
         Focus = -1;
+        FocusPage = 0;
         for (auto& [view, gate] : Gates)
             if (gate.State != OfdFastDocument::EditState::Ready)
                 updateGate(*view, OfdFastDocument::EditState::Ready);
@@ -2895,15 +3102,112 @@ struct OfdFastDocument::Impl
         Wake.notify_all();
     }
 
-    SdPage* resolvePage(int index) const
+    // The Draw page with this stable identity, or nullptr when it was deleted.
+    SdPage* pageById(sal_uInt64 id) const
     {
-        if (index < 0 || size_t(index) >= Pages.size())
-            return nullptr;
-        auto* page = Doc.GetSdPage(index, PageKind::Standard);
-        if (!page || page->GetUniqueID() != Pages[index].Id)
-            return nullptr;
-        return page;
+        const sal_uInt16 count = Doc.GetSdPageCount(PageKind::Standard);
+        for (sal_uInt16 position = 0; position < count; ++position)
+        {
+            auto* page = Doc.GetSdPage(position, PageKind::Standard);
+            if (page && page->GetUniqueID() == id)
+                return page;
+        }
+        return nullptr;
     }
+
+    // Every conversion is bound to one Draw page and the OFD page it came from;
+    // the page is found through its stable identity. Adding, deleting or moving
+    // pages therefore never re-binds a preview to a page that only took over the
+    // old position.
+    //
+    // A link or outline target resolves to the page imported for the OFD page,
+    // never to a duplicate: when the target page is deleted the target stays
+    // unresolved instead of jumping to a copy that shares the source page.
+    SdPage* pageOf(int index) const
+    {
+        if (index < 0 || size_t(index) >= Sources.size())
+            return nullptr;
+        return pageById(Sources[index].TargetId);
+    }
+
+    // A page that was duplicated from an unconverted page keeps its OFD source
+    // page in the preview object. Registering it here gives the copy its own
+    // conversion state, so both pages convert independently from that source.
+    PageState* stateOf(SdrPage& page)
+    {
+        const sal_uInt64 id = page.GetUniqueID();
+        auto found = Pages.find(id);
+        if (found != Pages.end())
+            return &found->second;
+        const auto preview = previewOf(page);
+        if (!preview)
+            return nullptr;
+        PageState state;
+        state.Index = preview.Index;
+        state.Preview = preview.Object;
+        auto inserted = Pages.emplace(id, std::move(state)).first;
+        SAL_INFO("sd.ofd", "ofd-edit-register ofd_page="
+                                << preview.Index + 1 << " draw_page="
+                                << (page.GetPageNum() + 1) / 2);
+        return &inserted->second;
+    }
+
+    // Reader preview located by previewOf(). The validity convention is
+    // Object != nullptr: when the object exists, Index is the OFD source page of
+    // the preview, otherwise Index is -1 and the value is empty.
+    struct PreviewRef
+    {
+        SdrObject* Object = nullptr;
+        int Index = -1;
+
+        explicit operator bool() const { return Object != nullptr; }
+    };
+
+    // Reader preview of this session's source. A preview pasted from another
+    // document has a different source identity and is not converted here.
+    PreviewRef previewOf(SdrPage& page) const
+    {
+        const auto preview = sd::GetOfdPagePreview(page);
+        if (!preview.Object || preview.Source != SourceId || preview.Index < 0
+            || size_t(preview.Index) >= Sources.size())
+            return {};
+        return { preview.Object, preview.Index };
+    }
+
+    PageState* findPage(sal_uInt64 id)
+    {
+        auto found = Pages.find(id);
+        return found == Pages.end() ? nullptr : &found->second;
+    }
+
+    // True while a page of the document still shows the content of this OFD
+    // source page, in its original page or in a duplicate of it.
+    bool sourceInUse(int index) const
+    {
+        for (const auto& [id, state] : Pages)
+            if (state.Index == index && pageById(id))
+                return true;
+        return false;
+    }
+
+    // Counts the pages of the current document that still show the reader
+    // preview, in their current Draw order. A duplicate of an unconverted page
+    // is registered while counting, so it is part of the save progress.
+    sal_uInt16 pendingPageCount()
+    {
+        sal_uInt16 pending = 0;
+        const sal_uInt16 count = Doc.GetSdPageCount(PageKind::Standard);
+        for (sal_uInt16 position = 0; position < count; ++position)
+        {
+            auto* page = Doc.GetSdPage(position, PageKind::Standard);
+            const auto* state = page ? stateOf(*page) : nullptr;
+            if (state && !state->Prepared)
+                ++pending;
+        }
+        return pending;
+    }
+
+    SdPage* resolvePage(int index) const { return pageOf(index); }
 
     std::shared_ptr<OfdPageData> waitForPage(int index, SfxProgress* progress)
     {
@@ -2931,9 +3235,9 @@ struct OfdFastDocument::Impl
         }
     }
 
-    bool buildPageNow(int index, std::shared_ptr<OfdPageData> data)
+    bool buildPageNow(sal_uInt64 pageId, int index, std::shared_ptr<OfdPageData> data)
     {
-        startBuild(index, std::move(data), true, true);
+        startBuild(pageId, index, std::move(data), true, true);
         while (Current)
         {
             if (Batch.IsActive())
@@ -2947,18 +3251,23 @@ struct OfdFastDocument::Impl
                     Batch.Start();
             }
         }
-        return Pages[index].Prepared;
+        const auto* state = findPage(pageId);
+        return state && state->Prepared;
     }
 
     bool saveNavigation()
     {
+        // Links written by earlier conversions are repaired before the document is
+        // written: a target page may have been deleted since then.
+        clearDanglingOfdLinks(Context);
         OfdEditSource source;
         if (!source.open(Path))
             return false;
         std::vector<OfdNavigationEntry> navigation;
         if (!source.visitNavigation(collectOfdNavigation, &navigation))
             return false;
-        saveOfdNavigation(Doc, navigation, Context.DestinationCount, Context.ResolveTarget);
+        saveOfdNavigation(Doc, navigation, Context.DestinationCount, Context.ResolveTarget,
+                          &NavigationAnchors);
         return true;
     }
 
@@ -3023,32 +3332,36 @@ void OfdFastDocument::RequestCurrentPage(SdrView& view, const Link<bool, void>& 
     if (changed.IsSet())
         impl.Gates[&view].Changed = changed;
     auto* pageView = view.GetSdrPageView();
-    if (!pageView || pageView->GetPage()->IsMasterPage())
+    if (!pageView || pageView->GetPage()->IsMasterPage() || !impl.EditMode)
     {
         impl.updateGate(view, EditState::Ready);
         return;
     }
     SdrPage* page = pageView->GetPage();
-    const int index = (int(page->GetPageNum()) - 1) / 2;
-    if (index < 0 || size_t(index) >= impl.Pages.size()
-        || impl.Pages[index].Id != page->GetUniqueID() || !impl.EditMode)
+    // The view reports a Draw page. The OFD source page is taken from the reader
+    // preview of that very page, so a page duplicated from an unconverted page
+    // converts on demand just like the original, and reordered pages keep their
+    // pending preview.
+    auto* state = impl.stateOf(*page);
+    if (!state)
     {
         impl.updateGate(view, EditState::Ready);
         return;
     }
-    impl.Focus = index;
-    auto& entry = impl.Pages[index];
-    if (entry.Prepared)
+    const sal_uInt64 pageId = page->GetUniqueID();
+    const int index = state->Index;
+    impl.FocusPage = pageId;
+    if (state->Prepared)
     {
         impl.updateGate(view, EditState::Ready);
         return;
     }
     // An explicit request for this page is the retry entry after a failure.
-    entry.Failed = false;
-    if (!entry.RequestPending)
+    state->Failed = false;
+    if (!state->RequestPending)
     {
-        entry.RequestPending = true;
-        entry.Requested = OfdClock::now();
+        state->RequestPending = true;
+        state->Requested = OfdClock::now();
         SAL_INFO("sd.ofd", "ofd-edit-request page=" << index + 1);
     }
     impl.updateGate(view, EditState::Preparing);
@@ -3089,30 +3402,38 @@ bool OfdFastDocument::PrepareForExport()
     if (!impl.Doc.GetDocSh())
         return false;
     impl.cancelBuild();
-    const sal_uInt16 count = impl.Doc.GetSdPageCount(PageKind::Standard);
-    // A different page count cannot be serialized as the imported OFD document.
-    if (count != impl.Pages.size())
-        return false;
-    if (!HasPendingPages())
+    // The document is written in its current Draw page order. A deleted OFD page
+    // is gone and a page the user added has no pending OFD content, so the page
+    // count no longer has to match the import; every preview page that still
+    // exists is converted here, including a duplicate of an unconverted page.
+    const sal_uInt16 pending = impl.pendingPageCount();
+    if (!pending)
         return true;
+    const sal_uInt16 count = impl.Doc.GetSdPageCount(PageKind::Standard);
     std::unique_ptr<SfxProgress> progress;
-    if (!Application::IsHeadlessModeEnabled() && count > 1)
+    if (!Application::IsHeadlessModeEnabled() && pending > 1)
         progress = std::make_unique<SfxProgress>(impl.Doc.GetDocSh(),
-                                                 SdResId(STR_OFD_EXPORT_PREPARING), count);
-    for (sal_uInt16 index = 0; index < count; ++index)
+                                                 SdResId(STR_OFD_EXPORT_PREPARING), pending);
+    sal_uInt16 converted = 0;
+    for (sal_uInt16 position = 0; position < count; ++position)
     {
-        if (!impl.Pages[index].Prepared)
+        auto* page = impl.Doc.GetSdPage(position, PageKind::Standard);
+        auto* state = page ? impl.stateOf(*page) : nullptr;
+        if (!state || state->Prepared)
+            continue;
+        const sal_uInt64 pageId = page->GetUniqueID();
+        const int index = state->Index;
+        auto data = impl.waitForPage(index, progress.get());
+        if (!data || !impl.buildPageNow(pageId, index, std::move(data)))
         {
-            auto data = impl.waitForPage(index, progress.get());
-            if (!data || !impl.buildPageNow(index, std::move(data)))
-            {
-                SAL_WARN("sd.ofd", "OFD page conversion for saving failed on page " << index + 1);
-                return false;
-            }
+            SAL_WARN("sd.ofd", "OFD page conversion for saving failed on page "
+                                    << position + 1 << " (OFD page " << index + 1 << ")");
+            return false;
         }
+        ++converted;
         if (progress)
         {
-            progress->SetState(index + 1);
+            progress->SetState(converted);
             SfxProgress::Reschedule();
         }
     }
@@ -3123,11 +3444,9 @@ bool OfdFastDocument::HasPendingPages() const { return GetPendingPageCount() != 
 
 sal_uInt16 OfdFastDocument::GetPendingPageCount() const
 {
-    sal_uInt16 pending = 0;
-    for (const auto& page : m_impl->Pages)
-        if (!page.Prepared)
-            ++pending;
-    return pending;
+    // A page the user deleted is not pending any more: its preview is dropped
+    // with the page and nothing has to be materialized for it.
+    return m_impl->pendingPageCount();
 }
 
 }

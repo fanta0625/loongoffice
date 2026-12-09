@@ -986,6 +986,7 @@ void SfxObjectShell::ExecFile_Impl(SfxRequest &rReq)
             [[fallthrough]];
         case SID_EXPORTDOCASEPUB:
         case SID_DIRECTEXPORTDOCASEPUB:
+        case SID_EXPORTDOCASOFD:
         case SID_EXPORTDOC:
         case SID_SAVEASDOC:
         case SID_SAVEASREMOTE:
@@ -1578,6 +1579,16 @@ void SfxObjectShell::GetState_Impl(SfxItemSet &rSet)
             case SID_SAVEASREMOTE:
             {
                 if (isExportLocked())
+                    rSet.DisableItem( nWhich );
+                break;
+            }
+
+            case SID_EXPORTDOCASOFD:
+            {
+                // The command is offered only where the save dialog has an OFD
+                // export filter of this document type to preselect.
+                if (isExportLocked()
+                    || !sfx2::HasOfdExportFilter(GetFactory().GetDocumentServiceName()))
                     rSet.DisableItem( nWhich );
                 break;
             }

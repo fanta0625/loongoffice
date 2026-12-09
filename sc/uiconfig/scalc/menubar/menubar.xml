@@ -50,6 +50,7 @@
       <menu:menuseparator/>
       <menu:menuitem menu:id=".uno:ExportTo"/>
       <menu:menuitem menu:id=".uno:ExportToPDF"/>
+      <menu:menuitem menu:id=".uno:ExportToOFD"/>
       <menu:menu menu:id=".uno:SendTo" menu:style="text">
         <menu:menupopup>
           <menu:menuitem menu:id=".uno:SendMail" menu:style="text"/>
