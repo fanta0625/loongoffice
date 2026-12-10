@@ -190,10 +190,10 @@ enforces the package checksum and byte-identical header before the offline
 build starts, so the compiled declarations and the installed libofd.so.0 always
 come from the same SDK. The build does not fetch or compile ofd-engine sources.
 
-Opt in to native reading for .ofd files by setting LOONGOFFICE_NATIVE_OFD=1 for
-an office process.
+A .ofd file always opens through the native reader: there is no opt-in
+environment variable or configure switch any more.
 
-    LOONGOFFICE_NATIVE_OFD=1 /opt/loongoffice/program/soffice sample.ofd
+    /opt/loongoffice/program/soffice sample.ofd
 
 Reading, editable import, on-demand page conversion and printing load the same
 libofd.so.0 through sd/inc/ofdsdk.hxx. The Linux PDF print backend uses the
