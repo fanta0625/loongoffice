@@ -15,6 +15,7 @@
 #include <com/sun/star/beans/PropertyValue.hpp>
 #include <com/sun/star/document/XDocumentProperties.hpp>
 #include <com/sun/star/document/XDocumentPropertiesSupplier.hpp>
+#include <com/sun/star/frame/XController.hpp>
 #include <com/sun/star/io/XOutputStream.hpp>
 #include <com/sun/star/view/XRenderable.hpp>
 
@@ -96,6 +97,48 @@ void setOptionValue(uno::Sequence<beans::PropertyValue>& rOptions, const OUStrin
             return;
         }
     }
+}
+
+/** Copies a print option of the caller into the render options.
+
+    Calc reads the print content, the page range, the even/odd choice and the
+    "one page per sheet" mode from the render options of XRenderable
+    (ScModelObj::FillRenderMarkData() and ScModelObj::getRendererCount()).  The
+    PDF export passes the two options its dialog offers (PageRange and
+    SinglePageSheets) and leaves the rest to the print dialog, which hands the
+    same values over as job options.
+
+    An option is only forwarded when the caller supplied it with the type the
+    module expects, so an export without these FilterData values renders
+    exactly like before and like the PDF export. */
+template <typename T>
+void forwardOption(const std::vector<beans::PropertyValue>& rArguments, std::u16string_view rName,
+                   std::vector<beans::PropertyValue>& rOptions)
+{
+    for (const auto& rValue : rArguments)
+    {
+        if (rValue.Name != rName)
+            continue;
+        T aValue{};
+        if (rValue.Value >>= aValue)
+        {
+            rOptions.push_back(comphelper::makePropertyValue(rValue.Name, aValue));
+            debugLog(u"ofd-export: forwarding option "_ustr + rValue.Name);
+        }
+        else
+        {
+            SAL_WARN("filter.ofd", "OFD export: ignoring " << rValue.Name
+                                                << " of an unexpected type");
+        }
+        return;
+    }
+}
+
+/** Whether the caller named an option (whatever its type and value). */
+bool hasArgument(const std::vector<beans::PropertyValue>& rArguments, std::u16string_view rName)
+{
+    return std::any_of(rArguments.begin(), rArguments.end(),
+                       [rName](const beans::PropertyValue& rValue) { return rValue.Name == rName; });
 }
 
 /// Product name of the export; it is not the author of the document.
@@ -439,6 +482,40 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
         // exporter also uses it to select the pages of the output.
         comphelper::makePropertyValue(u"ExportHiddenSlides"_ustr, bExportHiddenSlides),
     };
+    // Print options of a spreadsheet: "Print all sheets / selected sheets /
+    // selected cells", the page range of the "Pages" field, the even/odd
+    // choice, one page per sheet, the selected sheets flag and the suppressed
+    // empty pages are read by Calc from the render options.  They are forwarded
+    // with the names and the types Calc reads (ScModelObj::FillRenderMarkData(),
+    // ScModelObj::getRendererCount()) and the names the PDF export uses for the
+    // two options it knows, so that a caller can ask for the page set it would
+    // get from the print dialog.  Nothing is added without a value from the
+    // caller, so the default export keeps the pagination of the PDF export: all
+    // sheets, all pages, even and odd pages, empty pages suppressed.
+    forwardOption<sal_Int32>(aArguments, u"PrintContent"_ustr, aRenderOptionsVector);
+    forwardOption<sal_Int32>(aArguments, u"PrintRange"_ustr, aRenderOptionsVector);
+    forwardOption<OUString>(aArguments, u"PageRange"_ustr, aRenderOptionsVector);
+    forwardOption<sal_Int32>(aArguments, u"EvenOdd"_ustr, aRenderOptionsVector);
+    forwardOption<bool>(aArguments, u"SinglePageSheets"_ustr, aRenderOptionsVector);
+    forwardOption<bool>(aArguments, u"IsOnlySelectedSheets"_ustr, aRenderOptionsVector);
+    forwardOption<bool>(aArguments, u"IsSuppressEmptyPages"_ustr, aRenderOptionsVector);
+    // Calc uses PageRange only while the "print the pages" choice of the print
+    // dialog is active (PrintRange = 1); the PDF export can do without it because
+    // it walks the range itself.  A caller that names pages means them, so the
+    // choice is added when the caller did not state it.
+    if (hasArgument(aArguments, u"PageRange"_ustr)
+        && !hasArgument(aArguments, u"PrintRange"_ustr))
+    {
+        aRenderOptionsVector.push_back(
+            comphelper::makePropertyValue(u"PrintRange"_ustr, sal_Int32(1)));
+    }
+    // "Print selected sheets" needs the sheets a view has selected; Calc reads
+    // them from this controller ("View" of the render options), the same way the
+    // print job does.  A conversion has no view, so a caller that wants the
+    // selected sheets has to pass one.  Without it the option resolves to all
+    // sheets, which is also what the PDF export produces.
+    forwardOption<uno::Reference<frame::XController>>(aArguments, u"View"_ustr,
+                                                      aRenderOptionsVector);
     uno::Sequence<beans::PropertyValue> aRenderOptions
         = comphelper::containerToSequence(aRenderOptionsVector);
 

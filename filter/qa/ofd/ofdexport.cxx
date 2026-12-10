@@ -28,6 +28,8 @@
 #include <com/sun/star/io/IOException.hpp>
 #include <com/sun/star/io/XOutputStream.hpp>
 #include <com/sun/star/lang/XComponent.hpp>
+#include <com/sun/star/frame/XController.hpp>
+#include <com/sun/star/sheet/XSelectedSheetsSupplier.hpp>
 #include <com/sun/star/task/XStatusIndicator.hpp>
 #include <com/sun/star/util/Color.hpp>
 #include <com/sun/star/view/XRenderable.hpp>
@@ -39,6 +41,7 @@
 #include <osl/file.hxx>
 #include <osl/process.h>
 #include <rtl/ref.hxx>
+#include <rtl/string.hxx>
 #include <tools/stream.hxx>
 #include <unotools/tempfile.hxx>
 
@@ -248,6 +251,27 @@ public:
     bool mbSkipEmptyPages = true;
     /// IsFirstPage/IsLastPage of every getRenderer and render call, in order.
     std::vector<std::pair<bool, bool>> maPageBoundary;
+    /// Render options of the last pagination request, by name.
+    std::vector<beans::PropertyValue> maRenderOptions;
+
+    /// Whether an option of the pagination request was set, and its value.
+    template <typename T> bool optionOf(std::u16string_view rName, T& rValue) const
+    {
+        for (const auto& rOption : maRenderOptions)
+        {
+            if (rOption.Name == rName)
+                return bool(rOption.Value >>= rValue);
+        }
+        return false;
+    }
+
+    bool hasOption(std::u16string_view rName) const
+    {
+        for (const auto& rOption : maRenderOptions)
+            if (rOption.Name == rName)
+                return true;
+        return false;
+    }
 
     awt::Size pageSizeOf(sal_Int32 nIndex) const
     {
@@ -278,6 +302,7 @@ public:
                                         const uno::Sequence<beans::PropertyValue>& rOptions) override
     {
         maSelection = rSelection;
+        maRenderOptions.assign(rOptions.begin(), rOptions.end());
         for (const auto& rOption : rOptions)
         {
             if (rOption.Name == "PerPageSize")
@@ -351,6 +376,27 @@ private:
     sal_Int32 mnCancelPage;
 };
 
+/** The controller of a view: the export only needs it to hand it to Calc as the
+    "View" render option, which reads the selected sheet tabs from it. */
+class MockController final
+    : public cppu::WeakImplHelper<frame::XController, sheet::XSelectedSheetsSupplier>
+{
+public:
+    uno::Sequence<sal_Int32> maSelectedSheets{ 1 };
+
+    void SAL_CALL attachFrame(const uno::Reference<frame::XFrame>&) override {}
+    sal_Bool SAL_CALL attachModel(const uno::Reference<frame::XModel>&) override { return true; }
+    sal_Bool SAL_CALL suspend(sal_Bool) override { return false; }
+    uno::Any SAL_CALL getViewData() override { return uno::Any(); }
+    void SAL_CALL restoreViewData(const uno::Any&) override {}
+    uno::Reference<frame::XModel> SAL_CALL getModel() override { return {}; }
+    uno::Reference<frame::XFrame> SAL_CALL getFrame() override { return {}; }
+    void SAL_CALL dispose() override {}
+    void SAL_CALL addEventListener(const uno::Reference<lang::XEventListener>&) override {}
+    void SAL_CALL removeEventListener(const uno::Reference<lang::XEventListener>&) override {}
+    uno::Sequence<sal_Int32> SAL_CALL getSelectedSheets() override { return maSelectedSheets; }
+};
+
 struct Export
 {
     rtl::Reference<filter::ofd::ExportFilter> xFilter;
@@ -384,6 +430,10 @@ public:
     void testEmptyMetadataWritesNoNodes();
     void testRepeatedExportKeepsDocId();
     void testPerPageSizeAndPageBoundaryOptions();
+    void testDefaultExportForwardsNoPrintOptions();
+    void testCalcPrintOptionsAreForwarded();
+    void testPrintOptionOfAWrongTypeIsIgnored();
+    void testPageRangeEnablesThePageChoice();
 
     CPPUNIT_TEST_SUITE(ExportFilterTest);
     CPPUNIT_TEST(testRenderFailureKeepsExistingTarget);
@@ -408,6 +458,10 @@ public:
     CPPUNIT_TEST(testEmptyMetadataWritesNoNodes);
     CPPUNIT_TEST(testRepeatedExportKeepsDocId);
     CPPUNIT_TEST(testPerPageSizeAndPageBoundaryOptions);
+    CPPUNIT_TEST(testDefaultExportForwardsNoPrintOptions);
+    CPPUNIT_TEST(testCalcPrintOptionsAreForwarded);
+    CPPUNIT_TEST(testPrintOptionOfAWrongTypeIsIgnored);
+    CPPUNIT_TEST(testPageRangeEnablesThePageChoice);
     CPPUNIT_TEST_SUITE_END();
 
 private:
@@ -968,6 +1022,157 @@ void ExportFilterTest::testPerPageSizeAndPageBoundaryOptions()
                                           aContent));
         CPPUNIT_ASSERT_EQUAL(aExpected[i], ofdtest::elementText(aContent, "PhysicalBox"));
     }
+}
+
+void ExportFilterTest::testDefaultExportForwardsNoPrintOptions()
+{
+    // The print options of a spreadsheet are only added to the render options
+    // when the caller asks for them.  Without them the pagination is the one of
+    // the PDF export (all sheets, all pages), and the module sees exactly the
+    // options it saw before the print options were supported, so the default
+    // export is unchanged.
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(2, -1, -1));
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+    CPPUNIT_ASSERT(xFilter->filter(descriptor(aTarget.GetURL())));
+
+    for (std::u16string_view aName : { u"PrintContent", u"PrintRange", u"PageRange", u"EvenOdd",
+                                       u"SinglePageSheets", u"IsOnlySelectedSheets",
+                                       u"IsSuppressEmptyPages", u"View" })
+    {
+        CPPUNIT_ASSERT_MESSAGE(OUStringToOString(OUString(aName), RTL_TEXTENCODING_UTF8).getStr(),
+                               !xDocument->hasOption(aName));
+    }
+    // The options every export sets are still there.
+    CPPUNIT_ASSERT(xDocument->hasOption(u"RenderDevice"));
+    bool bPerPageSize = false;
+    CPPUNIT_ASSERT(xDocument->optionOf(u"PerPageSize", bPerPageSize));
+    CPPUNIT_ASSERT(bPerPageSize);
+}
+
+void ExportFilterTest::testCalcPrintOptionsAreForwarded()
+{
+    // A caller can hand the print options of the Calc print dialog over as
+    // FilterData.  The values reach the render options with the names and the
+    // types Calc reads (ScModelObj::FillRenderMarkData() and
+    // getRendererCount()), so the export paginates like the print dialog.
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(2, -1, -1));
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    rtl::Reference<MockController> xController(new MockController);
+    std::vector<beans::PropertyValue> aFilterData{
+        comphelper::makePropertyValue(u"PrintContent"_ustr, sal_Int32(2)),
+        comphelper::makePropertyValue(u"PrintRange"_ustr, sal_Int32(1)),
+        comphelper::makePropertyValue(u"PageRange"_ustr, u"2-3"_ustr),
+        comphelper::makePropertyValue(u"EvenOdd"_ustr, sal_Int32(1)),
+        comphelper::makePropertyValue(u"SinglePageSheets"_ustr, true),
+        comphelper::makePropertyValue(u"IsOnlySelectedSheets"_ustr, true),
+        comphelper::makePropertyValue(u"IsSuppressEmptyPages"_ustr, false),
+        comphelper::makePropertyValue(
+            u"View"_ustr, uno::Reference<frame::XController>(xController.get())),
+    };
+    std::vector<beans::PropertyValue> aDescriptor{
+        comphelper::makePropertyValue(u"FileName"_ustr, aTarget.GetURL()),
+        comphelper::makePropertyValue(u"FilterData"_ustr,
+                                      comphelper::containerToSequence(aFilterData)),
+    };
+    CPPUNIT_ASSERT(xFilter->filter(comphelper::containerToSequence(aDescriptor)));
+
+    sal_Int32 nValue = 0;
+    CPPUNIT_ASSERT(xDocument->optionOf(u"PrintContent", nValue));
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(2), nValue);
+    CPPUNIT_ASSERT(xDocument->optionOf(u"PrintRange", nValue));
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), nValue);
+    CPPUNIT_ASSERT(xDocument->optionOf(u"EvenOdd", nValue));
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), nValue);
+    OUString aPageRange;
+    CPPUNIT_ASSERT(xDocument->optionOf(u"PageRange", aPageRange));
+    CPPUNIT_ASSERT_EQUAL(u"2-3"_ustr, aPageRange);
+    bool bValue = false;
+    CPPUNIT_ASSERT(xDocument->optionOf(u"SinglePageSheets", bValue));
+    CPPUNIT_ASSERT(bValue);
+    CPPUNIT_ASSERT(xDocument->optionOf(u"IsOnlySelectedSheets", bValue));
+    CPPUNIT_ASSERT(bValue);
+    CPPUNIT_ASSERT(xDocument->optionOf(u"IsSuppressEmptyPages", bValue));
+    CPPUNIT_ASSERT(!bValue);
+    uno::Reference<frame::XController> xView;
+    CPPUNIT_ASSERT(xDocument->optionOf(u"View", xView));
+    CPPUNIT_ASSERT(xView == uno::Reference<frame::XController>(xController.get()));
+}
+
+void ExportFilterTest::testPrintOptionOfAWrongTypeIsIgnored()
+{
+    // The options are forwarded with the type the module expects.  A value of
+    // another type (a string page range as a number, for example) is dropped
+    // instead of being passed on, so the pagination keeps the default.
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(2, -1, -1));
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    std::vector<beans::PropertyValue> aFilterData{
+        comphelper::makePropertyValue(u"EvenOdd"_ustr, u"1"_ustr),
+        comphelper::makePropertyValue(u"PageRange"_ustr, sal_Int32(2)),
+        comphelper::makePropertyValue(u"View"_ustr, u"not a controller"_ustr),
+    };
+    std::vector<beans::PropertyValue> aDescriptor{
+        comphelper::makePropertyValue(u"FileName"_ustr, aTarget.GetURL()),
+        comphelper::makePropertyValue(u"FilterData"_ustr,
+                                      comphelper::containerToSequence(aFilterData)),
+    };
+    CPPUNIT_ASSERT(xFilter->filter(comphelper::containerToSequence(aDescriptor)));
+    CPPUNIT_ASSERT(!xDocument->hasOption(u"EvenOdd"));
+    CPPUNIT_ASSERT(!xDocument->hasOption(u"PageRange"));
+    CPPUNIT_ASSERT(!xDocument->hasOption(u"View"));
+    CPPUNIT_ASSERT_EQUAL(size_t(2), xDocument->maRenderedPages.size());
+}
+
+void ExportFilterTest::testPageRangeEnablesThePageChoice()
+{
+    // Calc reads the "Pages" field only while the "print the pages" choice is
+    // active (PrintRange = 1), the radio button of the print dialog.  A caller
+    // that names pages means them, so the exporter sets the choice when the
+    // caller did not, and keeps the caller's value when it did.
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(2, -1, -1));
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    auto exportWith = [&](std::vector<beans::PropertyValue>&& rFilterData) {
+        std::vector<beans::PropertyValue> aDescriptor{
+            comphelper::makePropertyValue(u"FileName"_ustr, aTarget.GetURL()),
+            comphelper::makePropertyValue(u"FilterData"_ustr,
+                                          comphelper::containerToSequence(rFilterData)),
+        };
+        CPPUNIT_ASSERT(xFilter->filter(comphelper::containerToSequence(aDescriptor)));
+    };
+
+    exportWith({ comphelper::makePropertyValue(u"PageRange"_ustr, u"2-3"_ustr) });
+    sal_Int32 nPrintRange = -1;
+    CPPUNIT_ASSERT(xDocument->optionOf(u"PrintRange", nPrintRange));
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), nPrintRange);
+    OUString aPageRange;
+    CPPUNIT_ASSERT(xDocument->optionOf(u"PageRange", aPageRange));
+    CPPUNIT_ASSERT_EQUAL(u"2-3"_ustr, aPageRange);
+
+    exportWith({ comphelper::makePropertyValue(u"PageRange"_ustr, u"2-3"_ustr),
+                 comphelper::makePropertyValue(u"PrintRange"_ustr, sal_Int32(0)) });
+    CPPUNIT_ASSERT(xDocument->optionOf(u"PrintRange", nPrintRange));
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(0), nPrintRange);
+
+    // Without a page range the choice is not added at all.
+    exportWith({});
+    CPPUNIT_ASSERT(!xDocument->hasOption(u"PrintRange"));
 }
 
 CPPUNIT_TEST_SUITE_REGISTRATION(ExportFilterTest);

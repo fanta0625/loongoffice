@@ -160,6 +160,64 @@ if [ -f "$WORK/calc-hiddenarea.ofd" ] && [ -f "$WORK/calc-hiddenarea.pdf" ]; the
         || STATUS=1
 fi
 
+# --- print options of the Calc print dialog -------------------------------
+# PageRange and SinglePageSheets are read by the PDF export as well, so both
+# sides got the same FilterData and have to agree page by page.
+if [ -f "$WORK/calc-pagerange.ofd" ] && [ -f "$WORK/calc-pagerange.pdf" ]; then
+    echo
+    echo "=== page range 2-3 against the native PDF with the same FilterData ==="
+    python3 "$HERE/check-calc-ofd.py" "$WORK/calc-pagerange.ofd" \
+        "$WORK/calc-pagerange.pdf" "$WORK/check-pagerange" \
+        --subset --expect-pages 2 --render || STATUS=1
+fi
+
+if [ -f "$WORK/calc-singlepage.ofd" ] && [ -f "$WORK/calc-singlepage.pdf" ]; then
+    echo
+    echo "=== one page per sheet against the native PDF with the same FilterData ==="
+    # "One page per sheet" prints every sheet of the workbook, a hidden sheet
+    # included (Calc returns the sheet count as the page count), on both sides.
+    python3 "$HERE/check-calc-ofd.py" "$WORK/calc-singlepage.ofd" \
+        "$WORK/calc-singlepage.pdf" "$WORK/check-singlepage" \
+        --subset --expect-pages 6 --expect-hidden || STATUS=1
+fi
+
+# EvenOdd and PrintContent are print dialog options the PDF export ignores; the
+# pages of the OFD export are compared with the matching pages of the default
+# PDF export.
+if [ -f "$WORK/calc-evenodd.ofd" ] && [ -f "$WORK/calc-reference.pdf" ]; then
+    echo
+    echo "=== odd pages against pages 1,3,5,7,9,11 of the native PDF ==="
+    python3 "$HERE/check-calc-ofd.py" "$WORK/calc-evenodd.ofd" \
+        "$WORK/calc-reference.pdf" "$WORK/check-evenodd" \
+        --pages 1,3,5,7,9,11 --expect-pages 6 || STATUS=1
+fi
+
+if [ -f "$WORK/calc-printcells.ofd" ] && [ -f "$WORK/calc-printcells.pdf" ]; then
+    echo
+    echo "=== selected cells (PrintContent=2) against the PDF of the selection ==="
+    python3 "$HERE/check-calc-ofd.py" "$WORK/calc-printcells.ofd" \
+        "$WORK/calc-printcells.pdf" "$WORK/check-printcells" \
+        --subset --expect-pages 1 || STATUS=1
+fi
+
+if [ -f "$WORK/calc-printsheets.ofd" ] && [ -f "$WORK/calc-reference.pdf" ]; then
+    echo
+    echo "=== selected sheets (PrintContent=1, View=controller) against PDF pages 5-8 ==="
+    # The exported sheets are numbered from 1 again, so the footer page number
+    # of a selected-sheets export differs from the one of the whole document.
+    python3 "$HERE/check-calc-ofd.py" "$WORK/calc-printsheets.ofd" \
+        "$WORK/calc-reference.pdf" "$WORK/check-printsheets" \
+        --pages 5-8 --expect-pages 4 --ignore-tokens footer || STATUS=1
+fi
+
+if [ -f "$WORK/calc-printarea.ofd" ] && [ -f "$WORK/calc-printarea.pdf" ]; then
+    echo
+    echo "=== print area on a visible sheet against the native PDF ==="
+    python3 "$HERE/check-calc-ofd.py" "$WORK/calc-printarea.ofd" \
+        "$WORK/calc-printarea.pdf" "$WORK/check-printarea" \
+        --subset --expect-pages 9 || STATUS=1
+fi
+
 # --- independent reader ---------------------------------------------------
 if [ -f "$CLI_OFD" ]; then
     echo

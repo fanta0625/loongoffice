@@ -76,6 +76,14 @@ GUI 有两个入口，都走上面同一个过滤器：
 |---|---|---|
 | `ExportHiddenSlides` | `false` | 演示文稿的隐藏幻灯片（`SdPage::IsExcluded()`）是否进入输出。默认与 Impress 的 PDF 导出一致：隐藏页**不渲染也不写出**，页序因此从可见页重排。设为 `true` 时隐藏页按原位置输出，并把同名渲染选项传给 `render()`。 |
 | `Selection` | 文档本身 | 传给分页器的选择对象，与 PDF 导出的同名 FilterData 相同。Calc 用它导出单元格区域、单张表或隐藏表；缺省是整份文档。 |
+| `PrintContent` | 不传（= `0`） | `0` 全部工作表、`1` 选中的工作表、`2` 选中的单元格（与打印对话框的“打印内容”下拉框一致，Calc 在 `FillRenderMarkData()` 里读）。`2` 需要同时给 `Selection`；`1` 需要 `View`（见下），否则按全部工作表导出。 |
+| `IsOnlySelectedSheets` | 不传（= `false`） | 只打印选中的工作表（`PrintContent=1` 的旧写法）；同样需要 `View`。`PrintContent` 优先。 |
+| `PrintRange` | 不传（= `0`） | 打印对话框“打印范围”的单选：`0` 全部页、`1` 指定页。缺省 `0`。 |
+| `PageRange` | 不传（= 全部页） | “页”编辑框的内容，如 `2-3`、`1,3-5`，1 起的物理页号（跨工作表连续编号）。给了 `PageRange` 而没给 `PrintRange` 时，过滤器自己补 `PrintRange=1`，否则 Calc 会忽略页范围（见下）。 |
+| `EvenOdd` | 不传（= `0`） | `0` 不分奇偶、`1` 只打奇数页、`2` 只打偶数页。与页范围同时给出时 Calc 只按奇偶取页（打印对话框同样如此）。 |
+| `SinglePageSheets` | 不传（= `false`） | 每张表一张页：`getRendererCount()` 返回工作表数，页尺寸是该表打印区域的大小，页眉页脚不打印。隐藏工作表也**会**被打印（与 PDF 导出相同）。 |
+| `IsSuppressEmptyPages` | 不传（= `true`） | 是否跳过完全空白的打印页（`SkipEmpty`）。 |
+| `View` | 不传 | 打印视图的控制器（`frame::XController`），`PrintContent=1` / `IsOnlySelectedSheets` 从这里读“选中的工作表”（`XSelectedSheetsSupplier`）。命令行/转换没有视图，需要这两种打印内容时由调用方传入当前控制器。 |
 
 跳过的页不占位：输出页码始终从 1 连续编号（实际写出的页）。全部页都被跳过时导出以 `page-count` 阶段失败，不产生空包。没有内容的页（例如只有背景）仍然会写出：OFD 是固定版式格式，页面的存在就是文档结构的一部分，这与 PDF 导出的 `IsSkipEmptyPages=true` 默认值不同。Calc 的空白页由 Calc 的分页决定（见下一节），不经过这个跳过规则。
 
@@ -92,10 +100,19 @@ Calc 的 `ScModelObj` 实现同一套 `XRenderable`，过滤器对它的调用�
 | `RenderDevice` | 打印布局与绘制使用的输出设备（`lcl_GetRenderDevice()`），同时决定记录的 `MapMode` | 传 1/100 mm 记录设备 |
 | `PerPageSize` | Calc 不读取该选项：`getRenderer()` 始终返回该页页面样式的纸张尺寸（`ScPrintFunc::GetPageSize()`），所以 A4 纵向、A4 横向与 A3 横向混排时逐页 `PhysicalBox` 直接来自页面样式，而不是整份文档打印区域的尺寸 | 传 `true`（sd 需要；对 Calc 无影响，也不改变 PDF 输出） |
 | `IsFirstPage` / `IsLastPage` | 只用于标记 tagged PDF 的 workbook 结构起止 | 逐页设置，与 PDF 相同 |
-| `IsSuppressEmptyPages` | 是否跳过空白页，缺省 `true`（`ScModule` 的 `SkipEmpty` 缺省值相同） | 不传，与 PDF 的缺省一致 |
+| `IsSuppressEmptyPages` | 是否跳过空白页，缺省 `true`（`ScModule` 的 `SkipEmpty` 缺省值相同） | 由 FilterData 透传，不传时与 PDF 的缺省一致 |
 | `IsSkipEmptyPages` | Calc 不读取（Writer 的选项） | 传 `false`，对 Calc 无影响 |
-| `PrintContent` / `IsOnlySelectedSheets` / `PageRange` / `PrintRange` / `EvenOdd` / `SinglePageSheets` | 打印内容、页范围、奇偶页与"每表一页" | 不传，即全部工作表、全部页面，与 PDF 的缺省一致 |
+| `PrintContent` / `IsOnlySelectedSheets` / `PageRange` / `PrintRange` / `EvenOdd` / `SinglePageSheets` | 打印内容、页范围、奇偶页与“每表一页”，读取位置是 `FillRenderMarkData()` 与 `getRendererCount()` | 由 FilterData 按同名同类型透传（`PageRange` 是 `string`，`SinglePageSheets` 是 `boolean`，其余是 `long`）；不传时不加，即全部工作表、全部页面，与 PDF 的缺省一致 |
+| `View` | 打印视图的控制器，`PrintContent=1` / `IsOnlySelectedSheets` 用它取选中的工作表 | 由 FilterData 透传；不传时“选中的工作表”退化为全部工作表 |
 | `Selection` | 替换整份文档作为分页对象（`FillRenderMarkData()`）；可以是单元格区域、对象或模型 | 由调用方通过 FilterData 提供，缺省为文档 |
+
+选项只在调用方给出时加入渲染选项，所以**不传时导出的 OFD 与加入这些选项之前逐字节相同**（`validation/run-calc-ofd-acceptance.sh` 用两次 `--convert-to` 比较字节，并在同一份样张上核对默认导出仍是 12 页且与 PDF 逐页一致）。与 PDF 导出的关系：
+
+- `Selection`、`PageRange`、`SinglePageSheets` 是 PDF 导出也从 FilterData 读的选项（`pdfexport.cxx`），两边的同名选项得到同一分页；
+- `PrintContent`、`PrintRange`、`EvenOdd`、`IsOnlySelectedSheets`、`IsSuppressEmptyPages`、`View` 只有打印对话框会设置，PDF **导出**忽略它们（PDF 的 `aRenderOptionsVector` 只带 `PageRange` 与 `SinglePageSheets`），所以对 OFD 而言是超集：不传时与 PDF 完全一致，传了才多出一种页集合；
+- Calc 只在 `PrintRange=1`（“打印指定页”单选）时读 `PageRange`，PDF 导出自己按页范围取页，所以过滤器在只给 `PageRange` 时补一个 `PrintRange=1`；
+- `PageRange` 与 `EvenOdd` 同时给出时 Calc 只应用奇偶页（`getRendererCount()` 先返回奇偶页数并跳过页范围），与打印对话框相同；
+- `SinglePageSheets=true` 时 Calc 忽略 `PageRange`，页数是工作表数，隐藏表也输出（与 PDF 相同）。
 
 Calc 的原生打印语义因此原样保留（与 PDF 导出走同一条路径）：
 
@@ -109,7 +126,7 @@ Calc 的原生打印语义因此原样保留（与 PDF 导出走同一条路径�
   - 完全空白的打印页由 Calc 的 `SkipEmpty` 跳过，PDF 与 OFD 都不写出；
   - 没有任何可打印内容的可见工作表不产生页；
   - 整份工作簿都没有内容时，Calc 的 `render()` 在 `nTotalPages == 0` 时关闭 `SkipEmpty`，PDF 与 OFD 都是 1 页（缺省纸张）。
-- **隐藏工作表**：Calc 的原生规则是"隐藏表没有打印区域就不打印，有打印区域的隐藏表照常打印"（`ScPrintFunc::Construct()`），PDF 与 OFD 都遵守。缺省的整份文档导出因此不包含隐藏表；要显式导出隐藏表，用 `Selection` 传入该表的单元格区域（见上表与「FilterData 选项」）。
+- **隐藏工作表**：Calc 的原生规则是"隐藏表没有打印区域就不打印，有打印区域的隐藏表照常打印"（`ScPrintFunc::Construct()`），PDF 与 OFD 都遵守。缺省的整份文档导出因此不包含隐藏表；要显式导出隐藏表，用 `Selection` 传入该表的单元格区域，或用 `SinglePageSheets=true`（该模式按工作表出页，隐藏表也算一张）。
 - **取消与零页**：过滤器在每页之间检查 `cancel()`；`getRendererCount()` 抛异常或返回 ≤ 0（例如传入的选择不被 Calc 接受）时以 `page-count` 阶段失败，不写出目标文件。
 
 ## 映射规则
@@ -428,7 +445,11 @@ make CppunitTest_filter_ofd
 #   ExportFilterTest        渲染失败终止导出、取消的三个时机、取消后重试、流交付
 #                           （flush/writeBytes 抛异常的流、失败后重试、交付失败保留目标）、
 #                           逐页纸张尺寸（PerPageSize）与 IsSkipEmptyPages=false、
-#                           每页的 IsFirstPage/IsLastPage、逐页 PhysicalBox
+#                           每页的 IsFirstPage/IsLastPage、逐页 PhysicalBox、
+#                           Calc 打印选项的透传（默认不传时一个也不加、PrintContent/PrintRange/
+#                           PageRange/EvenOdd/SinglePageSheets/IsOnlySelectedSheets/
+#                           IsSuppressEmptyPages/View 的名称与类型、PageRange 自动补 PrintRange=1、
+#                           类型不符的选项被丢弃、缺省仍然只有 RenderDevice 等固定选项）
 #   RasterFallbackTest      GRADIENT/GRADIENTEX/HATCH/MASK* 的 ImageObject Boundary
 #                           等于动作几何（不是整页/整个 clip）、与 clip 求交、
 #                           重放使用记录 map mode 的 origin（图表内部坐标）
@@ -493,6 +514,9 @@ validation/run-impress-gui-export.sh /tmp/impress-accept/sample.odp /tmp/impress
 # Calc 端到端：命令行导出两次 + storeToURL（含 FilterData、隐藏表 Selection）+ 原生 PDF 参考，
 # 逐页比对页数/页序/PhysicalBox/页样式/页脚页码/表格行/重复标题行与列/合并单元格/图片/中文/合计；
 # 命令行产物逐页渲染比较；隐藏表带打印区域时与 PDF 一致（13 页，含隐藏表页）
+# 打印选项（S2）：页范围 2-3、每表一页（含隐藏表）、奇数页、选中单元格（PrintContent=2）、
+# 选中工作表（PrintContent=1 + View=控制器）、可见表的打印区域，分别与 PDF 同 FilterData 的
+# 导出或默认 PDF 的对应页逐页比较（页数/纸张/页内容，页范围那组还比较渲染差异）
 validation/run-calc-ofd-acceptance.sh /tmp/calc-accept
 
 # Calc 真实菜单验收：本轮构建 + 独立用户配置 + Xvfb 交互会话（VCL 后端 gen），

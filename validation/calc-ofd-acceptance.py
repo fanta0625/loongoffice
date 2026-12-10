@@ -192,6 +192,89 @@ def main():
         report[f"hiddenArea{suffix.lstrip('.')}"] = target
     hidden_model.close(True)
 
+    # --- print options of the Calc print dialog -----------------------------
+    # PageRange and SinglePageSheets are the two options the PDF export reads
+    # from its FilterData as well, so the same FilterData has to produce the same
+    # page set on both sides.  The sequence is typed here because the PDF filter
+    # only accepts a sequence<PropertyValue> (the OFD filter flattens both).
+    # A copy of the input document is used, so that the print area of the hidden
+    # sheet below cannot change the page set of the print options.
+    def filter_data(*items):
+        return uno.Any("[]com.sun.star.beans.PropertyValue", items)
+
+    option_model = desktop.loadComponentFromURL(uno.systemPathToFileUrl(source),
+                                                "_blank", 0, (prop("Hidden", True),))
+
+    def store(prefix, filter_name, data):
+        suffix = ".pdf" if "pdf" in filter_name else ".ofd"
+        target = f"{work}/{prefix}{suffix}"
+        option_model.storeToURL(uno.systemPathToFileUrl(target),
+                                (prop("FilterName", filter_name),
+                                 prop("Overwrite", True), prop("FilterData", data)))
+        print(f"storeToURL({filter_name}, {prefix}):", target)
+        return target
+
+    page_range = filter_data(prop("PageRange", "2-3"))
+    report["pageRangeOfd"] = store("calc-pagerange", "calc_ofd_export", page_range)
+    report["pageRangePdf"] = store("calc-pagerange", "calc_pdf_Export", page_range)
+
+    one_page_per_sheet = filter_data(prop("SinglePageSheets", True))
+    report["singlePageOfd"] = store("calc-singlepage", "calc_ofd_export",
+                                    one_page_per_sheet)
+    report["singlePagePdf"] = store("calc-singlepage", "calc_pdf_Export",
+                                    one_page_per_sheet)
+
+    # EvenOdd (1: odd pages) and PrintContent are options of the print dialog
+    # that the PDF export does not read; Calc reads them from the render options
+    # of XRenderable, so the OFD export can honour them.  Their page set is
+    # compared with the matching pages of the default PDF export.
+    report["evenOddOfd"] = store("calc-evenodd", "calc_ofd_export",
+                                 filter_data(prop("EvenOdd", 1)))
+
+    cells = option_model.Sheets.getByName("Data").getCellRangeByName("A1:E12")
+    report["printCellsOfd"] = store(
+        "calc-printcells", "calc_ofd_export",
+        filter_data(prop("PrintContent", 2), prop("Selection", cells)))
+    report["printCellsPdf"] = store("calc-printcells", "calc_pdf_Export",
+                                    filter_data(prop("Selection", cells)))
+
+    # "Print the selected sheets" reads the tab selection of a view, so the
+    # controller is handed over as the "View" render option ("Grid" is active).
+    option_controller = option_model.getCurrentController()
+    option_controller.setActiveSheet(option_model.Sheets.getByName("Grid"))
+    report["printSheetsOfd"] = store(
+        "calc-printsheets", "calc_ofd_export",
+        filter_data(prop("PrintContent", 1), prop("View", option_controller)))
+    option_model.close(True)
+
+    # --- a print area on a visible sheet ------------------------------------
+    # table:print-ranges of a sheet limits its printed pages, in the PDF export
+    # and in the OFD export, without any FilterData.  The copy starts from the
+    # input file so that it has no print area of the hidden sheet.
+    area_model = desktop.loadComponentFromURL(uno.systemPathToFileUrl(source),
+                                              "_blank", 0, (prop("Hidden", True),))
+    grid = area_model.Sheets.getByName("Grid")
+    grid_area = CellRangeAddress()
+    grid_area.Sheet = grid.RangeAddress.Sheet
+    grid_area.StartColumn = 0
+    grid_area.StartRow = 0
+    grid_area.EndColumn = 2
+    grid_area.EndRow = 9
+    grid.PrintAreas = (grid_area,)
+    area_copy = f"{work}/calc-printarea.ods"
+    area_model.storeAsURL(uno.systemPathToFileUrl(area_copy),
+                          (prop("FilterName", "calc8"), prop("Overwrite", True)))
+    print("stored copy with a print area on the Grid sheet:", area_copy)
+    report["printAreaDocument"] = area_copy
+    for suffix, filter_name in ((".ofd", "calc_ofd_export"),
+                                (".pdf", "calc_pdf_Export")):
+        target = f"{work}/calc-printarea{suffix}"
+        area_model.storeToURL(uno.systemPathToFileUrl(target),
+                              (prop("FilterName", filter_name), prop("Overwrite", True)))
+        print(f"storeToURL({filter_name}, print area on Grid):", target)
+        report[f"printArea{suffix.lstrip('.')}"] = target
+    area_model.close(True)
+
     # --- zero pages and cancellation, on a filter instance of its own -------
     # Both are failure paths of the export filter: nothing may be written.
     filter_component = ctx.ServiceManager.createInstanceWithContext(
@@ -248,8 +331,14 @@ def main():
         blocked.append(f"the export slot is not usable here: {error}")
 
     for label, path in (("store", plain), ("store with FilterData", filtered),
-                        ("hidden sheet selection", hidden_target)):
-        if not os.path.exists(path):
+                        ("hidden sheet selection", hidden_target),
+                        ("page range", report.get("pageRangeOfd")),
+                        ("one page per sheet", report.get("singlePageOfd")),
+                        ("odd pages", report.get("evenOddOfd")),
+                        ("selected cells", report.get("printCellsOfd")),
+                        ("selected sheets", report.get("printSheetsOfd")),
+                        ("print area", report.get("printAreaofd"))):
+        if not path or not os.path.exists(path):
             failures.append(f"{label}: no package was written")
     if report.get("menu") and not os.path.exists(menu):
         failures.append("File > Export slot: no package was written")

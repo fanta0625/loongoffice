@@ -164,7 +164,7 @@ def difference(left, right):
     return sum(value * count for value, count in enumerate(histogram)) / pixels
 
 
-def compare_tokens(index, ofd, pdf, failures, tolerance_mm, expect_hidden=False):
+def compare_tokens(index, ofd, pdf, failures, tolerance_mm, expect_hidden=False, ignore=()):
     if (abs(ofd["width"] - pdf["width"]) > tolerance_mm
             or abs(ofd["height"] - pdf["height"]) > tolerance_mm):
         failures.append(f"page {index}: paper size {ofd['width']:.2f} x {ofd['height']:.2f} mm "
@@ -172,10 +172,12 @@ def compare_tokens(index, ofd, pdf, failures, tolerance_mm, expect_hidden=False)
     for key in ("style", "footer", "rows", "gridRows", "wideRows", "bottomRows",
                 "blankTop", "repeatColumn", "gridColumn", "mergedCell", "chinese",
                 "total"):
+        if key in ignore:
+            continue
         if ofd["tokens"][key] != pdf["tokens"][key]:
             failures.append(f"page {index}: {key} {ofd['tokens'][key]!r} differs from "
                             f"the PDF {pdf['tokens'][key]!r}")
-    if ofd["tokens"]["hiddenSheet"] and not expect_hidden:
+    if "hiddenSheet" not in ignore and ofd["tokens"]["hiddenSheet"] and not expect_hidden:
         failures.append(f"page {index}: the hidden sheet content is in the default export")
 
 
@@ -198,6 +200,21 @@ def check_hidden_selection(ofd, pdf, failures):
                         f"{height:.2f} mm")
 
 
+def parse_pages(spec):
+    """Page numbers of a "1,3,5-7" list."""
+    pages = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            first, last = part.split("-", 1)
+            pages.extend(range(int(first), int(last) + 1))
+        else:
+            pages.append(int(part))
+    return pages
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("ofd")
@@ -210,14 +227,42 @@ def main():
     parser.add_argument("--max-ink-delta", type=float, default=0.04)
     parser.add_argument("--selection-hidden", action="store_true")
     parser.add_argument("--expect-hidden", action="store_true")
+    # Print options produce a page subset of the document.  Such an export is
+    # compared page by page only: --subset against the same pages of the PDF
+    # export (the reference gets the same FilterData), --pages against the pages
+    # of the default PDF export that the subset consists of (an option the PDF
+    # export ignores, an even/odd choice for example).
+    parser.add_argument("--subset", action="store_true",
+                        help="compare the pages one by one, without the "
+                             "document-wide checks")
+    parser.add_argument("--pages", help="PDF pages that correspond to the OFD pages, "
+                                        "one by one, for example \"1,3,5\" or \"5-8\"")
+    parser.add_argument("--expect-pages", type=int,
+                        help="required number of pages of both sides'")
+    parser.add_argument("--ignore-tokens", default="",
+                        help="comma separated page token keys not compared")
     args = parser.parse_args()
 
     os.makedirs(args.work, exist_ok=True)
     failures = []
+    ignore_tokens = {name.strip() for name in args.ignore_tokens.split(",") if name.strip()}
+    subset = args.subset or bool(args.pages)
 
     ofd = ofd_pages(args.ofd)
-    pdf = pdf_pages(args.pdf)
-    print(f"OFD pages: {len(ofd)}, PDF pages: {len(pdf)}")
+    pdf_all = pdf_pages(args.pdf)
+    pdf_indices = []
+    if args.pages:
+        pdf_indices = parse_pages(args.pages)
+        if any(index < 1 or index > len(pdf_all) for index in pdf_indices):
+            failures.append(f"--pages names a page outside of the reference PDF "
+                            f"({len(pdf_all)} page(s))")
+        pdf = [pdf_all[index - 1] for index in pdf_indices
+               if 1 <= index <= len(pdf_all)]
+    else:
+        pdf_indices = list(range(1, len(pdf_all) + 1))
+        pdf = pdf_all
+    print(f"OFD pages: {len(ofd)}, PDF pages: {len(pdf)}"
+          + (f" (of {len(pdf_all)}, pages {args.pages})" if args.pages else ""))
 
     if args.selection_hidden:
         # The reference is the default export of the whole document; the
@@ -233,10 +278,12 @@ def main():
             failures.append(f"page count {len(ofd)} differs from the PDF {len(pdf)}")
         for index in range(min(len(ofd), len(pdf))):
             compare_tokens(index + 1, ofd[index], pdf[index], failures,
-                           args.tolerance_mm, args.expect_hidden)
+                           args.tolerance_mm, args.expect_hidden, ignore_tokens)
             orientation = "landscape" if ofd[index]["width"] > ofd[index]["height"] \
                 else "portrait"
-            print(f"  page {index + 1}: {ofd[index]['width']:.2f} x "
+            pdf_page = pdf_indices[index] if subset else index + 1
+            print(f"  page {index + 1}" + (f" (PDF page {pdf_page})" if subset else "")
+                  + f": {ofd[index]['width']:.2f} x "
                   f"{ofd[index]['height']:.2f} mm ({orientation}), "
                   f"PDF {pdf[index]['width']:.2f} x {pdf[index]['height']:.2f} mm, "
                   f"style {ofd[index]['tokens']['style']}, "
@@ -244,6 +291,7 @@ def main():
                   f"text {ofd[index]['textObjects']}, path {ofd[index]['pathObjects']}, "
                   f"image {ofd[index]['imageObjects']}")
 
+    if not subset and not args.selection_hidden:
         # complete row coverage of every printed block
         data_pages = [page for page in ofd if page["tokens"]["style"] == "PageStyleData"]
         rows = [value for page in data_pages for value in page["tokens"]["rows"]]
@@ -319,14 +367,23 @@ def main():
         if not totals:
             failures.append("the totals row is missing")
 
+    if args.expect_pages is not None:
+        if len(ofd) != args.expect_pages:
+            failures.append(f"the export has {len(ofd)} page(s) instead of "
+                            f"{args.expect_pages}")
+        else:
+            print(f"page count as expected: {args.expect_pages}")
+
     if args.render and len(ofd) == len(pdf):
         print("rendered page comparison:")
         for index in range(1, len(ofd) + 1):
+            pdf_page = pdf_indices[index - 1] if subset else index
             ofd_image = render_ofd_page(args.ofd, index, args.dpi, args.work)
-            pdf_image = render_pdf_page(args.pdf, index, args.dpi, args.work)
+            pdf_image = render_pdf_page(args.pdf, pdf_page, args.dpi, args.work)
             diff = difference(ofd_image, pdf_image)
             ink_delta = abs(ink(ofd_image) - ink(pdf_image))
-            print(f"  page {index}: mean difference {diff:.2f} "
+            print(f"  page {index}" + (f" (PDF page {pdf_page})" if subset else "")
+                  + f": mean difference {diff:.2f} "
                   f"(limit {args.max_difference}), ink coverage difference "
                   f"{ink_delta:.3f} (limit {args.max_ink_delta})")
             if diff > args.max_difference:
@@ -343,6 +400,9 @@ def main():
         if args.selection_hidden:
             print("the explicit hidden sheet selection is exported as one page "
                   "with the hidden sheet content")
+        elif subset:
+            print("page count, paper sizes and page contents of the page subset "
+                  "match the PDF:", len(ofd), "page(s)")
         else:
             print("page count, page order, paper sizes and page contents match the PDF:",
                   len(ofd), "page(s)")
