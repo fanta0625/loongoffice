@@ -167,9 +167,11 @@ std::vector<double> numbersIn(const std::string& rValues)
 
 /** One text run recorded with the direction of the layout, the way Writer and
     Impress record vertical text (vertical font plus a quarter turn) and the way
-    an RTL paragraph records its runs (layout mode BiDiRtl). */
+    an RTL paragraph records its runs (layout mode BiDiRtl, plus TextOriginLeft
+    for the runs an EditEngine records from the left edge). */
 GDIMetaFile directedTextPage(const vcl::Font& rFont, const OUString& rText,
-                             const std::vector<double>& rDXArray, bool bRtl)
+                             const std::vector<double>& rDXArray,
+                             vcl::text::ComplexTextLayoutFlags nLayoutMode)
 {
     ScopedVclPtrInstance<VirtualDevice> aDevice;
     aDevice->SetOutputSizePixel(Size(1200, 1200));
@@ -179,8 +181,7 @@ GDIMetaFile directedTextPage(const vcl::Font& rFont, const OUString& rText,
     aDevice->Push();
     aDevice->SetMapMode(MapMode(MapUnit::MapTwip));
     aDevice->SetFont(rFont);
-    if (bRtl)
-        aDevice->SetLayoutMode(vcl::text::ComplexTextLayoutFlags::BiDiRtl);
+    aDevice->SetLayoutMode(nLayoutMode);
     const std::span<const sal_Bool> aKashida;
     aDevice->DrawTextArray(Point(1000, 1000), rText, rDXArray, aKashida, 0, rText.getLength());
     aDevice->Pop();
@@ -339,6 +340,7 @@ public:
     void testVerticalRunKeepsLatinGlyphsRotated();
     void testRotatedHorizontalRunKeepsItsCtm();
     void testRtlRunUsesReadDirection();
+    void testEditEngineRtlRunStartsAtItsLeftEdge();
     void testLatinRunOfRtlParagraphStaysHorizontal();
     void testHorizontalRunHasNoDirectionAttributes();
     void testRelativeMapModeKeepsChartOrigin();
@@ -359,6 +361,7 @@ public:
     CPPUNIT_TEST(testVerticalRunKeepsLatinGlyphsRotated);
     CPPUNIT_TEST(testRotatedHorizontalRunKeepsItsCtm);
     CPPUNIT_TEST(testRtlRunUsesReadDirection);
+    CPPUNIT_TEST(testEditEngineRtlRunStartsAtItsLeftEdge);
     CPPUNIT_TEST(testLatinRunOfRtlParagraphStaysHorizontal);
     CPPUNIT_TEST(testHorizontalRunHasNoDirectionAttributes);
     CPPUNIT_TEST(testRelativeMapModeKeepsChartOrigin);
@@ -604,7 +607,8 @@ void TextMappingTest::testVerticalRunUsesReadDirection()
     aFont.SetVertical(true);
     aFont.SetOrientation(2700_deg10);
     const std::string aContent = exportPage(directedTextPage(
-        aFont, u"\u4e2d\u6587\u6d4b\u8bd5"_ustr, { 280, 560, 840, 1120 }, false));
+        aFont, u"\u4e2d\u6587\u6d4b\u8bd5"_ustr, { 280, 560, 840, 1120 },
+        vcl::text::ComplexTextLayoutFlags::Default));
     CPPUNIT_ASSERT(!aContent.empty());
 
     const std::vector<std::string> aTexts = objectsOfKind(aContent, "TextObject");
@@ -641,9 +645,10 @@ void TextMappingTest::testVerticalRunKeepsLatinGlyphsRotated()
     vcl::Font aFont(u"Noto Sans CJK SC"_ustr, Size(0, 280));
     aFont.SetVertical(true);
     aFont.SetOrientation(2700_deg10);
-    const std::vector<std::string> aObjects
-        = objectsOfKind(exportPage(directedTextPage(aFont, u"AB"_ustr, { 280, 560 }, false)),
-                        "TextObject");
+    const std::vector<std::string> aObjects = objectsOfKind(
+        exportPage(directedTextPage(aFont, u"AB"_ustr, { 280, 560 },
+                                    vcl::text::ComplexTextLayoutFlags::Default)),
+        "TextObject");
     CPPUNIT_ASSERT_EQUAL(size_t(1), aObjects.size());
     CPPUNIT_ASSERT_EQUAL(std::string("90"), attribute(aObjects.front(), "ReadDirection"));
     CPPUNIT_ASSERT_EQUAL(std::string("90"), attribute(aObjects.front(), "CharDirection"));
@@ -651,7 +656,7 @@ void TextMappingTest::testVerticalRunKeepsLatinGlyphsRotated()
     // A mixed run keeps its upright part upright and turns only the letters.
     const std::vector<std::string> aMixed
         = objectsOfKind(exportPage(directedTextPage(aFont, u"\u4e2dAB"_ustr, { 280, 560, 840 },
-                                                   false)),
+                                                   vcl::text::ComplexTextLayoutFlags::Default)),
                         "TextObject");
     CPPUNIT_ASSERT_EQUAL(size_t(2), aMixed.size());
     CPPUNIT_ASSERT(attribute(aMixed[0], "CharDirection").empty());
@@ -667,8 +672,8 @@ void TextMappingTest::testRotatedHorizontalRunKeepsItsCtm()
     // into vertical text.
     vcl::Font aFont(u"Liberation Serif"_ustr, Size(0, 280));
     aFont.SetOrientation(900_deg10);
-    const std::string aContent
-        = exportPage(directedTextPage(aFont, u"AB"_ustr, { 280, 560 }, false));
+    const std::string aContent = exportPage(directedTextPage(
+        aFont, u"AB"_ustr, { 280, 560 }, vcl::text::ComplexTextLayoutFlags::Default));
     CPPUNIT_ASSERT(!aContent.empty());
 
     const std::vector<std::string> aTexts = objectsOfKind(aContent, "TextObject");
@@ -691,7 +696,8 @@ void TextMappingTest::testRtlRunUsesReadDirection()
     vcl::Font aFont(u"Liberation Serif"_ustr, Size(0, 280));
     const OUString aArabic(u"\u0645\u0631\u062d\u0628\u0627"_ustr);
     const std::string aContent
-        = exportPage(directedTextPage(aFont, aArabic, { 280, 560, 840, 1120, 1400 }, true));
+        = exportPage(directedTextPage(aFont, aArabic, { 280, 560, 840, 1120, 1400 },
+                                       vcl::text::ComplexTextLayoutFlags::BiDiRtl));
     CPPUNIT_ASSERT(!aContent.empty());
 
     const std::vector<std::string> aTexts = objectsOfKind(aContent, "TextObject");
@@ -725,13 +731,66 @@ void TextMappingTest::testRtlRunUsesReadDirection()
     }
 }
 
+void TextMappingTest::testEditEngineRtlRunStartsAtItsLeftEdge()
+{
+    // VCL records where the run's origin is: `TextOriginLeft` says the point is
+    // the left edge of the run's advance box.  Writer records an RTL portion at
+    // the line end (BiDiRtl|BiDiStrong, no origin flag), EditEngine -- Draw and
+    // Impress -- records it at the left edge and sets the flag
+    // (`ImpEditEngine::ImplInitLayoutMode()`).  The exported object therefore
+    // starts one run width to the left of the recorded point for Writer and at
+    // the recorded point for Draw/Impress; taking the Writer convention for
+    // both moved the RTL run of a Draw page one run width to the left.
+    vcl::Font aFont(u"Liberation Serif"_ustr, Size(0, 280));
+    const OUString aArabic(u"\u0645\u0631\u062d\u0628\u0627"_ustr);
+    const std::vector<double> aDX{ 280, 560, 840, 1120, 1400 };
+    using vcl::text::ComplexTextLayoutFlags;
+    const std::string aWriter = exportPage(directedTextPage(
+        aFont, aArabic, aDX, ComplexTextLayoutFlags::BiDiRtl | ComplexTextLayoutFlags::BiDiStrong));
+    const std::string aEditEngine = exportPage(directedTextPage(
+        aFont, aArabic, aDX,
+        ComplexTextLayoutFlags::BiDiRtl | ComplexTextLayoutFlags::TextOriginLeft));
+    CPPUNIT_ASSERT(!aWriter.empty());
+    CPPUNIT_ASSERT(!aEditEngine.empty());
+
+    const std::vector<std::string> aWriterTexts = objectsOfKind(aWriter, "TextObject");
+    const std::vector<std::string> aEditEngineTexts = objectsOfKind(aEditEngine, "TextObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aWriterTexts.size());
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aEditEngineTexts.size());
+    for (const std::string& rText : { aWriterTexts.front(), aEditEngineTexts.front() })
+        CPPUNIT_ASSERT_EQUAL(std::string("180"), attribute(rText, "ReadDirection"));
+
+    const std::vector<double> aWriterBox = numbersIn(attribute(aWriterTexts.front(), "Boundary"));
+    const std::vector<double> aEditEngineBox
+        = numbersIn(attribute(aEditEngineTexts.front(), "Boundary"));
+    CPPUNIT_ASSERT_EQUAL(size_t(4), aWriterBox.size());
+    CPPUNIT_ASSERT_EQUAL(size_t(4), aEditEngineBox.size());
+    // Same size, and the EditEngine box starts exactly one run width (the local
+    // box width minus the two pads) right of Writer's.
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(aWriterBox[2], aEditEngineBox[2], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(aWriterBox[1], aEditEngineBox[1], 0.01);
+    const double nRunWidth = aEditEngineBox[2] - 2.0 * 0.25;
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(aWriterBox[0] + nRunWidth, aEditEngineBox[0], 0.03);
+
+    // The character positions are local and identical in both objects: the flag
+    // only moves the object, the run keeps its advance box.
+    const std::vector<std::string> aWriterCodes = objectsOfKind(aWriter, "TextCode");
+    const std::vector<std::string> aEditEngineCodes = objectsOfKind(aEditEngine, "TextCode");
+    CPPUNIT_ASSERT_EQUAL(aWriterCodes.size(), aEditEngineCodes.size());
+    for (size_t i = 0; i < aWriterCodes.size(); ++i)
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(numbersIn(attribute(aWriterCodes[i], "X")).front(),
+                                     numbersIn(attribute(aEditEngineCodes[i], "X")).front(),
+                                     0.001);
+}
+
 void TextMappingTest::testLatinRunOfRtlParagraphStaysHorizontal()
 {
     // A Latin run inside an RTL paragraph keeps the direction of its own text:
     // the layout mode alone must not make it a right to left run.
     vcl::Font aFont(u"Liberation Serif"_ustr, Size(0, 280));
-    const std::string aContent
-        = exportPage(directedTextPage(aFont, u"Latin"_ustr, { 280, 560, 840, 1120, 1400 }, true));
+    const std::string aContent = exportPage(directedTextPage(
+        aFont, u"Latin"_ustr, { 280, 560, 840, 1120, 1400 },
+        vcl::text::ComplexTextLayoutFlags::BiDiRtl));
     CPPUNIT_ASSERT(!aContent.empty());
 
     const std::vector<std::string> aTexts = objectsOfKind(aContent, "TextObject");

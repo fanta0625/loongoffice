@@ -13,6 +13,10 @@
 #   4. renders the first page with ofd-engine and with poppler at 96 and 144 dpi
 #      and reports the pixel difference.
 #
+# The same sample exists for Draw (``make-decoration-samples.py draw``); it runs
+# in validation/run-draw-ofd.sh together with the other Draw cases, because Draw
+# and Impress carry the same EditEngine text.
+#
 # Environment:
 #   TREE=<build tree>        default: this repository
 #   OFD_ENGINE=<dir>         directory with ofd-render and libofd.so

@@ -8,6 +8,11 @@ geometry next to it:
     make-decoration-samples.py writer  out.fodt
     make-decoration-samples.py calc    out.fods
     make-decoration-samples.py impress out.fodp
+    make-decoration-samples.py draw    out.fodg
+
+Draw and Impress carry the same EditEngine text (both are painted by sd), the
+Draw sample exists to prove that the decoration mapping does not depend on the
+presentation paint path.
 
 The markers are ``DECOR-<NAME>`` with ``<NAME>`` from :data:`CASES`; the
 acceptance script (``check-ofd-decorations.py``) knows what to expect for each
@@ -204,7 +209,8 @@ def build_calc():
 '''
 
 
-def build_impress():
+def slide_frames():
+    """The decorated text boxes of a slide or a Draw page."""
     frames = []
     for index, case in enumerate([c for c in CASES if c[0] not in WRITER_ONLY]):
         row, column = divmod(index, 2)
@@ -221,7 +227,11 @@ def build_impress():
      <text:p text:style-name="Box-Text">{body}</text:p>
     </draw:text-box>
    </draw:frame>''')
-    styles = '''
+    return chr(10).join(frames)
+
+
+def slide_styles():
+    return '''
    <style:style style:name="Box" style:family="graphic">
     <style:graphic-properties draw:fill="none" draw:stroke="none"
         style:vertical-pos="top" style:vertical-rel="page"
@@ -229,18 +239,26 @@ def build_impress():
    </style:style>
    <style:style style:name="Box-Text" style:family="paragraph">
     <style:text-properties fo:font-size="12pt"/>
-   </style:style>
+   </style:style>'''
+
+
+def slide_page_layout():
+    return '''
    <style:page-layout style:name="PL-Slide">
     <style:page-layout-properties fo:page-width="28cm" fo:page-height="15.8cm"
         style:print-orientation="landscape"/>
    </style:page-layout>'''
+
+
+def build_impress():
     return f'''<?xml version="1.0" encoding="UTF-8"?>
 <office:document {NS} office:mimetype="application/vnd.oasis.opendocument.presentation">
  <office:meta>
   <dc:title>Impress OFD text decorations</dc:title>
   <meta:generator>make-decoration-samples.py</meta:generator>
  </office:meta>
- <office:automatic-styles>{styles}{text_styles()}</office:automatic-styles>
+ <office:automatic-styles>{slide_page_layout()}{slide_styles()}
+ {text_styles()}</office:automatic-styles>
  <office:master-styles>
   <style:master-page style:name="Default" style:page-layout-name="PL-Slide"/>
  </office:master-styles>
@@ -248,7 +266,7 @@ def build_impress():
   <office:presentation>
    <draw:page draw:name="Decorations" draw:style-name="dp1"
        draw:master-page-name="Default">
-{chr(10).join(frames)}
+{slide_frames()}
    </draw:page>
   </office:presentation>
  </office:body>
@@ -256,12 +274,43 @@ def build_impress():
 '''
 
 
+def build_draw():
+    # The same EditEngine text as the Impress sample, on a Draw page: Draw and
+    # Impress share the sd painter, so the OFD mapping has to be identical.
+    return f'''<?xml version="1.0" encoding="UTF-8"?>
+<office:document {NS} office:mimetype="application/vnd.oasis.opendocument.graphics">
+ <office:meta>
+  <dc:title>Draw OFD text decorations</dc:title>
+  <meta:generator>make-decoration-samples.py</meta:generator>
+ </office:meta>
+ <office:styles/>
+ <office:automatic-styles>{slide_page_layout()}
+   <style:style style:name="dp1" style:family="drawing-page">
+    <style:drawing-page-properties draw:fill="solid" draw:fill-color="#ffffff"/>
+   </style:style>{slide_styles()}{text_styles()}</office:automatic-styles>
+ <office:master-styles>
+  <style:master-page style:name="Default" style:page-layout-name="PL-Slide"
+      draw:style-name="dp1"/>
+ </office:master-styles>
+ <office:body>
+  <office:drawing>
+   <draw:page draw:name="Decorations" draw:style-name="dp1"
+       draw:master-page-name="Default">
+{slide_frames()}
+   </draw:page>
+  </office:drawing>
+ </office:body>
+</office:document>
+'''
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('kind', choices=('writer', 'calc', 'impress'))
+    parser.add_argument('kind', choices=('writer', 'calc', 'impress', 'draw'))
     parser.add_argument('output')
     args = parser.parse_args()
-    builder = {'writer': build_writer, 'calc': build_calc, 'impress': build_impress}
+    builder = {'writer': build_writer, 'calc': build_calc, 'impress': build_impress,
+               'draw': build_draw}
     with open(args.output, 'w', encoding='utf-8') as stream:
         stream.write(builder[args.kind]())
     print(f'wrote {args.output} ({len(CASES)} decoration cases)')

@@ -162,26 +162,29 @@ def build_draw(target, images):
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         f'<office:document {DRAW_NS} office:version="1.3" '
         'office:mimetype="application/vnd.oasis.opendocument.graphics">'
+        # ODF requires office:styles before office:automatic-styles; with the
+        # styles element after the master pages the import does not register the
+        # page master and the page falls back to the default paper.
+        '<office:styles><style:default-style style:family="graphic">'
+        '<style:graphic-properties draw:stroke="none" draw:fill="none"/>'
+        "</style:default-style></office:styles>"
         '<office:automatic-styles>'
         + "".join(styles)
         + '<style:style style:name="tx" style:family="graphic">'
         '<style:graphic-properties/></style:style>'
         '<style:style style:name="dp1" style:family="drawing-page">'
         '<style:drawing-page-properties draw:fill="solid" draw:fill-color="#f0f0f0"/>'
-        # The page size of a Draw page is the page layout properties of its
-        # drawing page style.
-        '<style:page-layout-properties '
-        f'fo:page-width="290mm" fo:page-height="{height}mm" fo:margin="0mm"/>'
         "</style:style>"
+        # The page size of a Draw page is the page master its master page names
+        # (style:page-layout in the automatic styles).  A page layout inside the
+        # drawing page style is not valid ODF; the import then falls back to the
+        # default paper, which silently dropped the pictures of the last column.
         '<style:page-layout style:name="pm1"><style:page-layout-properties '
         f'fo:page-width="290mm" fo:page-height="{height}mm" fo:margin="0mm" '
         'style:print-orientation="portrait"/></style:page-layout>'
         "</office:automatic-styles>"
         '<office:master-styles><style:master-page style:name="mp1" '
         'style:page-layout-name="pm1" draw:style-name="dp1"/></office:master-styles>'
-        '<office:styles><style:default-style style:family="graphic">'
-        '<style:graphic-properties draw:stroke="none" draw:fill="none"/>'
-        "</style:default-style></office:styles>"
         '<office:body><office:drawing><draw:page draw:name="page1" '
         'draw:master-page-name="mp1" draw:style-name="dp1">' + "".join(frames) +
         "</draw:page></office:drawing></office:body></office:document>")

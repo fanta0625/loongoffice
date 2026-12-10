@@ -211,7 +211,7 @@ HarfBuzz 会把 `fi`、`ffi` 等连字排版成一个字形，VCL 因此只在�
 | Writer 竖排页面（`style:writing-mode="tb-rl"`） | `FONT` 的 `vertical=1`、`orientation=2700`，`TEXTARRAY` 的累积 dx 沿列方向递增，每列一个 run（列序从右到左） | `ReadDirection="90"`，`DeltaY` 逐字，`CharDirection` 按字形方向（CJK 0、拉丁/数字 90） |
 | Impress 竖排文本框（图形样式 `tb-rl`） | 同上，`orientation=-900`（即 2700），每行一个 `TEXTARRAY` | 同上 |
 | Writer 的「文字旋转 90°/270°」、Draw/Impress 的旋转文本 | `vertical=0`、`orientation=900`/`2700`，`TEXTARRAY` 沿 x 方向 | 保持现有映射：`CTM` 旋转 + `DeltaX`，**不**写成竖排 |
-| RTL 段落里的 run（`LAYOUTMODE` 带 `BiDiRtl`，文本首强字符为 RTL） | `LAYOUTMODE 3`（`BiDiRtl` + `BiDiStrong`），`TEXTARRAY` 按逻辑序、累积 dx 递增，起始点是**行尾**（VCL 从右往左画） | `ReadDirection="180"`，字符保持逻辑序，每字一个带绝对 `X` 的 `TextCode` |
+| RTL 段落里的 run（`LAYOUTMODE` 带 `BiDiRtl`，文本首强字符为 RTL） | Writer：`LAYOUTMODE 3`（`BiDiRtl` + `BiDiStrong`），`TEXTARRAY` 按逻辑序、累积 dx 递增，起始点是**行尾**（VCL 从右往左画）；EditEngine（Draw/Impress/Calc）与 drawinglayer：`LAYOUTMODE` 另有 `TextOriginLeft`（见下），起始点是 run 的**左端** | `ReadDirection="180"`，字符保持逻辑序，每字一个带绝对 `X` 的 `TextCode` |
 | RTL 段落里的拉丁 run | `LAYOUTMODE 2`（只有 `BiDiStrong`） | 普通横排输出，不写 `ReadDirection` |
 | Calc 竖排（堆叠）单元格 | **只有逐字形 `TEXTARRAY`**（每字一个动作，字体 `vertical=0`、`orientation=0`），布局信息已在录制时丢失 | 每个动作照旧导出为一个 `TextObject`，位置来自记录的点，字形保持直立（与 PDF 一致）；不推断竖排 |
 | Calc 旋转单元格（`style:rotation-angle`） | `FONT` 的 `orientation=900`/`2700`，单个 `TEXT` 动作 | 与 Writer 旋转文本相同：`CTM` 旋转 + `DeltaX` |
@@ -226,11 +226,13 @@ HarfBuzz 会把 `fi`、`ffi` 等连字排版成一个字形，VCL 因此只在�
 RTL run 的细节：
 
 - 判定：`LAYOUTMODE` 的 `BiDiRtl` 位 + 文本的第一个强字符是 RTL（`u_charDirection()`）。只看布局标志会把 RTL 段落里的拉丁 run 也反转。
-- 位置：RTL run 记录的点是它的**右端**，`ReadDirection="180"` 让 run 向左展开；`Boundary` 相应整体左移一个 run 宽度。
-- 每个字符一个 `TextCode`：VCL 的 dx 是逻辑序的累积宽度，字符 i 的墨迹起点是 `行尾 - 累积(i)`，而 OFD 的 `DeltaX` 是“画完本字后前进的宽度”，两者错开一个字宽，无法用一个 `DeltaX` 数组表达。逐字写绝对 `X` 后，阅读器（以及 ofd-engine）得到的位置与 VCL 一致，文本顺序仍然是逻辑序，**不会二次反转**。
+- 位置取决于**录制点在哪一端**，而这个信息 VCL 自己就写在 `LAYOUTMODE` 里：`ComplexTextLayoutFlags::TextOriginLeft` 表示记录的点是 run 前进框的**左端**，没有它则表示从**右端**记录。`ReadDirection="180"` 让 run 从记录点向左展开，所以只有右端录制的 run 才把 `Boundary` 整体左移一个 run 宽度（`addTextObject()` 里的 `bTextOriginLeft`）。
+  - Writer 的 RTL portion 从行尾记录（`LAYOUTMODE` 为 `BiDiRtl|BiDiStrong`，没有起点标志），要左移。
+  - EditEngine（Draw/Impress 的文本框与大纲、Calc 的 EditEngine 文本）在 `ImpEditEngine::ImplInitLayoutMode()` 里一律加 `BiDiRtl|TextOriginLeft`，drawinglayer 的 `VclProcessor2D::processTextSimple()` 也一样，它们从 run 的左端记录，**不能**左移；按 Writer 的约定处理会把整段 RTL 文本推到左边一个 run 宽度（Draw 实测偏移 35.5 mm，落到文本框外）。
+- 每个字符一个 `TextCode`：VCL 的 dx 是逻辑序的累积宽度，字符 i 的墨迹起点是 `run 起点 ± 累积(i)`，而 OFD 的 `DeltaX` 是“画完本字后前进的宽度”，两者错开一个字宽，无法用一个 `DeltaX` 数组表达。逐字写绝对 `X` 后，阅读器（以及 ofd-engine）得到的位置与 VCL 一致，文本顺序仍然是逻辑序，**不会二次反转**。两种起点录制的逐字 `X` 都是 `run 宽度 - 累积(i)`（对象局部坐标），差别只在 `Boundary` 与 `CTM` 的定位。
 - `DeltaX`/`DeltaY` 不出负值。
 
-检查入口：`validation/run-ofd-vertical.sh`（`make-vertical-samples.py` 生成 Writer/Impress/Calc 竖排与 RTL 样张，`check-ofd-vertical.py` 检查 `ReadDirection`/`CharDirection`/`DeltaY`/字符顺序，再与原生 PDF 逐页渲染比对）。
+检查入口：`validation/run-ofd-vertical.sh`（`make-vertical-samples.py` 生成 Writer/Impress/Calc 竖排与 RTL 样张，`check-ofd-vertical.py` 检查 `ReadDirection`/`CharDirection`/`DeltaY`/字符顺序，再与原生 PDF 逐页渲染比对）；Draw 的竖排与 RTL 在 `validation/run-draw-ofd.sh` 里用同一脚本的 `draw-vertical`/`draw-rtl` 用例检查（`draw-rtl` 还断言 RTL 对象不会跑到文本框左侧，防的正是起点约定回归）。
 
 ### 字体与符号
 
@@ -376,6 +378,7 @@ Doc_0/Res/image_N.png
 - Calc 的打印选项（`IsSuppressEmptyPages`、`PrintContent`、`PageRange`、`EvenOdd` 等）没有接入 FilterData，输出固定使用 Calc 原生 PDF 导出的缺省值，保证两种格式的页数与页序一致；要改变空白页或页面范围应修改文档的打印区域/页面样式，或用 `Selection` 导出指定范围。
 - Calc 与 PDF 导出一样只输出静态页面内容：批注（默认不打印）、超链接、表单控件、数据有效性提示等没有交互语义；图表与嵌入对象按 Calc 的打印结果输出。
 - 渐变填充、阴影、纹理填充、图案遮罩、`ARC/PIE/CHORD` 走局部栅格化（矢量性丢失，但范围受限）。
+- 位图填充（`draw:fill="bitmap"`）是 VCL 逐瓦片重放的：Draw/Impress 的一个 75 × 65 mm 位图填充块记录成约 200 个位图动作，导出就得到同样多的 `ImageObject`（资源按内容去重，对象数不变）。像素与 PDF 一致，只是页面 XML 变大；要减少对象数得在录制侧把填充整理成一张图，导出层不做启发式合并。
 - 文本装饰：
   - Writer 没有删除线颜色（`SvxCrossedOutItem` 只有样式），ODF 也会丢掉 `style:text-line-through-color`；删除线因此始终用文字颜色，与 Writer 自己的 PDF 一致。
   - 波浪线用三角波折线近似 VCL 的逐像素折线：幅度与 VCL 的度量值一致（HarfBuzz 字体为 2 倍下划线厚，其余为降部一半），水平周期按 1/300 英寸的像素常量取 `2*(峰谷高 + 2 像素)`，与 PDF 的差异在 25% 以内。双线在小字号（如 6 pt）时两条线的间距按同一像素常量变大，渲染时可能连成一条；VCL 用目标设备像素计算，差异不超过一个像素。
@@ -390,7 +393,7 @@ Doc_0/Res/image_N.png
   - 旋转图片在记录侧已经是旋转后的位图（VCL 的 `DrawTransformedBitmapEx()` 在写 metafile 时把像素转好），所以 OFD 里是一张轴对齐的 PNG。90/180/270 度的像素无损；任意角度按源像素分辨率旋转，四周是透明像素，放大到 96 dpi 以上渲染时比原生 PDF（原始图片 + 旋转矩阵）略模糊，这是 VCL 记录的精度上限，不是映射引入的。
   - 只有宽高都大于 1 像素的位图才会被裁剪（`addImage()` 的比例换算需要），1 像素高的图片在裁剪+镜像时保持整幅，实际文档不会出现这种资源。
   - 裁剪边界按 `vcl::Region` 换算，矩形 region 的右/下边是闭区间，裁剪边界因此比 VCL 少一个逻辑单位（1/100 mm 坐标下 0.01 mm）；`ImageMappingTest` 的裁剪用例为此用 0.015 mm 的容差，非裁剪用例是 0.005 mm。
-  - **旋转 + 裁剪的图片在录制侧就丢掉了裁剪。** Draw/Impress 把「非 90° 倍数旋转**且**被裁剪」的图形画成一条目标框比可见区更大的位图图元，再用一个**轴对齐**的裁剪区限制可见范围（metafile 的 `MetaClipRegionAction` 只保存矩形），旋转后的裁剪四边形因此退化成它的外接矩形，四角本该被裁掉的内容重新露出来。重放（也就是 OFD 导出，和打印一样）只能忠实执行这条记录：`validation/run-impress-elements-ofd.sh` 里 60 × 45 mm 的同一张图，未裁剪 0.90 %、水平镜像 0.76 %、垂直镜像 0.16 %、90° 旋转 2.05 %、30° 旋转 0.51 %、裁剪 0.12 %、裁剪+镜像 0.22 %，而 15° 旋转 + 四边裁剪的那张是 24.85 %。把录制下来的位图按裁剪区手工重放（居中裁 54.9 % × 63.5 % 再拉伸到可见框）与 OFD 渲染的平均差 3.4/255、与 PDF 渲染差 43.7/255，所以导出层是忠实重放，缺陷在录制侧（`OutputDevice::DrawTransformedBitmapEx()` 与旋转裁剪区的降级），Draw 与 Impress 相同（同一组 60 × 45 mm 图在 Draw 下同样是 2.8 % / 26.3 % / 2.3 %），需要单独在 vcl/drawinglayer 修，**不要在 `filter/source/ofd` 里猜裁剪**（记录里没有这个信息）。
+  - **旋转 + 裁剪的图片在录制侧就丢掉了裁剪。** Draw/Impress 把「非 90° 倍数旋转**且**被裁剪」的图形画成一条目标框比可见区更大的位图图元，再用一个**轴对齐**的裁剪区限制可见范围（metafile 的 `MetaClipRegionAction` 只保存矩形），旋转后的裁剪四边形因此退化成它的外接矩形，四角本该被裁掉的内容重新露出来。重放（也就是 OFD 导出，和打印一样）只能忠实执行这条记录：`validation/run-impress-elements-ofd.sh` 里 60 × 45 mm 的同一张图，未裁剪 0.90 %、水平镜像 0.76 %、垂直镜像 0.16 %、90° 旋转 2.05 %、30° 旋转 0.51 %、裁剪 0.12 %、裁剪+镜像 0.22 %，而 15° 旋转 + 四边裁剪的那张是 24.85 %。把录制下来的位图按裁剪区手工重放（居中裁 54.9 % × 63.5 % 再拉伸到可见框）与 OFD 渲染的平均差 3.4/255、与 PDF 渲染差 43.7/255，所以导出层是忠实重放，缺陷在录制侧（`OutputDevice::DrawTransformedBitmapEx()` 与旋转裁剪区的降级），Draw 与 Impress 相同（同一组图在 Draw 下：未裁剪 5.1 %、裁剪+垂直镜像 3.8 %、15° 旋转 + 四边裁剪 24.4 %，见 `validation/run-draw-ofd.sh`），需要单独在 vcl/drawinglayer 修，**不要在 `filter/source/ofd` 里猜裁剪**（记录里没有这个信息）。
 - 表格（Writer 的跨页拆行、重复标题行、合并单元格，Calc 的重复标题行与合并单元格）：版式完全来自模块，导出只写每页的图元，页序、行高、拆行位置与 PDF 一致。剩余差异：
   - 单元格文字超出**固定行高**时 Writer 只给该行设裁剪区（`SwSaveClip`/`CLIPREGION`），导出写成文字的 `Clips`；不实现 `Clips` 的阅读器（实测 ofdrw）会把这段文字画到单元格之外，`ofd-engine` 与 PDF 一致。
   - 边框宽度与位置来自模块的像素对齐，录制设备用 720 dpi 参考设备（见「映射规则」）后与 PDF 的差异在 1/720 英寸以内；虚线/点线的节距直接来自记录的 `LineInfo`，与 PDF 相同。
@@ -463,6 +466,25 @@ make CppunitTest_filter_ofd
 # （validation/check-ofd-images.py），并在 96 dpi 下用 ofd-engine 与 poppler 比较
 #   PROGRAM=<build tree>/instdir/program DIFF_LIMIT=3.0 \
 #       validation/run-ofd-images.sh /tmp/image-accept
+
+# Draw 共通图元回归（D1）
+#   TextMappingTest          RTL run 的起点约定：Writer 从行尾记录（左移一个 run
+#                            宽度）与 EditEngine/drawinglayer 从 run 左端记录（不左移，
+#                            TextOriginLeft）各自得到正确的 Boundary
+#   DecorationTest / ImageMappingTest  与其它模块共用，见上
+make CppunitTest_filter_ofd
+
+# Draw 端到端：三份 Draw 样张 → OFD + 原生 PDF
+#   装饰  validation/make-decoration-samples.py draw（下划线/删除线/上划线/
+#         着重号/阴影/浮雕/空心字，22 个用例，check-ofd-decorations.py）、
+#   图元  validation/make-draw-samples.py（字符缩放 100/50/150/58 %、字符背景、
+#         实线/发丝线/点线/虚线/点划线/双点划线/粗线、线性/放射/轴向渐变、
+#         网纹/位图填充、40 % 透明的填充、竖排与 RTL，check-draw-ofd.py 与
+#         check-ofd-vertical.py 的 draw-vertical/draw-rtl）、
+#   图片  validation/make-image-samples.py（镜像/裁剪/旋转/旋转+裁剪）
+# 每页再在 96/144 dpi 下用 ofd-engine 与 poppler 逐页比较（差异上限 3 %）
+#   PROGRAM=<build tree>/instdir/program DIFF_LIMIT=3.0 \
+#       validation/run-draw-ofd.sh /tmp/draw-accept
 
 # 目录与链接（C11）
 #   OfdPackageTest          目录的嵌套结构与转义、无目标项不写 Actions、跳过层级被压平、

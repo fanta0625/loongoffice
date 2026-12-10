@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Checks the vertical and RTL text of an OFD package.
 
-    check-ofd-vertical.py <package.ofd> <case>
+    check-ofd-vertical.py <package.ofd> <case> [page]
 
-``case`` is one of the samples of validation/make-vertical-samples.py:
+``case`` is one of the samples of validation/make-vertical-samples.py, or of
+the Draw sample of validation/make-draw-samples.py (``draw-vertical`` and
+``draw-rtl``, page 4):
 
 ``writer-vertical``
     Writer's vertical page: the columns must be written with the OFD vertical
@@ -12,6 +14,9 @@
     (``CharDirection="90"``).
 ``impress-vertical``
     A vertical text box of Impress records the same way.
+``draw-vertical``
+    A vertical text box of Draw records the same way (Draw and Impress share
+    the EditEngine and the sd painter).
 ``calc-vertical``
     Calc's stacked and rotated cell text is recorded as one text action per
     character without any layout information; the export can only keep the
@@ -20,6 +25,11 @@
 ``rtl``
     RTL paragraphs: ``ReadDirection="180"``, the characters in logical order and
     no negative advance.
+``draw-rtl``
+    Draw's RTL paragraphs.  Draw records the origin of an RTL run at its left
+    edge (``ComplexTextLayoutFlags::TextOriginLeft``) while Writer records it at
+    the line end, so this case also covers the placement: the run has to start
+    at the recorded point instead of one run width to its left.
 
 The exit status is 1 when an expectation does not hold.
 """
@@ -116,19 +126,42 @@ def check_rtl(content):
                        'rtl: negative advance in %s' % name)
 
 
+#: Left edge of the two RTL text frames of the Draw sample (page 4 of
+#: validation/make-draw-samples.py).  The frames hold a Latin marker run and the
+#: Arabic run after it, so no RTL object may start left of that edge.  This is
+#: what catches a regression of the RTL origin: Draw records an RTL run at its
+#: left edge, placing it like a Writer run (which is recorded at the line end)
+#: moves it one run width to the left, out of its frame.
+DRAW_RTL_FRAME_X = 120.0
+
+
+def check_draw_rtl(content):
+    check_rtl(content)
+    for obj in objects(content, 'TextObject'):
+        if attribute(obj, 'ReadDirection') != '180':
+            continue
+        box = numbers(attribute(obj, 'Boundary'))
+        expect(box and box[0] >= DRAW_RTL_FRAME_X - 0.1,
+               'draw-rtl: an RTL run starts at %.2f mm, left of its text frame (%.1f mm)'
+               % (box[0] if box else 0.0, DRAW_RTL_FRAME_X))
+
+
 def main():
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4):
         print(__doc__)
         return 2
     package, case = sys.argv[1], sys.argv[2]
+    page = int(sys.argv[3]) if len(sys.argv) == 4 else 0
     try:
-        content = page_content(package)
-        if case in ('writer-vertical', 'impress-vertical'):
+        content = page_content(package, page)
+        if case in ('writer-vertical', 'impress-vertical', 'draw-vertical'):
             check_vertical(content, case)
         elif case == 'calc-vertical':
             check_calc(content)
         elif case == 'rtl':
             check_rtl(content)
+        elif case == 'draw-rtl':
+            check_draw_rtl(content)
         else:
             raise Failure('unknown case %s' % case)
     except Failure as failure:

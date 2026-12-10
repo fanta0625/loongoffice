@@ -2513,17 +2513,29 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
         }
 
         // A run of RTL text is recorded in logical order with cumulative, left
-        // to right DX positions, while VCL paints it from the right edge
-        // leftwards: the recorded point of an RTL run is its right edge.  OFD
-        // has ReadDirection for exactly that, the run starts at the recorded
+        // to right DX positions, while VCL paints it from its origin leftwards.
+        // OFD has ReadDirection for exactly that, the run starts at the recorded
         // point and advances against the local x axis.  Every character gets its
         // own TextCode, because the advance that OFD applies after a character
         // is the width of the *next* one in visual order.
+        //
+        // Where the recorded point is depends on who recorded the run, and VCL
+        // says so itself: `ComplexTextLayoutFlags::TextOriginLeft` marks a run
+        // whose point is the left edge of its advance box, everything else is
+        // recorded from its right edge.  Writer records RTL portions at the line
+        // end (no origin flag, BiDiRtl|BiDiStrong), while EditEngine -- Draw and
+        // Impress -- always sets `TextOriginLeft` (`ImpEditEngine::ImplInitLayoutMode()`,
+        // `Outliner`), so their RTL runs start at the left edge.  Only the latter
+        // need no shift; subtracting the run width from a left origin moves the
+        // text one run width to the left of where VCL paints it.
         const bool bRtl = std::abs(nOrientation) < 1e-9
                           && (rState.layoutMode & vcl::text::ComplexTextLayoutFlags::BiDiRtl)
                                  != vcl::text::ComplexTextLayoutFlags::Default
                           && isRtlText(aText);
-        if (bRtl)
+        const bool bTextOriginLeft
+            = (rState.layoutMode & vcl::text::ComplexTextLayoutFlags::TextOriginLeft)
+              != vcl::text::ComplexTextLayoutFlags::Default;
+        if (bRtl && !bTextOriginLeft)
             aPlacement.x -= nTextWidth;
 
         TextObject aObject;
