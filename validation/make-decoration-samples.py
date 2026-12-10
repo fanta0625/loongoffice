@@ -62,11 +62,39 @@ CASES = [
     ('RELIEF-ENGRAVED', 'style:font-relief="engraved"'),
     ('WORD-LINE', 'style:text-underline-style="solid" '
                   'style:text-underline-mode="skip-white-space"'),
+    # Outlined text (Draw's outline font) is emitted as glyph contours, VCL still
+    # draws its text lines and emphasis marks.
+    ('OUTLINE-UNDERLINE', 'style:text-outline="true" '
+                          'style:text-underline-style="solid"'),
+    ('OUTLINE-EMPHASIS', 'style:text-outline="true" '
+                         'style:text-emphasize="dot above"'),
+    # Writer's rotated characters: the run is placed by a CTM, its decoration
+    # follows the baseline.  Writer only, the other modules ignore the property.
+    ('ROT-CHAR-90', 'style:text-rotation-angle="90" '
+                    'style:text-rotation-scale="line-height" '
+                    'style:text-underline-style="solid"'),
 ]
+
+#: Cases that only the Writer sample carries.
+WRITER_ONLY = {'ROT-CHAR-90'}
+
+#: Cases whose decorated part is outlined: the marker itself stays normal text
+#: so that the acceptance script can still find the run.
+OUTLINED = {'OUTLINE-UNDERLINE', 'OUTLINE-EMPHASIS'}
 
 
 def marker(case):
     return f'DECOR-{case[0]}'
+
+
+def decorated_run(case):
+    """The decorated text of one case; outlined cases keep the marker plain."""
+    name = case[0]
+    if name in OUTLINED:
+        # The marker stays selectable normal text, the following run carries the
+        # outline and the decoration.
+        return f'<text:span text:style-name="T-{name}">outlined</text:span>'
+    return f'<text:span text:style-name="T-{name}">{marker(case)}</text:span>'
 
 
 def text_styles(indent='   '):
@@ -82,13 +110,18 @@ def text_styles(indent='   '):
 def writer_body():
     paragraphs = []
     for case in CASES:
-        text = f'{marker(case)} the quick brown fox jumps over the lazy dog'
-        if case[0] == 'WORD-LINE':
-            text = f'{marker(case)} writer word underline sample'
-        paragraphs.append(
-            f'  <text:p text:style-name="Standard">'
-            f'<text:span text:style-name="T-{case[0]}">{text}</text:span>'
-            f'</text:p>')
+        name = case[0]
+        if name in OUTLINED:
+            # The marker stays plain selectable text, the following run carries
+            # the outline and the decoration.
+            body = f'{marker(case)}  {decorated_run(case)}'
+        elif name == 'WORD-LINE':
+            body = (f'<text:span text:style-name="T-WORD-LINE">{marker(case)}'
+                    f' writer word underline sample</text:span>')
+        else:
+            body = (f'<text:span text:style-name="T-{name}">{marker(case)}'
+                    f' the quick brown fox jumps over the lazy dog</text:span>')
+        paragraphs.append(f'  <text:p text:style-name="Standard">{body}</text:p>')
     return '\n'.join(paragraphs)
 
 
@@ -130,10 +163,15 @@ def build_writer():
 def build_calc():
     rows = []
     for case in CASES:
-        text = f'{marker(case)} calc sample'
+        if case[0] in WRITER_ONLY:
+            continue
+        if case[0] in OUTLINED:
+            body = f'{marker(case)}  {decorated_run(case)}'
+        else:
+            body = f'{decorated_run(case)} calc sample'
         rows.append(f'''    <table:table-row>
      <table:table-cell table:style-name="Cell" office:value-type="string">
-      <text:p text:style-name="Cell"><text:span text:style-name="T-{case[0]}">{text}</text:span></text:p>
+      <text:p text:style-name="Cell">{body}</text:p>
      </table:table-cell>
     </table:table-row>''')
     styles = '''
@@ -168,13 +206,19 @@ def build_calc():
 
 def build_impress():
     frames = []
-    for index, case in enumerate(CASES):
+    for index, case in enumerate([c for c in CASES if c[0] not in WRITER_ONLY]):
         row, column = divmod(index, 2)
-        frames.append(f'''   <draw:frame draw:style-name="Box" draw:text-style-name="Box"
+        # Keep the run short: the frames are 1 cm high and 1.4 cm apart, so a
+        # wrapped line would overlap the next frame.
+        if case[0] in OUTLINED:
+            body = f'{marker(case)}  {decorated_run(case)}'
+        else:
+            body = decorated_run(case)
+        frames.append(f'''   <draw:frame draw:style-name="Box" draw:text-style-name="Box-Text"
        svg:width="12cm" svg:height="1cm" svg:x="{1 + column * 13}cm"
        svg:y="{1 + row * 1.4}cm">
     <draw:text-box>
-     <text:p><text:span text:style-name="T-{case[0]}">{marker(case)} impress sample</text:span></text:p>
+     <text:p text:style-name="Box-Text">{body}</text:p>
     </draw:text-box>
    </draw:frame>''')
     styles = '''

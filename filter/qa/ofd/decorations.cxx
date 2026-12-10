@@ -14,6 +14,7 @@
 
 #include <filter/ofd/OfdPackage.hxx>
 
+#include <i18nlangtag/lang.h>
 #include <tools/fract.hxx>
 #include <tools/mapunit.hxx>
 #include <tools/stream.hxx>
@@ -224,6 +225,7 @@ public:
     void testDoubleUnderline();
     void testDottedUnderline();
     void testDashedUnderline();
+    void testMoreDashStyles();
     void testWaveUnderline();
     void testStrikeoutAndOverline();
     void testDecorationColors();
@@ -235,6 +237,13 @@ public:
     void testRelief();
     void testTextBackground();
     void testRotatedDecoration();
+    void testRotatedTextPlacement();
+    void testOutlineTextLines();
+    void testOutlineEmphasisMark();
+    void testOutlineTextBackground();
+    void testOutlineShadow();
+    void testVerticalUnderlineAbove();
+    void testDecorationColorFallbacks();
 
     CPPUNIT_TEST_SUITE(DecorationTest);
     CPPUNIT_TEST(testSingleUnderline);
@@ -242,6 +251,7 @@ public:
     CPPUNIT_TEST(testDoubleUnderline);
     CPPUNIT_TEST(testDottedUnderline);
     CPPUNIT_TEST(testDashedUnderline);
+    CPPUNIT_TEST(testMoreDashStyles);
     CPPUNIT_TEST(testWaveUnderline);
     CPPUNIT_TEST(testStrikeoutAndOverline);
     CPPUNIT_TEST(testDecorationColors);
@@ -253,6 +263,13 @@ public:
     CPPUNIT_TEST(testRelief);
     CPPUNIT_TEST(testTextBackground);
     CPPUNIT_TEST(testRotatedDecoration);
+    CPPUNIT_TEST(testRotatedTextPlacement);
+    CPPUNIT_TEST(testOutlineTextLines);
+    CPPUNIT_TEST(testOutlineEmphasisMark);
+    CPPUNIT_TEST(testOutlineTextBackground);
+    CPPUNIT_TEST(testOutlineShadow);
+    CPPUNIT_TEST(testVerticalUnderlineAbove);
+    CPPUNIT_TEST(testDecorationColorFallbacks);
     CPPUNIT_TEST_SUITE_END();
 };
 
@@ -364,6 +381,49 @@ void DecorationTest::testDashedUnderline()
     const double nLineWidth = std::stod(attribute(aPaths.front(), "LineWidth"));
     CPPUNIT_ASSERT_DOUBLES_EQUAL(std::max(1.0, 4.0 * nLineWidth), aDashes[0], 0.01);
     CPPUNIT_ASSERT_DOUBLES_EQUAL(std::max(0.5, 1.5 * nLineWidth), aDashes[1], 0.01);
+}
+
+void DecorationTest::testMoreDashStyles()
+{
+    // The remaining VCL line styles: long dash (2 mm / 1 mm), dash dot and
+    // double dash dot, whose segment counts follow ImplDrawStraightTextLine().
+    // Style, number of DashPattern entries and the index of the long dash.
+    struct Style
+    {
+        FontLineStyle style;
+        size_t entries;
+        size_t dash;
+    };
+    const Style aStyles[] = { { LINESTYLE_LONGDASH, 2, 0 },
+                              { LINESTYLE_DASHDOT, 4, 2 },
+                              { LINESTYLE_DASHDOTDOT, 6, 4 } };
+    for (const auto& rStyle : aStyles)
+    {
+        const FontLineStyle eStyle = rStyle.style;
+        vcl::Font aFont(decorationFont());
+        aFont.SetUnderline(eStyle);
+        const std::string aContent = exportPage(textPage(aFont, u"Dashes"_ustr, {}));
+        CPPUNIT_ASSERT(!aContent.empty());
+
+        const std::vector<std::string> aPaths = objectsOfKind(aContent, "PathObject");
+        CPPUNIT_ASSERT_EQUAL(size_t(1), aPaths.size());
+        const std::vector<double> aDashes = numbers(attribute(aPaths.front(), "DashPattern"));
+        CPPUNIT_ASSERT_EQUAL(rStyle.entries, aDashes.size());
+        const double nLineWidth = std::stod(attribute(aPaths.front(), "LineWidth"));
+        if (eStyle == LINESTYLE_LONGDASH)
+        {
+            CPPUNIT_ASSERT_DOUBLES_EQUAL(std::max(2.0, 6.0 * nLineWidth), aDashes[0], 0.01);
+            CPPUNIT_ASSERT_DOUBLES_EQUAL(std::max(1.0, 2.0 * nLineWidth), aDashes[1], 0.01);
+        }
+        else
+        {
+            // The dash of the dash dot styles is the long one, the dots are as
+            // long as the line is thick.
+            CPPUNIT_ASSERT_DOUBLES_EQUAL(std::max(1.0, 4.0 * nLineWidth),
+                                         aDashes[rStyle.dash], 0.01);
+            CPPUNIT_ASSERT_DOUBLES_EQUAL(nLineWidth, aDashes[0], 0.01);
+        }
+    }
 }
 
 void DecorationTest::testWaveUnderline()
@@ -632,6 +692,240 @@ void DecorationTest::testRotatedDecoration()
     // boundary is the advance of the run and clearly larger than the width.
     CPPUNIT_ASSERT_GREATER(aBox[2], aBox[3]);
     CPPUNIT_ASSERT_GREATER(15.0, aBox[3]);
+}
+
+void DecorationTest::testRotatedTextPlacement()
+{
+    // A rotated run is placed by its Boundary plus the CTM
+    // (page = Boundary.topLeft + CTM * local); readers clip the local geometry to
+    // the Boundary, so the baseline of the run has to end up inside that box.
+    vcl::Font aFont(decorationFont());
+    aFont.SetUnderline(LINESTYLE_SINGLE);
+    aFont.SetOrientation(900_deg10);
+    const std::string aContent = exportPage(textPage(aFont, u"Rotated"_ustr, {}));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<std::string> aTexts = objectsOfKind(aContent, "TextObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aTexts.size());
+    const std::vector<double> aBox = boundary(aTexts.front());
+    CPPUNIT_ASSERT_EQUAL(size_t(4), aBox.size());
+
+    const std::vector<double> aCtm = numbers(attribute(aTexts.front(), "CTM"));
+    CPPUNIT_ASSERT_EQUAL(size_t(6), aCtm.size());
+    const size_t nCode = aTexts.front().find("<ofd:TextCode");
+    CPPUNIT_ASSERT(nCode != std::string::npos);
+    const std::string aCodeTag
+        = aTexts.front().substr(nCode, aTexts.front().find('>', nCode) - nCode);
+    const double nLocalX = std::stod(attribute(aCodeTag, "X"));
+    const double nLocalY = std::stod(attribute(aCodeTag, "Y"));
+    const double nPageX = aBox[0] + aCtm[0] * nLocalX + aCtm[2] * nLocalY;
+    const double nPageY = aBox[1] + aCtm[1] * nLocalX + aCtm[3] * nLocalY;
+    CPPUNIT_ASSERT_GREATER(aBox[0] - 0.01, nPageX);
+    CPPUNIT_ASSERT_LESS(aBox[0] + aBox[2] + 0.01, nPageX);
+    CPPUNIT_ASSERT_GREATER(aBox[1] - 0.01, nPageY);
+    CPPUNIT_ASSERT_LESS(aBox[1] + aBox[3] + 0.01, nPageY);
+
+    // The underline is page space geometry next to the text, so it has to be
+    // inside the same area as the text object (rotated by 90 degrees it is a
+    // vertical line as long as the run).
+    const std::vector<std::string> aPaths = objectsOfKind(aContent, "PathObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aPaths.size());
+    const std::vector<double> aLine = boundary(aPaths.front());
+    CPPUNIT_ASSERT_GREATER(aBox[0] - 1.0, aLine[0]);
+    CPPUNIT_ASSERT_LESS(aBox[0] + aBox[2] + 1.0, aLine[0]);
+    CPPUNIT_ASSERT_GREATER(aBox[1] - 1.0, aLine[1]);
+    CPPUNIT_ASSERT_LESS(aBox[1] + aBox[3] + 1.0, aLine[1]);
+    CPPUNIT_ASSERT_LESS(1.0, aLine[2]);
+    CPPUNIT_ASSERT_GREATER(10.0, aLine[3]);
+}
+
+void DecorationTest::testOutlineTextLines()
+{
+    // Outlined text (Draw's "outline font") is emitted as glyph contours, but
+    // VCL still draws its text lines: OutputDevice::ImplDrawTextDirect() calls
+    // ImplDrawTextLines() after DrawText() for outline runs as well.
+    vcl::Font aFont(decorationFont());
+    aFont.SetOutline(true);
+    aFont.SetUnderline(LINESTYLE_SINGLE);
+    aFont.SetOverline(LINESTYLE_SINGLE);
+    aFont.SetStrikeout(STRIKEOUT_SINGLE);
+    const std::string aContent = exportPage(textPage(aFont, u"Outline"_ustr, {}));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    // The run is not selectable text any more, the glyphs are contours.
+    CPPUNIT_ASSERT(objectsOfKind(aContent, "TextObject").empty());
+
+    const std::vector<std::string> aPaths = objectsOfKind(aContent, "PathObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(4), aPaths.size());
+
+    const double nBaseline = double(constBaseline) / 1440.0 * 25.4;
+    size_t nUnderline = 0;
+    size_t nOverline = 0;
+    size_t nStrikeout = 0;
+    size_t nGlyphs = 0;
+    for (const auto& rPath : aPaths)
+    {
+        // Every object of the run is vector geometry: the contours are stroked
+        // glyph outlines, the text lines are one straight sub path each.
+        CPPUNIT_ASSERT_EQUAL(std::string("false"), attribute(rPath, "Fill"));
+        CPPUNIT_ASSERT_EQUAL(std::string("true"), attribute(rPath, "Stroke"));
+        if (countCommands(rPath, 'M') != 1 || countCommands(rPath, 'L') != 1)
+        {
+            ++nGlyphs;
+            continue;
+        }
+        // The strikeout crosses the text just above the baseline, the overline
+        // sits above the ascent.
+        const std::vector<double> aBox = boundary(rPath);
+        if (aBox[1] > nBaseline)
+            ++nUnderline;
+        else if (aBox[1] + aBox[3] < nBaseline - 2.5)
+            ++nOverline;
+        else
+            ++nStrikeout;
+    }
+    CPPUNIT_ASSERT_EQUAL(size_t(1), nGlyphs);
+    CPPUNIT_ASSERT_EQUAL(size_t(1), nUnderline);
+    CPPUNIT_ASSERT_EQUAL(size_t(1), nOverline);
+    CPPUNIT_ASSERT_EQUAL(size_t(1), nStrikeout);
+}
+
+void DecorationTest::testOutlineEmphasisMark()
+{
+    // VCL draws the emphasis marks of an outline run too
+    // (ImplDrawTextDirect() calls ImplDrawEmphasisMarks() before the glyphs
+    // become contours).
+    vcl::Font aFont(decorationFont());
+    aFont.SetOutline(true);
+    aFont.SetEmphasisMark(FontEmphasisMark::Dot);
+    const std::string aContent = exportPage(textPage(aFont, u"Marks"_ustr, {}));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<std::string> aPaths = objectsOfKind(aContent, "PathObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aPaths.size());
+    CPPUNIT_ASSERT(objectsOfKind(aContent, "TextObject").empty());
+    size_t nMarks = 0;
+    for (const auto& rPath : aPaths)
+    {
+        if (attribute(rPath, "Fill") != "true")
+            continue;
+        ++nMarks;
+        // One dot per character, all in one filled path.
+        CPPUNIT_ASSERT_EQUAL(size_t(5), countCommands(rPath, 'M'));
+        const std::vector<double> aBox = boundary(rPath);
+        const double nBaseline = double(constBaseline) / 1440.0 * 25.4;
+        CPPUNIT_ASSERT_LESS(nBaseline, aBox[1] + aBox[3]);
+    }
+    CPPUNIT_ASSERT_EQUAL(size_t(1), nMarks);
+}
+
+void DecorationTest::testOutlineTextBackground()
+{
+    // The text background of OutputDevice::ImplDrawTextBackground() covers the
+    // run for outlined text as well.
+    vcl::Font aFont(decorationFont());
+    aFont.SetOutline(true);
+    const std::string aContent = exportPage(textPage(
+        aFont, u"Background"_ustr, {}, [](VirtualDevice& rDevice) {
+            rDevice.SetTextFillColor(COL_YELLOW);
+        }));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<std::string> aPaths = objectsOfKind(aContent, "PathObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aPaths.size());
+    // The background is the only filled object and it is painted first.
+    CPPUNIT_ASSERT_EQUAL(std::string("true"), attribute(aPaths.front(), "Fill"));
+    CPPUNIT_ASSERT_EQUAL(std::string("false"), attribute(aPaths.front(), "Stroke"));
+    CPPUNIT_ASSERT_EQUAL(std::string("false"), attribute(aPaths.back(), "Fill"));
+    CPPUNIT_ASSERT_EQUAL(std::string("true"), attribute(aPaths.back(), "Stroke"));
+    const std::vector<double> aBox = boundary(aPaths.front());
+    CPPUNIT_ASSERT_LESS(double(constBaseline) / 1440.0 * 25.4, aBox[1]);
+    CPPUNIT_ASSERT_GREATER(15.0, aBox[2]);
+}
+
+void DecorationTest::testOutlineShadow()
+{
+    // VCL paints the shadow copy of an outlined run with the same outline
+    // rendering, only in the shadow colour, so the copy stays a contour.
+    vcl::Font aFont(decorationFont());
+    aFont.SetOutline(true);
+    aFont.SetShadow(true);
+    const std::string aContent = exportPage(textPage(aFont, u"Shadow"_ustr, {}));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<std::string> aPaths = objectsOfKind(aContent, "PathObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aPaths.size());
+    std::vector<double> aText;
+    std::vector<double> aCopy;
+    for (const auto& rPath : aPaths)
+    {
+        CPPUNIT_ASSERT_EQUAL(std::string("false"), attribute(rPath, "Fill"));
+        CPPUNIT_ASSERT_EQUAL(std::string("true"), attribute(rPath, "Stroke"));
+        const std::vector<double> aColor = colorAttribute(rPath, "StrokeColor");
+        CPPUNIT_ASSERT_EQUAL(size_t(3), aColor.size());
+        // The shadow colour of a black text is COL_LIGHTGRAY (192).
+        if (aColor[0] > 150.0 && aColor[1] > 150.0 && aColor[2] > 150.0)
+            aCopy = boundary(rPath);
+        else
+        {
+            CPPUNIT_ASSERT_LESS(60.0, aColor[0]);
+            aText = boundary(rPath);
+        }
+    }
+    CPPUNIT_ASSERT_EQUAL(size_t(4), aText.size());
+    CPPUNIT_ASSERT_EQUAL(size_t(4), aCopy.size());
+    // The copy of ImplDrawSpecialText() is painted below and to the right.
+    CPPUNIT_ASSERT_GREATER(aText[0] + 0.1, aCopy[0]);
+    CPPUNIT_ASSERT_GREATER(aText[1] + 0.1, aCopy[1]);
+}
+
+void DecorationTest::testVerticalUnderlineAbove()
+{
+    // OutputDevice::ImplDrawTextLines() passes Font::IsUnderlineAbove() to the
+    // line drawing, which is true for vertical Japanese text: its underline is
+    // drawn with the "above" metrics, i.e. above the baseline.
+    vcl::Font aFont(decorationFont());
+    aFont.SetVertical(true);
+    aFont.SetLanguage(LANGUAGE_JAPANESE);
+    aFont.SetUnderline(LINESTYLE_SINGLE);
+    CPPUNIT_ASSERT(aFont.IsUnderlineAbove());
+    const std::string aContent = exportPage(textPage(aFont, u"Vertical"_ustr, {}));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<std::string> aPaths = objectsOfKind(aContent, "PathObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aPaths.size());
+    const std::vector<double> aBox = boundary(aPaths.front());
+    const double nBaseline = double(constBaseline) / 1440.0 * 25.4;
+    // The whole line stays above the baseline instead of below it.
+    CPPUNIT_ASSERT_LESS(nBaseline, aBox[1] + aBox[3]);
+    CPPUNIT_ASSERT_GREATER(0.5, nBaseline - (aBox[1] + aBox[3]));
+}
+
+void DecorationTest::testDecorationColorFallbacks()
+{
+    // SetTextLineColor()/SetOverlineColor() without a colour reset the state to
+    // "use the text colour", see OutputDevice::ImplDrawTextLine().
+    vcl::Font aFont(decorationFont());
+    aFont.SetUnderline(LINESTYLE_SINGLE);
+    aFont.SetOverline(LINESTYLE_SINGLE);
+    const std::string aContent = exportPage(textPage(
+        aFont, u"Fallback"_ustr, {}, [](VirtualDevice& rDevice) {
+            rDevice.SetTextColor(aRed);
+            rDevice.SetTextLineColor();
+            rDevice.SetOverlineColor();
+        }));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<std::string> aPaths = objectsOfKind(aContent, "PathObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aPaths.size());
+    for (const auto& rPath : aPaths)
+    {
+        const std::vector<double> aColor = colorAttribute(rPath, "StrokeColor");
+        CPPUNIT_ASSERT_EQUAL(size_t(3), aColor.size());
+        CPPUNIT_ASSERT_GREATER(200.0, aColor[0]);
+        CPPUNIT_ASSERT_LESS(60.0, aColor[1]);
+        CPPUNIT_ASSERT_LESS(60.0, aColor[2]);
+    }
 }
 
 CPPUNIT_TEST_SUITE_REGISTRATION(DecorationTest);

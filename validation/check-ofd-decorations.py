@@ -154,10 +154,18 @@ CASES = {
     'RELIEF-EMBOSSED': dict(kind='copy', paths=1, dashes=0),
     'RELIEF-ENGRAVED': dict(kind='copy', paths=1, dashes=0),
     'WORD-LINE': dict(kind='underline', paths=1, dashes=0, word_line=True),
+    # Outlined runs are glyph contours: the underline and the emphasis marks are
+    # still expected next to them, but the text object of the run itself is a
+    # path instead of selectable text.
+    'OUTLINE-UNDERLINE': dict(kind='underline', paths=1, dashes=0, contours=1),
+    'OUTLINE-EMPHASIS': dict(kind='mark', paths=1, dashes=0, contours=1),
+    # Writer rotates the whole run (style:text-rotation-angle): the text object is
+    # placed with a CTM and the decoration follows the rotated baseline.
+    'ROT-CHAR-90': dict(kind='rotated', paths=1, dashes=0),
 }
 
 #: Cases of the Writer sample that only exist there.
-OPTIONAL = {'UNDERLINE-DASHDOTDOT', 'UNDERLINE-BOLD', 'STRIKEOUT-DOUBLE'}
+OPTIONAL = {'UNDERLINE-DASHDOTDOT', 'UNDERLINE-BOLD', 'STRIKEOUT-DOUBLE', 'ROT-CHAR-90'}
 
 
 def check_page(content, required=None):
@@ -209,6 +217,14 @@ def check_page(content, required=None):
                 if lines[0].count('M') < words:
                     problems.append(f'{marker}: {lines[0].count("M")} sub path(s), '
                                     f'expected one per word ({words})')
+            if expectation.get('contours'):
+                # The glyphs of an outlined run follow the marker as contours.
+                outlines_glyphs = [p for p in mine
+                                   if p not in lines and p.attributes.get('Stroke') == 'true'
+                                   and p.boundary[3] > 1.0]
+                if len(outlines_glyphs) < expectation['contours']:
+                    problems.append(f'{marker}: {len(outlines_glyphs)} outline path(s), '
+                                    f'expected {expectation["contours"]}')
             if expectation['dashes'] == 0:
                 if any(line.dashes for line in lines[:expected_paths]):
                     problems.append(f'{marker}: unexpected DashPattern')
@@ -241,6 +257,24 @@ def check_page(content, required=None):
                 thickness = float(lines[0].attributes.get('LineWidth', '0'))
                 if thickness <= 0:
                     problems.append(f'{marker}: no LineWidth')
+        elif kind == 'rotated':
+            # The run is rotated by 90 degrees: its text object is taller than
+            # wide and the underline is a vertical line inside that box.
+            if run.boundary[3] <= run.boundary[2]:
+                problems.append(f'{marker}: the text object is not rotated '
+                                f'({run.boundary[2]:.2f} x {run.boundary[3]:.2f} mm)')
+            elif len(stroked) < expectation['paths']:
+                problems.append(f'{marker}: {len(stroked)} decorated path(s), '
+                                f'expected {expectation["paths"]}')
+            else:
+                line = stroked[0]
+                if line.boundary[2] >= line.boundary[3]:
+                    problems.append(f'{marker}: the underline is not vertical '
+                                    f'({line.boundary[2]:.2f} x {line.boundary[3]:.2f} mm)')
+                if not (run.x - 1.0 <= line.x <= run.right + 1.0
+                        and run.y - 1.0 <= line.y <= run.bottom + 1.0):
+                    problems.append(f'{marker}: the underline is not next to the text '
+                                    f'(run {run.boundary}, line {line.boundary})')
         elif kind == 'mark':
             if len(filled) < expectation['paths']:
                 problems.append(f'{marker}: {len(filled)} filled mark path(s), '

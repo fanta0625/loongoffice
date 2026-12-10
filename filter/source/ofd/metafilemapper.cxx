@@ -1500,7 +1500,7 @@ struct MetaFileMapper::Impl
                       FontLineStyle eUnderline, FontLineStyle eOverline,
                       FontStrikeout eStrikeout, const TextLineMetrics& rMetrics,
                       const basegfx::B2DHomMatrix& rRotation, const basegfx::B2DPoint& rBaseline,
-                      const MapperState& rState);
+                      const MapperState& rState, bool bUnderlineAbove);
     /** Emphasis marks of one run, as filled or ring shaped vector geometry. */
     void addEmphasisMarks(const OUString& rText, const std::vector<double>& rCharacterAdvances,
                           const TextLineMetrics& rMetrics, const vcl::Font& rFont,
@@ -1638,7 +1638,7 @@ void MetaFileMapper::Impl::addTextLines(const std::vector<std::pair<double, doub
                                         const TextLineMetrics& rMetrics,
                                         const basegfx::B2DHomMatrix& rRotation,
                                         const basegfx::B2DPoint& rBaseline,
-                                        const MapperState& rState)
+                                        const MapperState& rState, bool bUnderlineAbove)
 {
     if (rSegments.empty())
         return;
@@ -1684,7 +1684,7 @@ void MetaFileMapper::Impl::addTextLines(const std::vector<std::pair<double, doub
         }
     };
 
-    emit(textLineSpec(eUnderline, rMetrics, false), aUnderlineColor);
+    emit(textLineSpec(eUnderline, rMetrics, bUnderlineAbove), aUnderlineColor);
     emit(textLineSpec(eOverline, rMetrics, true), aOverlineColor);
     emit(strikeoutSpec(eStrikeout, rMetrics), rState.textColor);
 }
@@ -1760,8 +1760,9 @@ void MetaFileMapper::Impl::addTextLineAction(const Point& rStart, double nWidth,
         return;
     const TextLineMetrics aLineMetrics = textLineMetrics(aMetric, rState.font);
     const double nOrientation = rState.font.GetOrientation().get() * 0.1 * M_PI / 180.0;
+    // OutputDevice::DrawTextLine() always passes bUnderlineAbove = false.
     addTextLines({ { 0.0, nWidth } }, eUnderline, eOverline, eStrikeout, aLineMetrics,
-                 rotationMatrix(nOrientation), toMM(rStart, rState.mapMode), rState);
+                 rotationMatrix(nOrientation), toMM(rStart, rState.mapMode), rState, false);
 }
 
 void MetaFileMapper::Impl::addTextObject(const OUString& rText,
@@ -1771,12 +1772,12 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
 {
     if (rText.isEmpty())
         return;
-    if (rState.font.IsOutline())
-    {
-        addGlyphOutlines(rText, rBaseline, rState);
-        return;
-    }
     const vcl::Font& rFont = rState.font;
+    // Outlined text (Draw's "outline font") is painted as glyph contours, but
+    // VCL still draws its text lines and emphasis marks in
+    // OutputDevice::ImplDrawTextDirect(), so the decorations below are shared by
+    // both representations of the run.
+    const bool bOutline = rFont.IsOutline();
     ScopedVclPtrInstance<VirtualDevice> aDevice;
     aDevice->SetMapMode(MapMode(MapUnit::Map100thMM));
     const vcl::Font aMMFont = fontToMM(rFont, rState.mapMode);
@@ -1895,9 +1896,19 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
         if (glyphOutlines(rText, aCopyBaseline, rState, aCopy))
         {
             MapperState aCopyState(rState);
-            aCopyState.fillColor = aCopyColor;
+            aCopyState.textColor = aCopyColor;
+            aCopyState.fillColor = COL_TRANSPARENT;
             aCopyState.lineColor = COL_TRANSPARENT;
-            addPath(aCopy, aCopyState, true, false, 0.0);
+            if (bOutline)
+            {
+                // The copy of an outlined run is an outline again, not a fill.
+                addGlyphOutlines(rText, aCopyBaseline, aCopyState);
+            }
+            else
+            {
+                aCopyState.fillColor = aCopyColor;
+                addPath(aCopy, aCopyState, true, false, 0.0);
+            }
         }
         else
         {
@@ -1906,75 +1917,85 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
         }
     }
 
-    const double nPad = std::max(0.25, std::max(nSize, 1.0) * 0.05);
-    const double nLocalWidth = std::max(nTextWidth, 0.1) + 2.0 * nPad;
-    const double nLocalHeight = nAscent + nDescent + 2.0 * nPad;
-    const basegfx::B2DPoint aLocalBaseline(nPad, nPad + nAscent);
-
-    // page = Boundary.topLeft + CTM * local.  Pick the local box, then place its
-    // rotated axis aligned box on the page; the baseline stays the anchor of the
-    // glyph positions.
-    const basegfx::B2DPoint aCorners[4] = { basegfx::B2DPoint(0.0, 0.0),
-                                            basegfx::B2DPoint(nLocalWidth, 0.0),
-                                            basegfx::B2DPoint(nLocalWidth, nLocalHeight),
-                                            basegfx::B2DPoint(0.0, nLocalHeight) };
-    double nMinX = std::numeric_limits<double>::max();
-    double nMinY = nMinX;
-    double nMaxX = -nMinX;
-    double nMaxY = -nMinX;
-    for (const auto& rCorner : aCorners)
+    if (bOutline)
     {
-        const basegfx::B2DPoint aMapped = aRotation * rCorner;
-        nMinX = std::min(nMinX, aMapped.getX());
-        nMinY = std::min(nMinY, aMapped.getY());
-        nMaxX = std::max(nMaxX, aMapped.getX());
-        nMaxY = std::max(nMaxY, aMapped.getY());
+        MapperState aOutlineState(rState);
+        aOutlineState.textColor = aTextColor;
+        addGlyphOutlines(rText, rBaseline, aOutlineState);
     }
-    // Shift the local box so that the rotated box starts at the anchor; readers
-    // that clip in local space and readers that clip in page space then both
-    // keep the whole text.
-    const double nShiftX = -nMinX;
-    const double nShiftY = -nMinY;
-
-    Placement aPlacement;
-    const basegfx::B2DPoint aShiftedBaseline(aLocalBaseline.getX() + nShiftX,
-                                             aLocalBaseline.getY() + nShiftY);
-    const basegfx::B2DPoint aAnchor
-        = rBaseline - (aRotation * aShiftedBaseline);
-    aPlacement.x = aAnchor.getX();
-    aPlacement.y = aAnchor.getY();
-    aPlacement.width = nMaxX - nMinX;
-    aPlacement.height = nMaxY - nMinY;
-    if (std::abs(nOrientation) > 1e-9)
+    else
     {
-        aPlacement.ctm = { aRotation.get(0, 0), aRotation.get(1, 0), aRotation.get(0, 1),
-                           aRotation.get(1, 1), 0.0, 0.0 };
+        const double nPad = std::max(0.25, std::max(nSize, 1.0) * 0.05);
+        const double nLocalWidth = std::max(nTextWidth, 0.1) + 2.0 * nPad;
+        const double nLocalHeight = nAscent + nDescent + 2.0 * nPad;
+        const basegfx::B2DPoint aLocalBaseline(nPad, nPad + nAscent);
+
+        // page = Boundary.topLeft + CTM * local.  Pick the local box, then place its
+        // rotated axis aligned box on the page; the baseline stays the anchor of the
+        // glyph positions.
+        const basegfx::B2DPoint aCorners[4] = { basegfx::B2DPoint(0.0, 0.0),
+                                                basegfx::B2DPoint(nLocalWidth, 0.0),
+                                                basegfx::B2DPoint(nLocalWidth, nLocalHeight),
+                                                basegfx::B2DPoint(0.0, nLocalHeight) };
+        double nMinX = std::numeric_limits<double>::max();
+        double nMinY = nMinX;
+        double nMaxX = -nMinX;
+        double nMaxY = -nMinX;
+        for (const auto& rCorner : aCorners)
+        {
+            const basegfx::B2DPoint aMapped = aRotation * rCorner;
+            nMinX = std::min(nMinX, aMapped.getX());
+            nMinY = std::min(nMinY, aMapped.getY());
+            nMaxX = std::max(nMaxX, aMapped.getX());
+            nMaxY = std::max(nMaxY, aMapped.getY());
+        }
+        // Shift the local box so that the rotated box starts at the anchor; readers
+        // that clip in local space and readers that clip in page space then both
+        // keep the whole text.  The shift moves the rotated box in page space, so
+        // it has to be rotated back into the local space of the object: the local
+        // geometry has to stay inside [0, width] x [0, height] for readers that
+        // clip before applying the CTM.
+        const basegfx::B2DPoint aPageShift(nMinX, nMinY);
+        const basegfx::B2DPoint aLocalShift = rotationMatrix(-nOrientation) * aPageShift;
+
+        Placement aPlacement;
+        const basegfx::B2DPoint aShiftedBaseline = aLocalBaseline - aLocalShift;
+        const basegfx::B2DPoint aAnchor = rBaseline - (aRotation * aLocalBaseline) + aPageShift;
+        aPlacement.x = aAnchor.getX();
+        aPlacement.y = aAnchor.getY();
+        aPlacement.width = nMaxX - nMinX;
+        aPlacement.height = nMaxY - nMinY;
+        if (std::abs(nOrientation) > 1e-9)
+        {
+            aPlacement.ctm = { aRotation.get(0, 0), aRotation.get(1, 0), aRotation.get(0, 1),
+                               aRotation.get(1, 1), 0.0, 0.0 };
+        }
+
+        TextObject aObject;
+        aObject.placement = aPlacement;
+        if (collectOnly(basegfx::B2DRange(aPlacement.x, aPlacement.y, aPlacement.x + aPlacement.width,
+                                          aPlacement.y + aPlacement.height)))
+            return;
+        TextCode aCode;
+        aCode.text = aText;
+        aCode.x = aShiftedBaseline.getX();
+        aCode.y = aShiftedBaseline.getY();
+        aCode.advances = aCharacterAdvances;
+        aObject.run.codes.push_back(std::move(aCode));
+        aObject.run.familyName = rFont.GetFamilyName();
+        aObject.run.size = nSize;
+        aObject.run.charScale = nCharScale;
+        aObject.run.bold = rFont.GetWeight() >= WEIGHT_BOLD;
+        aObject.run.italic = rFont.GetItalic() != ITALIC_NONE;
+        aObject.fill = toColor(aTextColor);
+        if (!aObject.fill.visible)
+            aObject.fill = toColor(COL_BLACK);
+        aObject.alpha = rState.alpha;
+
+        aObject.clips = localClips(rState, aPlacement);
+        package.addText(aObject);
+        ++mapped;
     }
-
-    TextObject aObject;
-    aObject.placement = aPlacement;
-    if (collectOnly(basegfx::B2DRange(aPlacement.x, aPlacement.y, aPlacement.x + aPlacement.width,
-                                      aPlacement.y + aPlacement.height)))
-        return;
-    TextCode aCode;
-    aCode.text = aText;
-    aCode.x = aShiftedBaseline.getX();
-    aCode.y = aShiftedBaseline.getY();
-    aCode.advances = aCharacterAdvances;
-    aObject.run.codes.push_back(std::move(aCode));
-    aObject.run.familyName = rFont.GetFamilyName();
-    aObject.run.size = nSize;
-    aObject.run.charScale = nCharScale;
-    aObject.run.bold = rFont.GetWeight() >= WEIGHT_BOLD;
-    aObject.run.italic = rFont.GetItalic() != ITALIC_NONE;
-    aObject.fill = toColor(aTextColor);
-    if (!aObject.fill.visible)
-        aObject.fill = toColor(COL_BLACK);
-    aObject.alpha = rState.alpha;
-
-    aObject.clips = localClips(rState, aPlacement);
-    package.addText(aObject);
-    ++mapped;
 
     // Underline, overline, strikeout and emphasis marks.  VCL paints the text
     // lines directly to the device in ImplDrawTextLines(), so the metafile has
@@ -2008,7 +2029,7 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
 
     if (!aSegments.empty())
         addTextLines(aSegments, rFont.GetUnderline(), rFont.GetOverline(), rFont.GetStrikeout(),
-                     aLineMetrics, aRotation, rBaseline, aTextState);
+                     aLineMetrics, aRotation, rBaseline, aTextState, rFont.IsUnderlineAbove());
 
     if ((rFont.GetEmphasisMark() & FontEmphasisMark::Style) != FontEmphasisMark::NONE)
         addEmphasisMarks(aText, aCharacterAdvances, aLineMetrics, rFont, aRotation, rBaseline,

@@ -20,7 +20,9 @@
 set -eu
 WORK=${1:?usage: run-ofd-decorations.sh <work-dir>}
 TREE=${TREE:-$(cd "$(dirname "$0")/.." && pwd)}
-PROGRAM="$TREE/instdir/program"
+# PROGRAM may point at a separate build tree whose instdir holds the soffice of
+# this checkout (TREE only has to provide the validation scripts then).
+PROGRAM=${PROGRAM:-$TREE/instdir/program}
 ENGINE=${OFD_ENGINE:-/tmp/ofd-sdk/usr}
 # The engine may live in an install prefix (bin/ + lib/<triplet>/) or in a
 # build directory (ofd-render and libofd.so side by side).
@@ -76,13 +78,17 @@ for dpi in (96, 144):
     except OSError as error:
         print(f'  {dpi} dpi: render missing ({error})')
         continue
-    if a.shape != b.shape:
-        print(f'  {dpi} dpi: size mismatch OFD {a.shape} PDF {b.shape}')
-        continue
+    # ofd-render rounds the page box up to whole pixels, poppler rounds down, so
+    # the two images may differ by one row or column: compare the common area.
+    h, w = min(a.shape[0], b.shape[0]), min(a.shape[1], b.shape[1])
+    note = ''
+    if a.shape[:2] != b.shape[:2]:
+        note = f' (cropped OFD {a.shape[1]}x{a.shape[0]} / PDF {b.shape[1]}x{b.shape[0]})'
+    a, b = a[:h, :w], b[:h, :w]
     difference = np.abs(a - b).max(axis=2)
-    print(f'  {dpi} dpi: {a.shape[1]}x{a.shape[0]} '
+    print(f'  {dpi} dpi: {w}x{h} '
           f'diff>64 {(difference > 64).mean() * 100:.2f}% '
-          f'diff>128 {(difference > 128).mean() * 100:.2f}%')
+          f'diff>128 {(difference > 128).mean() * 100:.2f}%{note}')
 PY
     fi
 }
