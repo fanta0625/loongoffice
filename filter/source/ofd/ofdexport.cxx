@@ -15,10 +15,13 @@
 #include <com/sun/star/beans/PropertyValue.hpp>
 #include <com/sun/star/document/XDocumentProperties.hpp>
 #include <com/sun/star/document/XDocumentPropertiesSupplier.hpp>
+#include <com/sun/star/drawing/XShapes.hpp>
 #include <com/sun/star/frame/XController.hpp>
 #include <com/sun/star/io/XOutputStream.hpp>
+#include <com/sun/star/lang/XServiceInfo.hpp>
 #include <com/sun/star/view/XRenderable.hpp>
 
+#include <comphelper/propertysequence.hxx>
 #include <comphelper/propertyvalue.hxx>
 #include <comphelper/scopeguard.hxx>
 #include <comphelper/sequence.hxx>
@@ -38,6 +41,8 @@
 #include <cstdlib>
 #include <exception>
 #include <vector>
+
+#include <boost/property_tree/json_parser/error.hpp>
 
 using namespace css;
 
@@ -139,6 +144,28 @@ bool hasArgument(const std::vector<beans::PropertyValue>& rArguments, std::u16st
 {
     return std::any_of(rArguments.begin(), rArguments.end(),
                        [rName](const beans::PropertyValue& rValue) { return rValue.Name == rName; });
+}
+
+/** Whether a document paginates presenter notes pages.
+
+    The notes pages are a second set of pages of a presentation: the PDF export
+    offers them ("Export notes pages" / "Export only notes pages") for a
+    presentation and asks the renderer for them with the same option.  A
+    document of another module has no notes pages and ignores the option, so it
+    must not be asked for a second pass of the pages it already rendered. */
+bool hasNotesPages(const uno::Reference<lang::XComponent>& rDocument)
+{
+    const uno::Reference<lang::XServiceInfo> xInfo(rDocument, uno::UNO_QUERY);
+    if (!xInfo.is())
+        return false;
+    try
+    {
+        return xInfo->supportsService(u"com.sun.star.presentation.PresentationDocument"_ustr);
+    }
+    catch (const uno::Exception&)
+    {
+        return false;
+    }
 }
 
 /// Product name of the export; it is not the author of the document.
@@ -374,6 +401,43 @@ void collectArguments(const uno::Sequence<beans::PropertyValue>& rDescriptor,
     }
 }
 
+/** Filter options the command line passes as one JSON text.
+
+    The command line has no typed FilterData: it hands the same values over as
+    one text named "FilterOptions" whose keys are the FilterData names (the PDF
+    filter reads and decodes it the same way).  The text is only read when the
+    caller supplied no FilterData at all, so a typed FilterData always wins, and
+    only when it is a JSON object: a filter options string of another filter is
+    left to that filter. */
+void appendJsonFilterOptions(const uno::Sequence<beans::PropertyValue>& rDescriptor,
+                             std::vector<beans::PropertyValue>& rArguments)
+{
+    bool bHasFilterData = false;
+    OUString aOptions;
+    for (const auto& rValue : rDescriptor)
+    {
+        if (rValue.Name == "FilterData")
+            bHasFilterData = true;
+        else if (rValue.Name == "FilterOptions")
+            rValue.Value >>= aOptions;
+    }
+    if (bHasFilterData || !aOptions.startsWith("{"))
+        return;
+    try
+    {
+        std::vector<beans::PropertyValue> aValues
+            = comphelper::JsonToPropertyValues(aOptions.toUtf8());
+        rArguments.insert(rArguments.end(), aValues.begin(), aValues.end());
+        debugLog(u"ofd-export: "_ustr + OUString::number(aValues.size())
+                 + u" option(s) from the FilterOptions JSON text"_ustr);
+    }
+    catch (const boost::property_tree::json_parser::json_parser_error& rError)
+    {
+        SAL_WARN("filter.ofd", "Unable to decode the FilterOptions JSON text: "
+                                   << rError.message());
+    }
+}
+
 bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDescriptor)
 {
     maFailureStage.clear();
@@ -394,8 +458,14 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     // export.  A spreadsheet uses it to export cells, a sheet or a hidden sheet
     // that the default pagination leaves out.
     uno::Any aSelectedContent;
+    // Presenter notes pages are a second page set of a presentation, with the
+    // option names and the order of the PDF export.  Both stay off by default,
+    // so a caller that does not ask for them gets the slides alone.
+    bool bExportNotesPages = false;
+    bool bExportOnlyNotesPages = false;
     std::vector<beans::PropertyValue> aArguments;
     collectArguments(rDescriptor, aArguments);
+    appendJsonFilterOptions(rDescriptor, aArguments);
     if (debugEnabled())
     {
         debugLog(u"ofd-export: arguments after flattening: "_ustr
@@ -419,6 +489,10 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
             rValue.Value >>= xStatusIndicator;
         else if (rValue.Name == "ExportHiddenSlides")
             rValue.Value >>= bExportHiddenSlides;
+        else if (rValue.Name == "ExportNotesPages")
+            rValue.Value >>= bExportNotesPages;
+        else if (rValue.Name == "ExportOnlyNotesPages")
+            rValue.Value >>= bExportOnlyNotesPages;
         else if (rValue.Name == "Selection")
             aSelectedContent = rValue.Value;
     }
@@ -519,22 +593,47 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     uno::Sequence<beans::PropertyValue> aRenderOptions
         = comphelper::containerToSequence(aRenderOptionsVector);
 
+    // Presenter notes are a second page set of the same presentation, not a
+    // second document: the option is forwarded to a presentation only, and a
+    // document of another module exports its pages once.
+    bool bNotesPages = bExportNotesPages && hasNotesPages(mxDocument);
+    if (bNotesPages)
+    {
+        // The pagination of a selection is its single page of shapes, which has
+        // no notes page; the PDF export drops the option in the same situation.
+        uno::Reference<drawing::XShapes> xShapes;
+        aSelectedContent >>= xShapes;
+        bNotesPages = !xShapes.is();
+    }
+    const bool bNotesOnly = bNotesPages && bExportOnlyNotesPages;
+
     // Pagination first: without a page count nothing can be exported and
-    // nothing may be written.
-    sal_Int32 nPageCount = 0;
-    try
-    {
-        nPageCount = xRenderable->getRendererCount(aSelection, aRenderOptions);
-    }
-    catch (const uno::Exception& rError)
-    {
-        return fail(u"page-count"_ustr, 0, errorText(rError));
-    }
-    catch (...)
-    {
-        return fail(u"page-count"_ustr, 0, u"unknown error while paginating"_ustr);
-    }
-    if (nPageCount <= 0)
+    // nothing may be written.  Every pass is counted with the option it renders
+    // with, so slides and their notes pages may differ in number.
+    auto countRenderers = [&](bool bNotesPass, sal_Int32& rCount) {
+        setOptionValue(aRenderOptions, u"ExportNotesPages"_ustr, uno::Any(bNotesPass));
+        try
+        {
+            rCount = xRenderable->getRendererCount(aSelection, aRenderOptions);
+            return true;
+        }
+        catch (const uno::Exception& rError)
+        {
+            return fail(u"page-count"_ustr, 0, errorText(rError));
+        }
+        catch (...)
+        {
+            return fail(u"page-count"_ustr, 0, u"unknown error while paginating"_ustr);
+        }
+    };
+    sal_Int32 nSlideCount = 0;
+    sal_Int32 nNotesCount = 0;
+    if (!bNotesOnly && !countRenderers(false, nSlideCount))
+        return false;
+    if (bNotesPages && !countRenderers(true, nNotesCount))
+        return false;
+    const sal_Int32 nRendererCount = nSlideCount + nNotesCount;
+    if (nRendererCount <= 0)
         return fail(u"page-count"_ustr, 0, u"The document has no page to export"_ustr);
 
     // The package is collected in memory and only written to a temporary file
@@ -546,7 +645,7 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     bool bProgress = false;
     if (xStatusIndicator.is())
     {
-        xStatusIndicator->start(u"OFD"_ustr, nPageCount);
+        xStatusIndicator->start(u"OFD"_ustr, nRendererCount);
         bProgress = true;
     }
     // Whatever happens while the pages are rendered, the progress indicator is
@@ -563,117 +662,136 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     // Pages of the output, which can be fewer than the renderers: hidden slides
     // and, on request, empty pages are not part of the package.
     sal_Int32 nExportedPages = 0;
-    // Renderer index to exported page index (-1 when a page is not written);
-    // the navigation data of a document addresses its links by exported page.
-    std::vector<sal_Int32> aRendererPages(size_t(nPageCount), -1);
-    for (sal_Int32 nPage = 0; nPage < nPageCount; ++nPage)
+    // Renderer index of the slides pass to exported page index (-1 when a page
+    // is not written).  The notes pass does not fill it: the outline and the
+    // links of a presentation address its slides, which keep their page index at
+    // the start of the package.
+    std::vector<sal_Int32> aRendererPages(size_t(nSlideCount), -1);
+    // Renderers of all passes, in export order: the page number of a failure and
+    // the value of the progress indicator.
+    sal_Int32 nRendered = 0;
+    // The slides first, then their notes pages appended: the page order of the
+    // PDF export with the same two options.
+    for (const bool bNotesPass : { false, true })
     {
-        if (mbCancelled)
-            return fail(u"cancel"_ustr, nPage + 1,
-                        u"The export was cancelled before the page was rendered"_ustr);
-
-        // Writer keeps a rendering scope open across the pages of one export.
-        setOptionValue(aRenderOptions, u"IsFirstPage"_ustr, uno::Any(nPage == 0));
-        setOptionValue(aRenderOptions, u"IsLastPage"_ustr,
-                       uno::Any(nPage + 1 == nPageCount));
-
-        uno::Sequence<beans::PropertyValue> aRenderer;
-        try
-        {
-            aRenderer = xRenderable->getRenderer(nPage, aSelection, aRenderOptions);
-        }
-        catch (const uno::Exception& rError)
-        {
-            return fail(u"page-geometry"_ustr, nPage + 1, errorText(rError));
-        }
-        awt::Size aPageSize;
-        // A module can mark a page as excluded from a normal export (a hidden
-        // slide of a presentation).  Modules that do not report the property
-        // have no such pages.
-        bool bExcluded = false;
-        for (const auto& rProperty : aRenderer)
-        {
-            if (rProperty.Name == "PageSize")
-                rProperty.Value >>= aPageSize;
-            else if (rProperty.Name == "IsExcluded")
-                rProperty.Value >>= bExcluded;
-        }
-        if (bExcluded && !bExportHiddenSlides)
-        {
-            debugLog(u"ofd-export: page "_ustr + OUString::number(nPage + 1) + u"/"_ustr
-                     + OUString::number(nPageCount) + u" is hidden and not exported"_ustr);
-            if (xStatusIndicator.is())
-                xStatusIndicator->setValue(nPage + 1);
+        if (bNotesPass ? !bNotesPages : bNotesOnly)
             continue;
-        }
-        if (aPageSize.Width <= 0 || aPageSize.Height <= 0)
-            return fail(u"page-geometry"_ustr, nPage + 1,
-                        u"The page reports no usable size"_ustr);
-        const double nWidthMM = aPageSize.Width / 100.0;
-        const double nHeightMM = aPageSize.Height / 100.0;
-
-        GDIMetaFile aMetaFile;
+        // Every pass renders with its own page kind; the last pagination call
+        // left its option value behind.
+        setOptionValue(aRenderOptions, u"ExportNotesPages"_ustr, uno::Any(bNotesPass));
+        const sal_Int32 nPageCount = bNotesPass ? nNotesCount : nSlideCount;
+        for (sal_Int32 nPage = 0; nPage < nPageCount; ++nPage)
         {
-            // Both the recording and the device stack are restored even when the
-            // renderer throws after it has already drawn part of the page.
-            bool bRecording = false;
-            comphelper::ScopeGuard aRecordingGuard([&] {
-                if (!bRecording)
-                    return;
-                bRecording = false;
-                aDevice->Pop();
-                aMetaFile.Stop();
-            });
-            aMetaFile.Record(aDevice.get());
-            aDevice->Push();
-            bRecording = true;
+            ++nRendered;
+            if (mbCancelled)
+                return fail(u"cancel"_ustr, nRendered,
+                            u"The export was cancelled before the page was rendered"_ustr);
+
+            // Writer keeps a rendering scope open across the pages of one export.
+            setOptionValue(aRenderOptions, u"IsFirstPage"_ustr, uno::Any(nPage == 0));
+            setOptionValue(aRenderOptions, u"IsLastPage"_ustr,
+                           uno::Any(nPage + 1 == nPageCount));
+
+            uno::Sequence<beans::PropertyValue> aRenderer;
             try
             {
-                xRenderable->render(nPage, aSelection, aRenderOptions);
+                aRenderer = xRenderable->getRenderer(nPage, aSelection, aRenderOptions);
             }
             catch (const uno::Exception& rError)
             {
-                return fail(u"page-render"_ustr, nPage + 1, errorText(rError));
+                return fail(u"page-geometry"_ustr, nRendered, errorText(rError));
             }
-            catch (...)
+            awt::Size aPageSize;
+            // A module can mark a page as excluded from a normal export (a hidden
+            // slide of a presentation, and with it the notes page of the slide).
+            // Modules that do not report the property have no such pages.
+            bool bExcluded = false;
+            for (const auto& rProperty : aRenderer)
             {
-                return fail(u"page-render"_ustr, nPage + 1,
-                            u"unknown error while rendering the page"_ustr);
+                if (rProperty.Name == "PageSize")
+                    rProperty.Value >>= aPageSize;
+                else if (rProperty.Name == "IsExcluded")
+                    rProperty.Value >>= bExcluded;
             }
-            bRecording = false;
-            aDevice->Pop();
-            aMetaFile.Stop();
-        }
-        aMetaFile.WindStart();
+            if (bExcluded && !bExportHiddenSlides)
+            {
+                debugLog(u"ofd-export: page "_ustr + OUString::number(nRendered) + u"/"_ustr
+                         + OUString::number(nRendererCount) + u" is hidden and not exported"_ustr);
+                if (xStatusIndicator.is())
+                    xStatusIndicator->setValue(nRendered);
+                continue;
+            }
+            if (aPageSize.Width <= 0 || aPageSize.Height <= 0)
+                return fail(u"page-geometry"_ustr, nRendered,
+                            u"The page reports no usable size"_ustr);
+            const double nWidthMM = aPageSize.Width / 100.0;
+            const double nHeightMM = aPageSize.Height / 100.0;
 
-        sal_Int32 nObjects = 0;
-        {
-            aPackage.startPage(nWidthMM, nHeightMM);
-            bool bPageOpen = true;
-            comphelper::ScopeGuard aPageGuard([&] {
-                if (!bPageOpen)
-                    return;
+            GDIMetaFile aMetaFile;
+            {
+                // Both the recording and the device stack are restored even when
+                // the renderer throws after it has already drawn part of the page.
+                bool bRecording = false;
+                comphelper::ScopeGuard aRecordingGuard([&] {
+                    if (!bRecording)
+                        return;
+                    bRecording = false;
+                    aDevice->Pop();
+                    aMetaFile.Stop();
+                });
+                aMetaFile.Record(aDevice.get());
+                aDevice->Push();
+                bRecording = true;
+                try
+                {
+                    xRenderable->render(nPage, aSelection, aRenderOptions);
+                }
+                catch (const uno::Exception& rError)
+                {
+                    return fail(u"page-render"_ustr, nRendered, errorText(rError));
+                }
+                catch (...)
+                {
+                    return fail(u"page-render"_ustr, nRendered,
+                                u"unknown error while rendering the page"_ustr);
+                }
+                bRecording = false;
+                aDevice->Pop();
+                aMetaFile.Stop();
+            }
+            aMetaFile.WindStart();
+
+            sal_Int32 nObjects = 0;
+            {
+                aPackage.startPage(nWidthMM, nHeightMM);
+                bool bPageOpen = true;
+                comphelper::ScopeGuard aPageGuard([&] {
+                    if (!bPageOpen)
+                        return;
+                    bPageOpen = false;
+                    aPackage.endPage();
+                });
+                MetaFileMapper aMapper(aPackage, nExportedPages, nWidthMM, nHeightMM);
+                nObjects = aMapper.map(aMetaFile);
                 bPageOpen = false;
                 aPackage.endPage();
-            });
-            MetaFileMapper aMapper(aPackage, nExportedPages, nWidthMM, nHeightMM);
-            nObjects = aMapper.map(aMetaFile);
-            bPageOpen = false;
-            aPackage.endPage();
+            }
+            if (!bNotesPass)
+                aRendererPages[size_t(nPage)] = nExportedPages;
+            ++nMappedPages;
+            ++nExportedPages;
+            debugLog(u"ofd-export: "_ustr + (bNotesPass ? u"notes page "_ustr : u"page "_ustr)
+                     + OUString::number(nRendered) + u"/"_ustr
+                     + OUString::number(nRendererCount) + u" -> "_ustr
+                     + OUString::number(nExportedPages) + u", "_ustr
+                     + OUString::number(sal_Int32(std::lround(nWidthMM * 100.0)))
+                     + u" x "_ustr
+                     + OUString::number(sal_Int32(std::lround(nHeightMM * 100.0)))
+                     + u" (1/100 mm), "_ustr
+                     + OUString::number(nObjects) + u" object(s)"_ustr);
+            if (xStatusIndicator.is())
+                xStatusIndicator->setValue(nRendered);
         }
-        ++nMappedPages;
-        aRendererPages[size_t(nPage)] = nExportedPages;
-        ++nExportedPages;
-        debugLog(u"ofd-export: page "_ustr + OUString::number(nPage + 1) + u"/"_ustr
-                 + OUString::number(nPageCount) + u" -> "_ustr
-                 + OUString::number(nExportedPages) + u", "_ustr
-                 + OUString::number(sal_Int32(std::lround(nWidthMM * 100.0)))
-                 + u" x "_ustr
-                 + OUString::number(sal_Int32(std::lround(nHeightMM * 100.0)))
-                 + u" (1/100 mm), "_ustr
-                 + OUString::number(nObjects) + u" object(s)"_ustr);
-        if (xStatusIndicator.is())
-            xStatusIndicator->setValue(nPage + 1);
     }
 
     // The last page may have been rendered and mapped completely and the
@@ -693,6 +811,8 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     // Outlines (the slide list of a presentation) and the link areas of its
     // shapes are read from the document model; a module that needs its layout to
     // know where a heading or a link is yields none, and nothing is written.
+    // A notes only export has no slide page to address, so the empty renderer
+    // map yields no outline and no link either.
     applyNavigation(mxDocument, aRendererPages, aPackage);
 
     // Test hook: the acceptance suite checks that a failed export leaves the

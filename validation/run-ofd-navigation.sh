@@ -22,7 +22,11 @@
 #   5. renders the package with ofd-engine and compares every page with the PDF
 #      render, which shows that the outline and the annotations do not change
 #      the pixels of a page; the presentation is compared a second time against
-#      the same package with the annotations removed.
+#      the same package with the annotations removed,
+#   6. exports the presentation a second and a third time with "Export notes
+#      pages" and with "Export only notes pages", checks the page set and the
+#      page order (validation/check-impress-notes-ofd.py), the navigation of the
+#      engine and the pixels against a PDF with the same option.
 #
 # Environment:
 #   TREE=<build tree>          default: this repository (for the validation scripts)
@@ -260,10 +264,118 @@ page[0] links=0'
     fi
 }
 
+# The presenter notes are a second page set of the same presentation: the slides
+# come first and their notes pages are appended, which is the page set and the
+# page order the PDF export produces with the same two options.  The slides keep
+# the pages and the navigation they have without the notes export.
+run_notes_case() {
+    local notes='{"ExportNotesPages":{"type":"boolean","value":"true"}}'
+    local only='{"ExportNotesPages":{"type":"boolean","value":"true"},'\
+'"ExportOnlyNotesPages":{"type":"boolean","value":"true"}}'
+    local sample="$WORK/impress-navigation.odp"
+    [ -f "$sample" ] || { note "no presentation sample, the notes case is skipped"; return 0; }
+    cp "$sample" "$WORK/impress-notes.odp"
+    cp "$sample" "$WORK/impress-only-notes.odp"
+
+    note ""
+    note "== impress-notes: export"
+    "$PROGRAM/soffice" --headless --norestore --convert-to \
+        "ofd:impress_ofd_export:$notes" --outdir "$WORK" "$WORK/impress-notes.odp" 2>&1 | tail -1 \
+        | tee -a "$REPORT"
+    "$PROGRAM/soffice" --headless --norestore --convert-to \
+        "pdf:impress_pdf_Export:$notes" --outdir "$WORK" "$WORK/impress-notes.odp" 2>&1 | tail -1 \
+        | tee -a "$REPORT"
+    note ""
+    note "== impress-only-notes: export"
+    "$PROGRAM/soffice" --headless --norestore --convert-to \
+        "ofd:impress_ofd_export:$only" --outdir "$WORK" "$WORK/impress-only-notes.odp" 2>&1 | tail -1 \
+        | tee -a "$REPORT"
+    "$PROGRAM/soffice" --headless --norestore --convert-to \
+        "pdf:impress_pdf_Export:$only" --outdir "$WORK" "$WORK/impress-only-notes.odp" 2>&1 | tail -1 \
+        | tee -a "$REPORT"
+
+    note ""
+    note "== impress-notes: package structure"
+    python3 "$TREE/validation/check-impress-notes-ofd.py" "$WORK/impress-notes.ofd" notes 2>&1 \
+        | tee -a "$REPORT"
+    note ""
+    note "== impress-only-notes: package structure"
+    python3 "$TREE/validation/check-impress-notes-ofd.py" "$WORK/impress-only-notes.ofd" only-notes 2>&1 \
+        | tee -a "$REPORT"
+
+    if [ -x "$WORK/ofd-navigation-dump" ]; then
+        note ""
+        note "== impress-notes: engine C API"
+        # The paper of a notes page belongs to the notes master of the
+        # presentation, so only the page count, the links and the outline are
+        # compared; the page sizes are part of the render comparison below.
+        local dump="$WORK/impress-notes.dump"
+        LD_LIBRARY_PATH="$LIBDIR" "$WORK/ofd-navigation-dump" "$WORK/impress-notes.ofd" > "$dump" 2>&1
+        cat "$dump" | tee -a "$REPORT"
+        if grep -q FAILED "$dump"; then
+            note "   FAILED: the engine does not read the notes package"
+            exit 1
+        fi
+        local expected='abi=1 pages=6 outlines=3
+outline[0] title="Overview" depth=0 parent=-1 page=0
+outline[1] title="Details" depth=0 parent=-1 page=1
+outline[2] title="Summary" depth=0 parent=-1 page=2
+page[0] links=2
+page[1] links=0
+page[2] links=0
+page[3] links=0
+page[4] links=0
+page[5] links=0'
+        if ! printf '%s\n' "$expected" | diff -u - \
+            <(grep -v '^link\[' "$dump" | sed -E 's/^page\[([0-9]+)\] [0-9.]+x[0-9.]+mm/page[\1]/'); then
+            note "   FAILED: the engine reports another page set than expected"
+            exit 1
+        fi
+
+        note ""
+        note "== impress-only-notes: engine C API"
+        local only_dump="$WORK/impress-only-notes.dump"
+        LD_LIBRARY_PATH="$LIBDIR" "$WORK/ofd-navigation-dump" "$WORK/impress-only-notes.ofd" \
+            > "$only_dump" 2>&1
+        cat "$only_dump" | tee -a "$REPORT"
+        expected='abi=1 pages=3 outlines=0
+page[0] links=0
+page[1] links=0
+page[2] links=0'
+        if ! printf '%s\n' "$expected" | diff -u - \
+            <(grep -v '^link\[' "$only_dump" | sed -E 's/^page\[([0-9]+)\] [0-9.]+x[0-9.]+mm/page[\1]/'); then
+            note "   FAILED: the notes only export is not the expected page set"
+            exit 1
+        fi
+    fi
+
+    [ -n "${SKIP_RENDER:-}" ] && return 0
+    [ -n "$RENDER" ] || { note "no ofd-render, rendering skipped"; return 0; }
+
+    local case package index value
+    for case in impress-notes impress-only-notes; do
+        rm -rf "$WORK/render-$case" "$WORK/pdf-$case"
+        mkdir -p "$WORK/render-$case" "$WORK/pdf-$case"
+        LD_LIBRARY_PATH="$LIBDIR" "$RENDER" --all "$WORK/$case.ofd" "$WORK/render-$case" 96 2 \
+            >/dev/null 2>&1
+        pdftoppm -r 96 -png "$WORK/$case.pdf" "$WORK/pdf-$case/p"
+        note ""
+        note "== $case: ofd-engine against the PDF reference (96 dpi)"
+        for index in $(seq 1 "$(ls "$WORK"/render-$case/page-*.png | wc -l)"); do
+            [ -f "$WORK/render-$case/page-$index.png" ] || continue
+            [ -f "$WORK/pdf-$case/p-$index.png" ] || continue
+            value=$(difference "$WORK/pdf-$case/p-$index.png" "$WORK/render-$case/page-$index.png")
+            note "   page $index: $value % of the pixels differ"
+            check_limit "$value" "$LIMIT" "$case page $index" || exit 1
+        done
+    done
+}
+
 build_engine_dump || true
 python3 "$TREE/validation/make-navigation-samples.py" "$WORK" >/dev/null
 run_case impress-navigation odp impress_ofd_export
 run_case writer-navigation odt writer_ofd_export
+run_notes_case
 
 note ""
 note "report: $REPORT"

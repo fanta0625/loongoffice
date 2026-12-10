@@ -13,6 +13,11 @@
     hyperlink.  The slides are the outline of the export and the hyperlinks are
     the link annotations.
 
+    Every slide also carries a presenter notes page with ``NOTE-<slide name>``,
+    so the same sample covers the notes export (see the I2 case of
+    validation/run-ofd-navigation.sh): the notes pages are a second set of pages
+    that only an explicit export option appends.
+
 ``writer-navigation``
     Headings of two levels, a bookmark and a hyperlink.  Writer only knows where
     these end up while it lays the page out, which the renderer interface of the
@@ -62,6 +67,9 @@ def impress_styles():
     <style:paragraph-properties fo:text-align="center"/>
     <style:text-properties fo:font-size="18pt"/>
    </style:style>
+   <style:style style:name="dpnotes" style:family="drawing-page">
+    <style:drawing-page-properties presentation:display-page-number="true"/>
+   </style:style>
    <style:style style:name="gr2" style:family="graphic">
     <style:graphic-properties draw:stroke="solid" draw:stroke-width="0.05cm"
         draw:fill="none" draw:stroke-color="#204080"/>
@@ -75,13 +83,28 @@ def impress_styles():
    <style:style style:name="Standard" style:family="paragraph" style:class="text"/>'''
 
 
+def notes(name):
+    """The presenter notes page of a slide.
+
+    The text is marked with ``NOTE-`` so a check can tell a notes page from a
+    slide, and the page keeps the default notes paper of the notes master.
+    """
+    return f'''
+    <presentation:notes draw:style-name="dpnotes">
+     <draw:frame draw:style-name="gr1" draw:layer="layout" svg:width="16cm"
+         svg:height="2cm" svg:x="2cm" svg:y="2cm">
+      <draw:text-box><text:p>NOTE-{name}</text:p></draw:text-box>
+     </draw:frame>
+    </presentation:notes>'''
+
+
 def slide(name, shapes, page_style='dp1'):
     return (f'''
    <draw:page draw:name="{name}" draw:style-name="{page_style}" draw:master-page-name="Default">
     <draw:frame draw:style-name="gr1" draw:layer="layout" svg:width="24cm"
         svg:height="2cm" svg:x="2cm" svg:y="0.5cm">
      <draw:text-box><text:p>{name}</text:p></draw:text-box>
-    </draw:frame>{shapes}
+    </draw:frame>{shapes}{notes(name)}
    </draw:page>''')
 
 

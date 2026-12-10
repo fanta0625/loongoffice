@@ -3110,6 +3110,14 @@ sal_Int32 SAL_CALL SdXImpressDocument::getRendererCount( const uno::Any& rSelect
 
     prepareDeferredPagesForExport(*mpDoc, rOptions);
 
+    // A presentation paginates its notes pages on request, one per slide, the
+    // same way the PDF export asks for them.  The renderer count follows the
+    // page kind the caller wants to draw.
+    bool bExportNotesPages = false;
+    for( const auto& rOption : rOptions )
+        if ( rOption.Name == "ExportNotesPages" )
+            rOption.Value >>= bExportNotesPages;
+
     if (mpDocShell)
     {
         uno::Reference< frame::XModel > xModel;
@@ -3117,7 +3125,8 @@ sal_Int32 SAL_CALL SdXImpressDocument::getRendererCount( const uno::Any& rSelect
         rSelection >>= xModel;
 
         if( xModel == mpDocShell->GetModel() )
-            nRet = mpDoc->GetSdPageCount( PageKind::Standard );
+            nRet = mpDoc->GetSdPageCount( bExportNotesPages ? PageKind::Notes
+                                                            : PageKind::Standard );
         else
         {
             uno::Reference< drawing::XShapes > xShapes;
@@ -3163,9 +3172,32 @@ uno::Sequence< beans::PropertyValue > SAL_CALL SdXImpressDocument::getRenderer( 
     if (mpDocShell)
     {
         awt::Size aPageSize;
-        if ( bExportNotesPages )
+        // A presentation paginates its notes pages on request, one per slide,
+        // with the PDF export option of the same name.  The notes page that is
+        // drawn decides the size; the PDF export keeps the size of the first
+        // notes page for every page, because its page area comes from the
+        // document, while an exporter that writes one page at its own size (OFD
+        // sends PerPageSize) wants the size of the page it draws.
+        const sal_Int32 nNotesPageCount = mpDoc->GetSdPageCount( PageKind::Notes );
+        if ( bExportNotesPages && nNotesPageCount > 0 )
         {
-            Size aNotesPageSize = mpDoc->GetSdPage( 0, PageKind::Notes )->GetSize();
+            if( nRenderer >= 0 && nRenderer < nNotesPageCount )
+            {
+                const sal_uInt16 nPageIndex = sal::static_int_cast<sal_uInt16>( nRenderer );
+                const Size aSize = bPerPageSize
+                    ? mpDoc->GetSdPage( nPageIndex, PageKind::Notes )->GetSize()
+                    : mpDoc->GetSdPage( 0, PageKind::Notes )->GetSize();
+                aPageSize = awt::Size( aSize.Width(), aSize.Height() );
+                // A hidden slide stays out of the notes export as well, so the
+                // exporter can skip its notes page like it skips the slide.
+                const SdPage* pSlidePage = nRenderer < mpDoc->GetSdPageCount( PageKind::Standard )
+                    ? mpDoc->GetSdPage( nPageIndex, PageKind::Standard )
+                    : nullptr;
+                return { comphelper::makePropertyValue(u"PageSize"_ustr, aPageSize),
+                         comphelper::makePropertyValue(u"IsExcluded"_ustr,
+                                                       pSlidePage && pSlidePage->IsExcluded()) };
+            }
+            const Size aNotesPageSize = mpDoc->GetSdPage( 0, PageKind::Notes )->GetSize();
             aPageSize = awt::Size( aNotesPageSize.Width(), aNotesPageSize.Height() );
         }
         else

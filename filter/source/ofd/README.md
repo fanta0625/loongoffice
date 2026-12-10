@@ -58,7 +58,7 @@ GUI 有两个入口，都走上面同一个过滤器：
 4. 在同一个 `VirtualDevice` 上 `GDIMetaFile::Record()` 后再 `render(i)`。模块实际绘制到该设备，`VclMetafileProcessor2D` 把 drawinglayer 图元记录为 VCL metafile 动作，单位跟随模块设置的 `MapUnit::Map100thMM`（Writer 走 `SwViewShell::InitPrt()`，单位是 twip，映射器按 metafile 里的 `MAPMODE` 动作换算）。
 5. 逐页把 metafile 动作映射为 OFD 对象，交给 `filter::ofd::Package`。
 
-除 `RenderDevice`、`ExportNotesPages=false` 外，渲染选项按模块补齐，通用映射仍留在共享后端：
+除 `RenderDevice` 外，渲染选项按模块补齐，通用映射仍留在共享后端：
 
 | 选项 | 值 | 原因 |
 |---|---|---|
@@ -67,10 +67,15 @@ GUI 有两个入口，都走上面同一个过滤器：
 | `IsSkipEmptyPages` | `false` | Writer 会为左右页样式插入空白页，跳过会改变页序；这与 PDF 导出的默认值一致 |
 | `PerPageSize` | `true` | 让 sd 的 `getRenderer()` 报告**该页自身**的纸张尺寸（OFD 的 `PhysicalBox`）。sd 默认报告整份文档的打印区域（`VisArea(MSOLE_DOCPRINT)`），PDF 导出一直用这个值作页面尺寸，改成逐页会改变既有 PDF 输出（`testPdfFastUnchangedPageExport` 的 tagged/untagged 像素对比会失败），所以逐页尺寸必须显式请求 |
 | `ExportHiddenSlides` | 由 FilterData 决定 | 演示文稿的隐藏页是否绘制（`render()` 默认跳过 `IsExcluded` 的页） |
+| `ExportNotesPages` | 由 FilterData 决定，缺省 `false` | 演示文稿的备注页集合（见「演示文稿的备注页」）。sd 按它选择 `PageKind::Standard` / `PageKind::Notes` 的页数、纸张与绘制内容；非演示文稿的模块不读这个选项 |
 
 因此任何实现了 `XRenderable` 的模块都能复用这条链路（Impress 接入只需注册过滤器条目，见下节）。
 
 ### FilterData 选项
+
+调用方通过 `FilterData` 传这些选项（`XStorable::storeToURL()` 或 `--convert-to ofd:...:{...}`）。
+命令行没有带类型的 `FilterData`，它把同一组选项作为一段 JSON 文本放在 `FilterOptions` 里（与
+`filter/source/pdf/pdffilter.cxx` 相同），过滤器在没有 `FilterData` 时解析它；两者都给时以 `FilterData` 为准。
 
 | 选项 | 默认 | 作用 |
 |---|---|---|
@@ -84,12 +89,44 @@ GUI 有两个入口，都走上面同一个过滤器：
 | `SinglePageSheets` | 不传（= `false`） | 每张表一张页：`getRendererCount()` 返回工作表数，页尺寸是该表打印区域的大小，页眉页脚不打印。隐藏工作表也**会**被打印（与 PDF 导出相同）。 |
 | `IsSuppressEmptyPages` | 不传（= `true`） | 是否跳过完全空白的打印页（`SkipEmpty`）。 |
 | `View` | 不传 | 打印视图的控制器（`frame::XController`），`PrintContent=1` / `IsOnlySelectedSheets` 从这里读“选中的工作表”（`XSelectedSheetsSupplier`）。命令行/转换没有视图，需要这两种打印内容时由调用方传入当前控制器。 |
+| `ExportNotesPages` | `false` | 演示文稿导出备注页（与 PDF 导出的同名选项一致），页序与说明见「演示文稿的备注页」。其他模块忽略它，不会因此多导一遍页面。 |
+| `ExportOnlyNotesPages` | `false` | 与 `ExportNotesPages` 一起用时只写备注页（PDF 导出的同名选项）。单独给出没有作用。 |
 
 跳过的页不占位：输出页码始终从 1 连续编号（实际写出的页）。全部页都被跳过时导出以 `page-count` 阶段失败，不产生空包。没有内容的页（例如只有背景）仍然会写出：OFD 是固定版式格式，页面的存在就是文档结构的一部分，这与 PDF 导出的 `IsSkipEmptyPages=true` 默认值不同。Calc 的空白页由 Calc 的分页决定（见下一节），不经过这个跳过规则。
 
 ### Impress 的分页器属性
 
 sd 的 `getRenderer()` 除了 `PageSize` 还报告 `IsExcluded`（该页是否为隐藏幻灯片，`getRendererCount()` 的页数包含隐藏页）。过滤器只对同时报告 `IsExcluded` 与 `ExportHiddenSlides` 的模块做跳页，其他模块没有这个属性，行为不变。sd 的 `render()` 收到 `ExportHiddenSlides = true` 时才会绘制隐藏页（PDF 导出把同一决定放在 `PDFExtOutDevData::GetIsExportHiddenSlides()` 里）。
+
+### 演示文稿的备注页
+
+备注页是演示文稿的第二组页（每个幻灯片一页），不是第二种文档：只有
+`com.sun.star.presentation.PresentationDocument` 服务才会被要求渲染它们。选项名、页序和页集合与 PDF 导出
+（`filter/source/pdf/pdfexport.cxx` 的 `ExportNotesPages` / `ExportOnlyNotesPages`）一致：
+
+| 选项 | 页面集合 | 说明 |
+|---|---|---|
+| 都不传 | 幻灯片 | 缺省行为，产物与加入备注页支持之前**逐字节相同** |
+| `ExportNotesPages=true` | 幻灯片 + 备注页 | 先写全部幻灯片，再按幻灯片顺序追加备注页；隐藏幻灯片的备注页同样跳过 |
+| `ExportNotesPages=true` + `ExportOnlyNotesPages=true` | 只有备注页 | 包里没有幻灯片，因此不写目录也不写链接注解（目录/链接指向幻灯片，不指向备注页） |
+
+- 两次分页：滤波器分别以 `ExportNotesPages=false` / `true` 调用 `getRendererCount()`，因此幻灯片数和备
+  注页数可以不同（sd 的 `SdXImpressDocument::getRendererCount()` 按选项选 `GetSdPageCount(PageKind::Notes)`）。进度条的总数是两侧之和。
+- 逐页纸张：备注页用它自己的纸张。sd 的 `getRenderer()` 在 `PerPageSize=true`（OFD 一直传）时返回**该页**
+  备注页的尺寸，PDF 导出不传这个选项，仍沿用第一张备注页的尺寸，所以 PDF 的输出没有变化。
+- 隐藏页：sd 的 `getRenderer()` 在备注页模式下也报告 `IsExcluded`（该幻灯片是否隐藏），过滤器据此跳过它的
+  备注页，与跳过幻灯片本身同步，后面的页不会错位。
+- 目录与链接：只由幻灯片那一趟填充「渲染页号 → 导出页号」的映射，所以目录项仍然指向幻灯片（`Dest PageID`
+  是同一个页），形状链接也仍写在幻灯片页上。备注页内容按 `render()` 的正常绘制输出（母版、占位符与备注文字），
+  与 PDF 导出的备注页是同一份绘制。
+- 讲义（每页 2/4/6 张幻灯片的打印版式）**不导出**：它不是 `XRenderable` 的一种页，PDF 导出也不提供；需要讲义
+  时应打印成 PDF 再转存。文本范围内的超链接（一个文本框里的部分文字）仍未导出，见「已知限制」。
+
+验收：`validation/run-ofd-navigation.sh` 的第 6 步用同一份样张导出「幻灯片 + 备注页」与「只有备注页」，检查页数、
+页序、纸张与目录/链接（`validation/check-impress-notes-ofd.py`），并用 `ofd-engine` 逐页与同选项的 PDF 比较
+（96 dpi，幻灯片 0.235–0.405 %、备注页 0.049–0.055 %）。单元测试见 `filter/qa/ofd/ofdexport.cxx` 的
+`testNotesPagesAreAppended`、`testNotesOnlyPages`、`testNotesPagesOfHiddenSlidesAreSkipped`、
+`testNotesPagesNeedAPresentation`、`testCommandLineFilterOptionsAreRead`。
 
 ### Calc 的分页与打印选项
 
@@ -332,8 +369,10 @@ Doc_0/Res/image_N.png
   - 左右页样式（`style:page-usage="mirrored"`）的镜像页边距生效（右页正文左边距 2.5 cm、左页 2.0 cm）；
   - **空白页的尺寸是下一页的尺寸**，不是它自己页面样式的纸张：`SwViewShell::GetPageSize()` 在 `IsSkipEmptyPages=false` 时对空页取下一页（`pPage->IsEmptyPage()` 分支）。同一份文档用 `IsSkipEmptyPages=false` 导出 PDF 时得到完全相同的页序与纸张（逐页一致），所以这是 Writer 的分页语义而不是导出层差异，不要为它单独改 `filter/source/ofd`；
   - 多栏的栏距/栏间线与分栏符来自 Writer 的绘制（节的栏按节内容高度画栏间线、页面样式的栏按整栏高度画），导出只写图元。
-- Impress 的母版与页面背景由 `render()` 的页面重绘给出（与 PDF 导出同一路径），因此效果与本地打印/PDF 一致；演示文稿专有的对象（动画、切换效果、交互、链接、演讲者备注）只输出静态外观或完全不输出。
-- **备注页不进入 OFD 输出。** 过滤器始终以 `ExportNotesPages = false` 调用渲染器，页序是普通幻灯片序列（隐藏页按上一节的规则处理）；需要备注页时应另外接入。
+- Impress 的母版与页面背景由 `render()` 的页面重绘给出（与 PDF 导出同一路径），因此效果与本地打印/PDF 一致；演示文稿专有的对象（动画、切换效果、交互）只输出静态外观或完全不输出。
+- **备注页只在显式要求时导出**（`ExportNotesPages`，见「演示文稿的备注页」）。缺省导出仍是幻灯片序列；讲义没有对应页，不导出。
+- **文本框里的部分文字超链接不出现在 OFD 里。** 形状的 `Hyperlink` 已有链接注解（C11），而文本范围链接（`HyperLinkURL`）需要排版后每个片段的矩形，`XRenderable` 不提供这条数据；与 Writer 的标题/链接同属「模块侧取数」缺口，方案见开发文档 C11/I2 小节。
+- **页面的 `BookmarkURL` 不是可点击链接。** sd 的 `SdPage` 用它表示「链接的幻灯片」（`FileName#BookmarkName`，跨文档链接的数据引用），不是点击动作；点击动作在 Impress 里只存在于形状（`Shape::Hyperlink`），已由形状链接覆盖。
 - Calc 的打印选项（`IsSuppressEmptyPages`、`PrintContent`、`PageRange`、`EvenOdd` 等）没有接入 FilterData，输出固定使用 Calc 原生 PDF 导出的缺省值，保证两种格式的页数与页序一致；要改变空白页或页面范围应修改文档的打印区域/页面样式，或用 `Selection` 导出指定范围。
 - Calc 与 PDF 导出一样只输出静态页面内容：批注（默认不打印）、超链接、表单控件、数据有效性提示等没有交互语义；图表与嵌入对象按 Calc 的打印结果输出。
 - 渐变填充、阴影、纹理填充、图案遮罩、`ARC/PIE/CHORD` 走局部栅格化（矢量性丢失，但范围受限）。
@@ -434,10 +473,12 @@ make CppunitTest_filter_ofd
 make CppunitTest_filter_ofd
 
 # Impress/Writer 端到端：样张（validation/make-navigation-samples.py：四个幻灯片名 + 隐藏页、
-# 外部超链接、含内嵌链接的 15° 旋转框；Writer 的两级标题 + 书签 + 超链接）
+# 外部超链接、含内嵌链接的 15° 旋转框、每个幻灯片一页备注；Writer 的两级标题 + 书签 + 超链接）
 # → OFD + 原生 PDF，检查 Outlines/注解部件（validation/check-ofd-navigation.py）、
 # 用 ofd-engine 的 C API 核对 outline 数量/标题/depth/parent/page_index 与 link 的 kind/页/Area，
-# 96 dpi 下与 PDF 逐页比较，并去掉注解后再渲染一次（必须 0.000 % 差异）
+# 96 dpi 下与 PDF 逐页比较，并去掉注解后再渲染一次（必须 0.000 % 差异）；
+# 同一份样张再用 ExportNotesPages / ExportOnlyNotesPages 导出两次，
+# 检查页数、页序、纸张与目录/链接（validation/check-impress-notes-ofd.py）并与同选项 PDF 比较
 #   PROGRAM=<build tree>/instdir/program OFD_ENGINE=<ofd-engine build> \
 #       validation/run-ofd-navigation.sh /tmp/nav-accept
 
@@ -450,7 +491,9 @@ make CppunitTest_filter_ofd
 #                           Calc 打印选项的透传（默认不传时一个也不加、PrintContent/PrintRange/
 #                           PageRange/EvenOdd/SinglePageSheets/IsOnlySelectedSheets/
 #                           IsSuppressEmptyPages/View 的名称与类型、PageRange 自动补 PrintRange=1、
-#                           类型不符的选项被丢弃、缺省仍然只有 RenderDevice 等固定选项）
+#                           类型不符的选项被丢弃、缺省仍然只有 RenderDevice 等固定选项）、
+#                           备注页（幻灯片在前备注页在后及各自纸张、只导备注页、隐藏页的备注页
+#                           跳过、非演示文稿不因此多导一遍、命令行 FilterOptions JSON）
 #   RasterFallbackTest      GRADIENT/GRADIENTEX/HATCH/MASK* 的 ImageObject Boundary
 #                           等于动作几何（不是整页/整个 clip）、与 clip 求交、
 #                           重放使用记录 map mode 的 origin（图表内部坐标）

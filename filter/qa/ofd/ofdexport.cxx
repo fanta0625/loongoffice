@@ -28,6 +28,7 @@
 #include <com/sun/star/io/IOException.hpp>
 #include <com/sun/star/io/XOutputStream.hpp>
 #include <com/sun/star/lang/XComponent.hpp>
+#include <com/sun/star/lang/XServiceInfo.hpp>
 #include <com/sun/star/frame/XController.hpp>
 #include <com/sun/star/sheet/XSelectedSheetsSupplier.hpp>
 #include <com/sun/star/task/XStatusIndicator.hpp>
@@ -218,7 +219,7 @@ public:
 /** A document that renders a fixed number of pages into the render device and
     can fail or cancel on a given page. */
 class MockRenderable final
-    : public cppu::WeakImplHelper<view::XRenderable, lang::XComponent,
+    : public cppu::WeakImplHelper<view::XRenderable, lang::XComponent, lang::XServiceInfo,
                                   document::XDocumentPropertiesSupplier>
 {
 public:
@@ -253,6 +254,16 @@ public:
     std::vector<std::pair<bool, bool>> maPageBoundary;
     /// Render options of the last pagination request, by name.
     std::vector<beans::PropertyValue> maRenderOptions;
+    /// Services the document reports; a presentation has presenter notes pages.
+    std::vector<OUString> maServices;
+    /// Renderer count of the notes pages, -1 for as many as the slides.
+    sal_Int32 mnNotesPages = -1;
+    /// Paper size of the notes pages (1/100 mm), empty for 215.9 x 279.4 mm.
+    std::vector<awt::Size> maNotesPageSizes;
+    /// ExportNotesPages value of the last pagination request.
+    bool mbExportNotesPages = false;
+    /// Whether a rendered page was a notes page, in the order of the renders.
+    std::vector<bool> maRenderedNotes;
 
     /// Whether an option of the pagination request was set, and its value.
     template <typename T> bool optionOf(std::u16string_view rName, T& rValue) const
@@ -280,6 +291,37 @@ public:
         return awt::Size(21000, 29700);
     }
 
+    sal_Int32 notesPageCount() const { return mnNotesPages < 0 ? mnPages : mnNotesPages; }
+
+    awt::Size notesPageSizeOf(sal_Int32 nIndex) const
+    {
+        if (size_t(nIndex) < maNotesPageSizes.size())
+            return maNotesPageSizes[nIndex];
+        return awt::Size(21590, 27940);
+    }
+
+    /// ExportNotesPages of a render call (sd draws the page kind it is asked for).
+    static bool notesPassOf(const uno::Sequence<beans::PropertyValue>& rOptions)
+    {
+        bool bNotes = false;
+        for (const auto& rOption : rOptions)
+            if (rOption.Name == "ExportNotesPages")
+                rOption.Value >>= bNotes;
+        return bNotes;
+    }
+
+    OUString SAL_CALL getImplementationName() override { return u"test.MockRenderable"_ustr; }
+
+    sal_Bool SAL_CALL supportsService(const OUString& rName) override
+    {
+        return std::find(maServices.begin(), maServices.end(), rName) != maServices.end();
+    }
+
+    uno::Sequence<OUString> SAL_CALL getSupportedServiceNames() override
+    {
+        return comphelper::containerToSequence(maServices);
+    }
+
     static std::pair<bool, bool> pageBoundaryOf(const uno::Sequence<beans::PropertyValue>& rOptions)
     {
         std::pair<bool, bool> aBoundary(false, false);
@@ -303,6 +345,7 @@ public:
     {
         maSelection = rSelection;
         maRenderOptions.assign(rOptions.begin(), rOptions.end());
+        mbExportNotesPages = notesPassOf(rOptions);
         for (const auto& rOption : rOptions)
         {
             if (rOption.Name == "PerPageSize")
@@ -310,7 +353,8 @@ public:
             else if (rOption.Name == "IsSkipEmptyPages")
                 rOption.Value >>= mbSkipEmptyPages;
         }
-        return mnPages;
+        // A presentation paginates its notes pages on request, like sd does.
+        return mbExportNotesPages ? notesPageCount() : mnPages;
     }
 
     uno::Sequence<beans::PropertyValue> SAL_CALL
@@ -322,7 +366,11 @@ public:
         // the same as in sd, which always knows whether a page is hidden.
         const bool bExcluded = std::find(maExcludedPages.begin(), maExcludedPages.end(), nIndex)
                                != maExcludedPages.end();
-        return { comphelper::makePropertyValue(u"PageSize"_ustr, pageSizeOf(nIndex)),
+        // The notes page of a slide is a page of its own, with its own paper; a
+        // hidden slide keeps its notes page out of the export, like in sd.
+        const awt::Size aSize = notesPassOf(rOptions) ? notesPageSizeOf(nIndex)
+                                                      : pageSizeOf(nIndex);
+        return { comphelper::makePropertyValue(u"PageSize"_ustr, aSize),
                  comphelper::makePropertyValue(u"IsExcluded"_ustr, bExcluded) };
     }
 
@@ -331,6 +379,7 @@ public:
     {
         ++mnRenderCalls;
         maRenderedPages.push_back(nIndex);
+        maRenderedNotes.push_back(notesPassOf(rOptions));
         for (const auto& rOption : rOptions)
             if (rOption.Name == "ExportHiddenSlides")
                 rOption.Value >>= mbExportHiddenSlides;
@@ -434,6 +483,11 @@ public:
     void testCalcPrintOptionsAreForwarded();
     void testPrintOptionOfAWrongTypeIsIgnored();
     void testPageRangeEnablesThePageChoice();
+    void testNotesPagesAreAppended();
+    void testNotesOnlyPages();
+    void testNotesPagesOfHiddenSlidesAreSkipped();
+    void testNotesPagesNeedAPresentation();
+    void testCommandLineFilterOptionsAreRead();
 
     CPPUNIT_TEST_SUITE(ExportFilterTest);
     CPPUNIT_TEST(testRenderFailureKeepsExistingTarget);
@@ -462,6 +516,11 @@ public:
     CPPUNIT_TEST(testCalcPrintOptionsAreForwarded);
     CPPUNIT_TEST(testPrintOptionOfAWrongTypeIsIgnored);
     CPPUNIT_TEST(testPageRangeEnablesThePageChoice);
+    CPPUNIT_TEST(testNotesPagesAreAppended);
+    CPPUNIT_TEST(testNotesOnlyPages);
+    CPPUNIT_TEST(testNotesPagesOfHiddenSlidesAreSkipped);
+    CPPUNIT_TEST(testNotesPagesNeedAPresentation);
+    CPPUNIT_TEST(testCommandLineFilterOptionsAreRead);
     CPPUNIT_TEST_SUITE_END();
 
 private:
@@ -1173,6 +1232,195 @@ void ExportFilterTest::testPageRangeEnablesThePageChoice()
     // Without a page range the choice is not added at all.
     exportWith({});
     CPPUNIT_ASSERT(!xDocument->hasOption(u"PrintRange"));
+}
+
+
+void ExportFilterTest::testNotesPagesAreAppended()
+{
+    // A presentation can export its presenter notes as a second page set: the
+    // PDF export offers that with "ExportNotesPages" and appends the notes pages
+    // after the slides.  The OFD export has to write the same pages in the same
+    // order, each with the paper of the page it draws.
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(2, -1, -1));
+    xDocument->maServices = { u"com.sun.star.presentation.PresentationDocument"_ustr };
+    xDocument->mnNotesPages = 2;
+    xDocument->maPageSizes = { awt::Size(28000, 15750), awt::Size(28000, 15750) };
+    xDocument->maNotesPageSizes = { awt::Size(21590, 27940) };
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    std::vector<beans::PropertyValue> aFilterData{
+        comphelper::makePropertyValue(u"ExportNotesPages"_ustr, true),
+    };
+    std::vector<beans::PropertyValue> aDescriptor{
+        comphelper::makePropertyValue(u"FileName"_ustr, aTarget.GetURL()),
+        comphelper::makePropertyValue(u"FilterData"_ustr,
+                                      comphelper::containerToSequence(aFilterData)),
+    };
+    CPPUNIT_ASSERT(xFilter->filter(comphelper::containerToSequence(aDescriptor)));
+
+    // The slides first, then one notes page per slide.
+    CPPUNIT_ASSERT(xDocument->maRenderedPages == std::vector<sal_Int32>({ 0, 1, 0, 1 }));
+    CPPUNIT_ASSERT(xDocument->maRenderedNotes == std::vector<bool>({ false, false, true, true }));
+
+    std::string aZip;
+    CPPUNIT_ASSERT(ofdtest::readAll(aTarget.GetURL(), aZip));
+    static const std::vector<std::string> aExpected{ "0 0 280 157.5", "0 0 280 157.5",
+                                                     "0 0 215.9 279.4", "0 0 215.9 279.4" };
+    for (size_t i = 0; i < aExpected.size(); ++i)
+    {
+        std::string aContent;
+        CPPUNIT_ASSERT_MESSAGE(std::to_string(i + 1),
+                               ofdtest::readEntry(aZip,
+                                                  "Doc_0/Pages/Page_" + std::to_string(i)
+                                                      + "/Content.xml",
+                                                  aContent));
+        CPPUNIT_ASSERT_EQUAL(aExpected[i], ofdtest::elementText(aContent, "PhysicalBox"));
+    }
+}
+
+void ExportFilterTest::testNotesOnlyPages()
+{
+    // "ExportOnlyNotesPages" leaves the slides out and exports the notes pages
+    // of every slide, again the behaviour of the PDF export.  A notes only
+    // export has no slide page to address, so it writes no outline and no link.
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(2, -1, -1));
+    xDocument->maServices = { u"com.sun.star.presentation.PresentationDocument"_ustr };
+    xDocument->mnNotesPages = 2;
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    std::vector<beans::PropertyValue> aFilterData{
+        comphelper::makePropertyValue(u"ExportNotesPages"_ustr, true),
+        comphelper::makePropertyValue(u"ExportOnlyNotesPages"_ustr, true),
+    };
+    std::vector<beans::PropertyValue> aDescriptor{
+        comphelper::makePropertyValue(u"FileName"_ustr, aTarget.GetURL()),
+        comphelper::makePropertyValue(u"FilterData"_ustr,
+                                      comphelper::containerToSequence(aFilterData)),
+    };
+    CPPUNIT_ASSERT(xFilter->filter(comphelper::containerToSequence(aDescriptor)));
+
+    CPPUNIT_ASSERT(xDocument->maRenderedPages == std::vector<sal_Int32>({ 0, 1 }));
+    CPPUNIT_ASSERT(xDocument->maRenderedNotes == std::vector<bool>({ true, true }));
+
+    std::string aZip;
+    CPPUNIT_ASSERT(ofdtest::readAll(aTarget.GetURL(), aZip));
+    std::string aContent;
+    CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "Doc_0/Pages/Page_0/Content.xml", aContent));
+    CPPUNIT_ASSERT_EQUAL(std::string("0 0 215.9 279.4"),
+                         ofdtest::elementText(aContent, "PhysicalBox"));
+    CPPUNIT_ASSERT(!ofdtest::readEntry(aZip, "Doc_0/Pages/Page_2/Content.xml", aContent));
+}
+
+void ExportFilterTest::testNotesPagesOfHiddenSlidesAreSkipped()
+{
+    // A hidden slide is not part of the export, and neither is its notes page:
+    // the notes pass skips the page the export skipped, without shifting the
+    // notes pages of the remaining slides.
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(3, -1, -1));
+    xDocument->maServices = { u"com.sun.star.presentation.PresentationDocument"_ustr };
+    xDocument->maExcludedPages = { 1 };
+    xDocument->mnNotesPages = 3;
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    std::vector<beans::PropertyValue> aFilterData{
+        comphelper::makePropertyValue(u"ExportNotesPages"_ustr, true),
+    };
+    std::vector<beans::PropertyValue> aDescriptor{
+        comphelper::makePropertyValue(u"FileName"_ustr, aTarget.GetURL()),
+        comphelper::makePropertyValue(u"FilterData"_ustr,
+                                      comphelper::containerToSequence(aFilterData)),
+    };
+    CPPUNIT_ASSERT(xFilter->filter(comphelper::containerToSequence(aDescriptor)));
+
+    // The hidden slide is not even rendered, in either pass.
+    CPPUNIT_ASSERT(xDocument->maRenderedPages == std::vector<sal_Int32>({ 0, 2, 0, 2 }));
+    CPPUNIT_ASSERT(xDocument->maRenderedNotes == std::vector<bool>({ false, false, true, true }));
+
+    std::string aZip;
+    CPPUNIT_ASSERT(ofdtest::readAll(aTarget.GetURL(), aZip));
+    std::string aContent;
+    CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "Doc_0/Pages/Page_3/Content.xml", aContent));
+    CPPUNIT_ASSERT(!ofdtest::readEntry(aZip, "Doc_0/Pages/Page_4/Content.xml", aContent));
+}
+
+void ExportFilterTest::testNotesPagesNeedAPresentation()
+{
+    // Only a presentation paginates notes pages.  A document of another module
+    // ignores the option, so it must not be asked for a second pass of the pages
+    // it already rendered: the export keeps the single pass it had before.
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(2, -1, -1));
+    xDocument->maServices = { u"com.sun.star.spreadsheet.SpreadsheetDocument"_ustr };
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    std::vector<beans::PropertyValue> aFilterData{
+        comphelper::makePropertyValue(u"ExportNotesPages"_ustr, true),
+    };
+    std::vector<beans::PropertyValue> aDescriptor{
+        comphelper::makePropertyValue(u"FileName"_ustr, aTarget.GetURL()),
+        comphelper::makePropertyValue(u"FilterData"_ustr,
+                                      comphelper::containerToSequence(aFilterData)),
+    };
+    CPPUNIT_ASSERT(xFilter->filter(comphelper::containerToSequence(aDescriptor)));
+
+    CPPUNIT_ASSERT(xDocument->maRenderedPages == std::vector<sal_Int32>({ 0, 1 }));
+    CPPUNIT_ASSERT(xDocument->maRenderedNotes == std::vector<bool>({ false, false }));
+}
+
+void ExportFilterTest::testCommandLineFilterOptionsAreRead()
+{
+    // The command line has no typed FilterData: it passes the options as one
+    // JSON text named "FilterOptions", which the PDF filter decodes.  The OFD
+    // export reads it the same way, and a typed FilterData always wins.
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(1, -1, -1));
+    xDocument->maServices = { u"com.sun.star.presentation.PresentationDocument"_ustr };
+    xDocument->mnNotesPages = 1;
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    std::vector<beans::PropertyValue> aDescriptor{
+        comphelper::makePropertyValue(u"FileName"_ustr, aTarget.GetURL()),
+        comphelper::makePropertyValue(
+            u"FilterOptions"_ustr,
+            u"{\"ExportNotesPages\":{\"type\":\"boolean\",\"value\":\"true\"}}"_ustr),
+    };
+    CPPUNIT_ASSERT(xFilter->filter(comphelper::containerToSequence(aDescriptor)));
+    CPPUNIT_ASSERT(xDocument->maRenderedNotes == std::vector<bool>({ false, true }));
+
+    // A FilterData of the caller is not mixed with the JSON text: the typed
+    // values are the ones the caller means.
+    xDocument->maRenderedNotes.clear();
+    std::vector<beans::PropertyValue> aFilterData{
+        comphelper::makePropertyValue(u"ExportNotesPages"_ustr, false),
+    };
+    std::vector<beans::PropertyValue> aTyped{
+        comphelper::makePropertyValue(u"FileName"_ustr, aTarget.GetURL()),
+        comphelper::makePropertyValue(
+            u"FilterOptions"_ustr,
+            u"{\"ExportNotesPages\":{\"type\":\"boolean\",\"value\":\"true\"}}"_ustr),
+        comphelper::makePropertyValue(u"FilterData"_ustr,
+                                      comphelper::containerToSequence(aFilterData)),
+    };
+    CPPUNIT_ASSERT(xFilter->filter(comphelper::containerToSequence(aTyped)));
+    CPPUNIT_ASSERT(xDocument->maRenderedNotes == std::vector<bool>({ false }));
 }
 
 CPPUNIT_TEST_SUITE_REGISTRATION(ExportFilterTest);
