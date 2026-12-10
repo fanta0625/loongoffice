@@ -255,6 +255,460 @@ basegfx::B2DHomMatrix rotationMatrix(double nAngle)
     return aMatrix;
 }
 
+// ---------------------------------------------------------------------------
+// Text decorations (underline, overline, strikeout, emphasis, shadow, relief)
+
+/** One device pixel of the text decoration metrics, in millimetres.
+
+    VCL derives the thickness, the offsets and the dash lengths of the text
+    decorations from font metrics in device pixels (see
+    FontMetricData::ImplInitTextLineSize()).  OFD is resolution independent, so
+    those pixel based values are converted with 1/300 inch: the minimum line
+    thickness of one pixel then stays a hair line that is still visible at
+    print resolution. */
+constexpr double constTextLinePixelMM = 25.4 / 300.0;
+
+/** Thickness and offsets of the text decorations of one font.
+
+    Offsets are measured from the baseline and positive values point down the
+    page, like the local coordinates of a text object.  FontMetric does not
+    expose the decoration metrics, so the formulas of
+    FontMetricData::ImplInitTextLineSize() and ImplInitAboveTextLineSize() are
+    applied to the metrics in millimetres. */
+struct TextLineMetrics
+{
+    double ascent = 0.0;
+    double descent = 0.0;
+    double leading = 0.0;
+    /// Height of the emphasis mark area (25 % of the line height in VCL).
+    double emphasisHeight = 0.0;
+
+    double underlineSize = 0.0;
+    double underlineOffset = 0.0;
+    double boldUnderlineSize = 0.0;
+    double boldUnderlineOffset = 0.0;
+    double doubleUnderlineSize = 0.0;
+    double doubleUnderlineOffset1 = 0.0;
+    double doubleUnderlineOffset2 = 0.0;
+    double waveSize = 0.0;
+    double waveOffset = 0.0;
+
+    double aboveUnderlineSize = 0.0;
+    double aboveUnderlineOffset = 0.0;
+    double aboveBoldUnderlineSize = 0.0;
+    double aboveBoldUnderlineOffset = 0.0;
+    double aboveDoubleUnderlineSize = 0.0;
+    double aboveDoubleUnderlineOffset1 = 0.0;
+    double aboveDoubleUnderlineOffset2 = 0.0;
+    double aboveWaveSize = 0.0;
+    double aboveWaveOffset = 0.0;
+
+    double strikeoutSize = 0.0;
+    double strikeoutOffset = 0.0;
+    double boldStrikeoutSize = 0.0;
+    double boldStrikeoutOffset = 0.0;
+    double doubleStrikeoutSize = 0.0;
+    double doubleStrikeoutOffset1 = 0.0;
+    double doubleStrikeoutOffset2 = 0.0;
+};
+
+TextLineMetrics textLineMetrics(const FontMetric& rMetric, const vcl::Font& rFont)
+{
+    TextLineMetrics aMetrics;
+    double nAscent = std::abs(rMetric.GetAscent()) * constMMPerLogical;
+    double nDescent = std::abs(rMetric.GetDescent()) * constMMPerLogical;
+
+    // The metric of a font with an emphasis mark includes the emphasis area in
+    // its ascent (or descent), see OutputDevice::ImplNewFont().  The
+    // decoration offsets are relative to the real font metrics, so take the
+    // emphasis area back out of the metric.
+    const FontEmphasisMark eEmphasis = rFont.GetEmphasisMark();
+    if ((eEmphasis & FontEmphasisMark::Style) != FontEmphasisMark::NONE)
+    {
+        if (eEmphasis & FontEmphasisMark::PosBelow)
+            nDescent = std::max(0.0, (nDescent - 0.25 * nAscent) / 1.25);
+        else
+            nAscent = std::max(0.0, (nAscent - 0.25 * nDescent) / 1.25);
+        aMetrics.emphasisHeight = 0.25 * (nAscent + nDescent);
+    }
+    aMetrics.ascent = nAscent;
+    aMetrics.descent = nDescent;
+    aMetrics.leading = std::max(0.0, rMetric.GetInternalLeading() * constMMPerLogical);
+
+    // FontMetricData::ImplInitTextLineSize(), expressed in millimetres.
+    const double nPixel = constTextLinePixelMM;
+    double nDescentLines
+        = nDescent > 0.0 ? nDescent : std::max(nAscent / 10.0, constTextLinePixelMM);
+    if (3.0 * nDescentLines > nAscent)
+        nDescentLines = std::max(nAscent / 3.0, constTextLinePixelMM);
+
+    const double nLineHeight = std::max(nDescentLines * 0.25, nPixel);
+    const double nBoldLineHeight = std::max(nDescentLines * 0.5, nLineHeight + nPixel);
+    const double nDoubleLineHeight = std::max(nDescentLines * 0.16, nPixel);
+    const double nDoubleLineGap = std::max(nDoubleLineHeight, 2.0 * nPixel);
+    const double nUnderlinePos = nDescentLines / 2.0 + nPixel;
+    const double nStrikeoutPos = -std::max(0.0, nAscent - aMetrics.leading) / 3.0;
+
+    aMetrics.underlineSize = nLineHeight;
+    aMetrics.underlineOffset = nUnderlinePos - nLineHeight / 2.0;
+    aMetrics.boldUnderlineSize = nBoldLineHeight;
+    aMetrics.boldUnderlineOffset = nUnderlinePos - nBoldLineHeight / 2.0;
+    aMetrics.doubleUnderlineSize = nDoubleLineHeight;
+    aMetrics.doubleUnderlineOffset1 = nUnderlinePos - nDoubleLineGap / 2.0 - nDoubleLineHeight;
+    aMetrics.doubleUnderlineOffset2
+        = aMetrics.doubleUnderlineOffset1 + nDoubleLineGap + nDoubleLineHeight;
+    aMetrics.waveSize = std::max(nDescentLines * 0.5, 3.0 * nPixel);
+    aMetrics.waveOffset = nUnderlinePos;
+
+    // FontMetricData::ImplInitAboveTextLineSize(), expressed in millimetres.
+    const double nAboveLeading
+        = aMetrics.leading > 0.0 ? aMetrics.leading : std::max(nAscent * 0.15, nPixel);
+    const double nCeiling = -nAscent;
+    aMetrics.aboveUnderlineSize = aMetrics.underlineSize;
+    aMetrics.aboveUnderlineOffset = nCeiling + (nAboveLeading - aMetrics.underlineSize) / 2.0;
+    aMetrics.aboveBoldUnderlineSize = aMetrics.boldUnderlineSize;
+    aMetrics.aboveBoldUnderlineOffset
+        = nCeiling + (nAboveLeading - aMetrics.boldUnderlineSize) / 2.0;
+    aMetrics.aboveDoubleUnderlineSize = aMetrics.doubleUnderlineSize;
+    aMetrics.aboveDoubleUnderlineOffset1
+        = nCeiling + (nAboveLeading - 3.0 * aMetrics.doubleUnderlineSize) / 2.0;
+    aMetrics.aboveDoubleUnderlineOffset2
+        = nCeiling + (nAboveLeading + aMetrics.doubleUnderlineSize) / 2.0;
+    aMetrics.aboveWaveSize = aMetrics.waveSize;
+    aMetrics.aboveWaveOffset = nCeiling + nAboveLeading / 2.0;
+
+    aMetrics.strikeoutSize = nLineHeight;
+    aMetrics.strikeoutOffset = nStrikeoutPos - nLineHeight / 2.0;
+    aMetrics.boldStrikeoutSize = nBoldLineHeight;
+    aMetrics.boldStrikeoutOffset = nStrikeoutPos - nBoldLineHeight / 2.0;
+    aMetrics.doubleStrikeoutSize = nDoubleLineHeight;
+    aMetrics.doubleStrikeoutOffset1 = nStrikeoutPos - nDoubleLineGap / 2.0 - nDoubleLineHeight;
+    aMetrics.doubleStrikeoutOffset2
+        = aMetrics.doubleStrikeoutOffset1 + nDoubleLineGap + nDoubleLineHeight;
+
+    // Guard against degenerate metrics of broken fonts.
+    aMetrics.underlineSize = std::max(aMetrics.underlineSize, nPixel);
+    aMetrics.boldUnderlineSize = std::max(aMetrics.boldUnderlineSize, nPixel);
+    aMetrics.doubleUnderlineSize = std::max(aMetrics.doubleUnderlineSize, nPixel);
+    aMetrics.strikeoutSize = std::max(aMetrics.strikeoutSize, nPixel);
+    aMetrics.boldStrikeoutSize = std::max(aMetrics.boldStrikeoutSize, nPixel);
+    aMetrics.doubleStrikeoutSize = std::max(aMetrics.doubleStrikeoutSize, nPixel);
+    return aMetrics;
+}
+
+/** Geometry of one decoration line of a text run. */
+struct TextLineSpec
+{
+    enum class Kind
+    {
+        None,
+        Straight,
+        Wave,
+        StrikeoutChar
+    };
+
+    Kind kind = Kind::None;
+    /// Thickness of the line, in local millimetres.
+    double size = 0.0;
+    /// Distance of the line from the baseline, positive Y points down.  Two
+    /// entries for the double line styles.
+    std::vector<double> offsets;
+    /// Dash pattern in local millimetres, empty for a solid line.
+    std::vector<double> dashes;
+    /// Peak to peak height of a wave line or the height of a strikeout mark.
+    double height = 0.0;
+    /// Width of one strikeout mark.
+    double cell = 0.0;
+    /// The marks of the slash/x strikeout are crossed.
+    bool crossed = false;
+};
+
+/** Underline or overline geometry of one FontLineStyle. */
+TextLineSpec textLineSpec(FontLineStyle eStyle, const TextLineMetrics& rMetrics, bool bAbove)
+{
+    TextLineSpec aSpec;
+    switch (eStyle)
+    {
+        case LINESTYLE_NONE:
+        case LINESTYLE_DONTKNOW:
+            return aSpec;
+        case LINESTYLE_SINGLE:
+        case LINESTYLE_DOTTED:
+        case LINESTYLE_DASH:
+        case LINESTYLE_LONGDASH:
+        case LINESTYLE_DASHDOT:
+        case LINESTYLE_DASHDOTDOT:
+            aSpec.kind = TextLineSpec::Kind::Straight;
+            aSpec.size = bAbove ? rMetrics.aboveUnderlineSize : rMetrics.underlineSize;
+            aSpec.offsets.push_back(bAbove ? rMetrics.aboveUnderlineOffset
+                                           : rMetrics.underlineOffset);
+            break;
+        case LINESTYLE_BOLD:
+        case LINESTYLE_BOLDDOTTED:
+        case LINESTYLE_BOLDDASH:
+        case LINESTYLE_BOLDLONGDASH:
+        case LINESTYLE_BOLDDASHDOT:
+        case LINESTYLE_BOLDDASHDOTDOT:
+            aSpec.kind = TextLineSpec::Kind::Straight;
+            aSpec.size = bAbove ? rMetrics.aboveBoldUnderlineSize : rMetrics.boldUnderlineSize;
+            aSpec.offsets.push_back(bAbove ? rMetrics.aboveBoldUnderlineOffset
+                                           : rMetrics.boldUnderlineOffset);
+            break;
+        case LINESTYLE_DOUBLE:
+            aSpec.kind = TextLineSpec::Kind::Straight;
+            aSpec.size = bAbove ? rMetrics.aboveDoubleUnderlineSize
+                                : rMetrics.doubleUnderlineSize;
+            aSpec.offsets.push_back(bAbove ? rMetrics.aboveDoubleUnderlineOffset1
+                                           : rMetrics.doubleUnderlineOffset1);
+            aSpec.offsets.push_back(bAbove ? rMetrics.aboveDoubleUnderlineOffset2
+                                           : rMetrics.doubleUnderlineOffset2);
+            break;
+        case LINESTYLE_SMALLWAVE:
+        case LINESTYLE_WAVE:
+        case LINESTYLE_BOLDWAVE:
+        case LINESTYLE_DOUBLEWAVE:
+        {
+            aSpec.kind = TextLineSpec::Kind::Wave;
+            // VCL draws the wave with a hard coded 1/300 inch line (twice as
+            // wide for the bold wave) and a height taken from the metrics.
+            aSpec.size = (eStyle == LINESTYLE_BOLDWAVE ? 2.0 : 1.0) * constTextLinePixelMM;
+            aSpec.height = bAbove ? rMetrics.aboveWaveSize : rMetrics.waveSize;
+            if (eStyle == LINESTYLE_SMALLWAVE)
+                aSpec.height = std::min(aSpec.height, 3.0 * constTextLinePixelMM);
+            // VCL centres the wave on the underline position, then offsets the
+            // two waves of a double wave by a third of the height.
+            const double nCentre = (bAbove ? rMetrics.aboveWaveOffset : rMetrics.waveOffset)
+                                   - aSpec.size / 2.0;
+            if (eStyle == LINESTYLE_DOUBLEWAVE)
+            {
+                const double nHalf = aSpec.height / 3.0;
+                aSpec.height = nHalf;
+                aSpec.offsets.push_back(nCentre - nHalf);
+                aSpec.offsets.push_back(nCentre + nHalf);
+            }
+            else
+                aSpec.offsets.push_back(nCentre);
+            break;
+        }
+        default:
+            break;
+    }
+
+    // VCL paints the dashes as filled rectangles: a dash is one line thickness
+    // long and the gap of a dotted line is one thickness as well; the dash and
+    // gap lengths of the other styles are 1/0.5 mm (2/1 mm for the long dash)
+    // with the minimums of OutputDevice::ImplDrawStraightTextLine().
+    const double nSize = std::max(aSpec.size, constTextLinePixelMM);
+    switch (eStyle)
+    {
+        case LINESTYLE_DOTTED:
+        case LINESTYLE_BOLDDOTTED:
+            aSpec.dashes = { nSize, nSize };
+            break;
+        case LINESTYLE_DASH:
+        case LINESTYLE_BOLDDASH:
+            aSpec.dashes = { std::max(1.0, 4.0 * nSize), std::max(0.5, 1.5 * nSize) };
+            break;
+        case LINESTYLE_LONGDASH:
+        case LINESTYLE_BOLDLONGDASH:
+            aSpec.dashes = { std::max(2.0, 6.0 * nSize), std::max(1.0, 2.0 * nSize) };
+            break;
+        case LINESTYLE_DASHDOT:
+        case LINESTYLE_BOLDDASHDOT:
+            aSpec.dashes = { nSize, nSize, std::max(1.0, 4.0 * nSize), nSize };
+            break;
+        case LINESTYLE_DASHDOTDOT:
+        case LINESTYLE_BOLDDASHDOTDOT:
+            aSpec.dashes = { nSize, nSize, nSize, nSize, std::max(1.0, 4.0 * nSize), nSize };
+            break;
+        default:
+            break;
+    }
+    return aSpec;
+}
+
+/** Strikeout geometry of one FontStrikeout. */
+TextLineSpec strikeoutSpec(FontStrikeout eStyle, const TextLineMetrics& rMetrics)
+{
+    TextLineSpec aSpec;
+    switch (eStyle)
+    {
+        case STRIKEOUT_NONE:
+        case STRIKEOUT_DONTKNOW:
+            return aSpec;
+        case STRIKEOUT_SINGLE:
+            aSpec.kind = TextLineSpec::Kind::Straight;
+            aSpec.size = rMetrics.strikeoutSize;
+            aSpec.offsets.push_back(rMetrics.strikeoutOffset);
+            break;
+        case STRIKEOUT_BOLD:
+            aSpec.kind = TextLineSpec::Kind::Straight;
+            aSpec.size = rMetrics.boldStrikeoutSize;
+            aSpec.offsets.push_back(rMetrics.boldStrikeoutOffset);
+            break;
+        case STRIKEOUT_DOUBLE:
+            aSpec.kind = TextLineSpec::Kind::Straight;
+            aSpec.size = rMetrics.doubleStrikeoutSize;
+            aSpec.offsets.push_back(rMetrics.doubleStrikeoutOffset1);
+            aSpec.offsets.push_back(rMetrics.doubleStrikeoutOffset2);
+            break;
+        case STRIKEOUT_SLASH:
+        case STRIKEOUT_X:
+            // VCL draws a text of '/' or 'X' glyphs over the run.  OFD text can
+            // not carry a second glyph run without duplicating the text, so the
+            // marks become diagonal strokes in the character cells.
+            aSpec.kind = TextLineSpec::Kind::StrikeoutChar;
+            aSpec.size = rMetrics.strikeoutSize;
+            aSpec.offsets.push_back(rMetrics.strikeoutOffset);
+            aSpec.height = std::max(rMetrics.ascent + rMetrics.descent, 1.0);
+            aSpec.cell = aSpec.height * (eStyle == STRIKEOUT_X ? 0.6 : 0.5);
+            aSpec.crossed = eStyle == STRIKEOUT_X;
+            break;
+        default:
+            break;
+    }
+    return aSpec;
+}
+
+basegfx::B2DPolygon straightTextLine(double nFrom, double nTo, double nY)
+{
+    basegfx::B2DPolygon aLine;
+    aLine.append(basegfx::B2DPoint(nFrom, nY));
+    aLine.append(basegfx::B2DPoint(nTo, nY));
+    return aLine;
+}
+
+/** Triangle wave as VCL draws it: a diagonal over the wave height, a short
+    plateau, the opposite diagonal and another plateau.  nY is the centre of
+    the wave. */
+basegfx::B2DPolygon waveTextLine(double nFrom, double nTo, double nY, double nHeight)
+{
+    const double nPlateau = 2.0 * constTextLinePixelMM;
+    if (nHeight < 2.0 * constTextLinePixelMM)
+        return straightTextLine(nFrom, nTo, nY);
+    const double nTop = nY - nHeight / 2.0;
+    const double nBottom = nY + nHeight / 2.0;
+    basegfx::B2DPolygon aLine;
+    double x = nFrom;
+    double y = nBottom;
+    bool bUp = true;
+    aLine.append(basegfx::B2DPoint(x, y));
+    while (x < nTo - 1e-9)
+    {
+        const double nDiagonal = std::min(nHeight, nTo - x);
+        y += ((bUp ? nTop : nBottom) - y) * (nDiagonal / nHeight);
+        x += nDiagonal;
+        aLine.append(basegfx::B2DPoint(x, y));
+        if (x >= nTo - 1e-9)
+            break;
+        x += std::min(nPlateau, nTo - x);
+        aLine.append(basegfx::B2DPoint(x, y));
+        bUp = !bUp;
+    }
+    return aLine;
+}
+
+/** Replaces the '/' and 'X' glyph runs of VCL with diagonal strokes. */
+void appendStrikeoutChars(basegfx::B2DPolyPolygon& rGeometry, double nFrom, double nTo, double nY,
+                          const TextLineSpec& rSpec)
+{
+    if (rSpec.cell <= 0.0 || rSpec.height <= 0.0 || nTo <= nFrom)
+        return;
+    const double nHalf = rSpec.height / 2.0;
+    for (double x = nFrom; x < nTo - 1e-9; x += rSpec.cell)
+    {
+        const double nRight = std::min(x + rSpec.cell, nTo);
+        basegfx::B2DPolygon aSlash;
+        aSlash.append(basegfx::B2DPoint(x, nY + nHalf));
+        aSlash.append(basegfx::B2DPoint(nRight, nY - nHalf));
+        rGeometry.append(aSlash);
+        if (rSpec.crossed)
+        {
+            basegfx::B2DPolygon aCross;
+            aCross.append(basegfx::B2DPoint(x, nY - nHalf));
+            aCross.append(basegfx::B2DPoint(nRight, nY + nHalf));
+            rGeometry.append(aCross);
+        }
+    }
+}
+
+basegfx::B2DPolygon accentMarkPolygon(double nSize)
+{
+    // Outline of FontEmphasisMark::Accent in a 1000 x 1000 box, as used by
+    // vcl::font::EmphasisMark.
+    struct Point
+    {
+        double x;
+        double y;
+        bool control;
+    };
+    static constexpr Point aPoints[] = {
+        { 78, 0, false },    { 348, 79, true },   { 599, 235, true },  { 843, 469, false },
+        { 938, 574, true },  { 990, 669, true },  { 990, 773, false }, { 990, 843, true },
+        { 964, 895, true },  { 921, 947, false }, { 886, 982, true },  { 860, 999, true },
+        { 825, 999, false }, { 764, 999, true },  { 721, 964, true },  { 686, 895, false },
+        { 625, 791, true },  { 556, 660, true },  { 469, 504, false }, { 400, 400, true },
+        { 261, 252, false }, { 61, 61, true },    { 0, 27, true },     { 9, 0, false }
+    };
+    const double nScale = nSize / 1000.0;
+    basegfx::B2DPolygon aPolygon;
+    std::vector<basegfx::B2DPoint> aPending;
+    for (const auto& rPoint : aPoints)
+    {
+        if (rPoint.control)
+        {
+            aPending.emplace_back(rPoint.x * nScale, rPoint.y * nScale);
+            continue;
+        }
+        aPolygon.append(basegfx::B2DPoint(rPoint.x * nScale, rPoint.y * nScale));
+        const sal_uInt32 nIndex = aPolygon.count() - 1;
+        if (nIndex && aPending.size() == 1)
+        {
+            // A single control point between two base points is a quadratic
+            // segment; basegfx only knows cubic control points.
+            aPolygon.setNextControlPoint(nIndex - 1, aPending[0]);
+            aPolygon.setPrevControlPoint(nIndex, aPending[0]);
+        }
+        else if (nIndex && aPending.size() >= 2)
+        {
+            aPolygon.setNextControlPoint(nIndex - 1, aPending[0]);
+            aPolygon.setPrevControlPoint(nIndex, aPending[1]);
+        }
+        aPending.clear();
+    }
+    aPolygon.setClosed(true);
+    return aPolygon;
+}
+
+/** Shape of one emphasis mark, in a box of nSize x nSize at the origin. */
+basegfx::B2DPolyPolygon emphasisMarkShape(FontEmphasisMark eStyle, double nSize)
+{
+    basegfx::B2DPolyPolygon aShape;
+    const double nRadius = std::max(nSize / 2.0, constTextLinePixelMM / 2.0);
+    const basegfx::B2DPoint aCenter(nRadius, nRadius);
+    switch (eStyle)
+    {
+        case FontEmphasisMark::Accent:
+            aShape.append(accentMarkPolygon(nSize));
+            break;
+        case FontEmphasisMark::Circle:
+        {
+            aShape.append(basegfx::utils::createPolygonFromEllipse(aCenter, nRadius, nRadius));
+            const double nBorder = std::max(0.15 * nSize, constTextLinePixelMM);
+            if (nRadius > nBorder)
+                aShape.append(basegfx::utils::createPolygonFromEllipse(
+                    aCenter, nRadius - nBorder, nRadius - nBorder));
+            break;
+        }
+        case FontEmphasisMark::Dot:
+        case FontEmphasisMark::Disc:
+        default:
+            aShape.append(basegfx::utils::createPolygonFromEllipse(aCenter, nRadius, nRadius));
+            break;
+    }
+    return aShape;
+}
+
 /** page = Boundary.topLeft + CTM * local */
 basegfx::B2DHomMatrix localToPage(const Placement& rPlacement)
 {
@@ -275,6 +729,14 @@ struct MapperState
     ::Color lineColor = COL_TRANSPARENT;
     ::Color fillColor = COL_TRANSPARENT;
     ::Color textColor = COL_BLACK;
+    /// Colour of the underline (TEXTLINECOLOR); transparent means the text
+    /// colour, the same rule OutputDevice::ImplDrawTextLine() applies.
+    ::Color textLineColor = COL_TRANSPARENT;
+    /// Colour of the overline (OVERLINECOLOR); transparent means the text
+    /// colour.
+    ::Color overlineColor = COL_TRANSPARENT;
+    /// Background fill of the text (TEXTFILLCOLOR); transparent means none.
+    ::Color textFillColor = COL_TRANSPARENT;
     vcl::Font font;
     double alpha = 1.0;
     /// Clip areas in page millimetres; every entry further restricts the area.
@@ -616,7 +1078,9 @@ struct MetaFileMapper::Impl
     }
 
     void addPath(const basegfx::B2DPolyPolygon& rGeometry, const MapperState& rState, bool bFill,
-                 bool bStroke, double nLineWidth)
+                 bool bStroke, double nLineWidth, const std::vector<double>& rDashes = {},
+                 LineCap eCap = LineCap::Butt, LineJoin eJoin = LineJoin::Miter,
+                 bool bEvenOdd = false)
     {
         if (!rGeometry.count())
             return;
@@ -649,9 +1113,13 @@ struct MetaFileMapper::Impl
             return;
         aObject.fill = bFill;
         aObject.stroke = bStroke;
+        aObject.evenOdd = bFill && bEvenOdd;
         aObject.fillColor = toColor(rState.fillColor);
         aObject.strokeColor = toColor(rState.lineColor);
         aObject.lineWidth = bStroke ? nLineWidth : 0.0;
+        aObject.cap = eCap;
+        aObject.join = eJoin;
+        aObject.dashes = rDashes;
         aObject.alpha = rState.alpha;
         aObject.clips = localClips(rState, aObject.placement);
         package.addPath(aObject);
@@ -766,10 +1234,42 @@ struct MetaFileMapper::Impl
                  rState);
     }
 
+    /// Glyph outlines of a text run in page millimetres around the baseline.
+    bool glyphOutlines(const OUString& rText, const basegfx::B2DPoint& rBaseline,
+                       const MapperState& rState, basegfx::B2DPolyPolygon& rGeometry) const;
+
+    /** Font metrics of the state font, in millimetres. */
+    bool fontMetrics(const MapperState& rState, FontMetric& rMetric, vcl::Font& rFontMM) const
+    {
+        ScopedVclPtrInstance<VirtualDevice> aDevice;
+        aDevice->SetMapMode(MapMode(MapUnit::Map100thMM));
+        rFontMM = fontToMM(rState.font, rState.mapMode);
+        aDevice->SetFont(rFontMM);
+        rMetric = aDevice->GetFontMetric();
+        return std::abs(rFontMM.GetFontSize().Height()) > 0;
+    }
+
     void addTextObject(const OUString& rText, const basegfx::B2DPoint& rBaseline,
                        const std::vector<double>& rAdvances, const MapperState& rState);
     void addGlyphOutlines(const OUString& rText, const basegfx::B2DPoint& rBaseline,
                           const MapperState& rState);
+    /** Underline, overline and strikeout of one run.  rSegments holds the ranges
+        of the run that carry the lines (one range per word in the word line
+        mode). */
+    void addTextLines(const std::vector<std::pair<double, double>>& rSegments,
+                      FontLineStyle eUnderline, FontLineStyle eOverline,
+                      FontStrikeout eStrikeout, const TextLineMetrics& rMetrics,
+                      const basegfx::B2DHomMatrix& rRotation, const basegfx::B2DPoint& rBaseline,
+                      const MapperState& rState);
+    /** Emphasis marks of one run, as filled or ring shaped vector geometry. */
+    void addEmphasisMarks(const OUString& rText, const std::vector<double>& rCharacterAdvances,
+                          const TextLineMetrics& rMetrics, const vcl::Font& rFont,
+                          const basegfx::B2DHomMatrix& rRotation, const basegfx::B2DPoint& rBaseline,
+                          const MapperState& rState);
+    /** Decorations recorded as their own MetaTextLineAction. */
+    void addTextLineAction(const Point& rStart, double nWidth, FontStrikeout eStrikeout,
+                           FontLineStyle eUnderline, FontLineStyle eOverline,
+                           const MapperState& rState);
     bool applyMapMode(const MapMode& rRecorded, MapperState& rState);
     void processActions(const GDIMetaFile& rMetaFile, MapperState& rState, int nDepth);
     void processAction(const MetaAction& rAction, MapperState& rState, int nDepth);
@@ -842,9 +1342,10 @@ bool MetaFileMapper::Impl::applyMapMode(const MapMode& rRecorded, MapperState& r
     return true;
 }
 
-void MetaFileMapper::Impl::addGlyphOutlines(const OUString& rText,
-                                            const basegfx::B2DPoint& rBaseline,
-                                            const MapperState& rState)
+bool MetaFileMapper::Impl::glyphOutlines(const OUString& rText,
+                                         const basegfx::B2DPoint& rBaseline,
+                                         const MapperState& rState,
+                                         basegfx::B2DPolyPolygon& rGeometry) const
 {
     ScopedVclPtrInstance<VirtualDevice> aDevice;
     aDevice->SetMapMode(MapMode(MapUnit::Map100thMM));
@@ -853,26 +1354,34 @@ void MetaFileMapper::Impl::addGlyphOutlines(const OUString& rText,
     aDevice->SetFont(aFont);
     basegfx::B2DPolyPolygonVector aGlyphs;
     if (!aDevice->GetTextOutlines(aGlyphs, rText, 0))
-    {
-        degrade(u"text-outline"_ustr, u"glyph outlines are not available"_ustr);
-        return;
-    }
-    basegfx::B2DPolyPolygon aGeometry;
+        return false;
     for (const auto& rGlyph : aGlyphs)
-        aGeometry.append(rGlyph);
-    if (!aGeometry.count())
-        return;
+        rGeometry.append(rGlyph);
+    if (!rGeometry.count())
+        return false;
     // Outlines are in device units (1/100 mm) around the baseline origin.
     basegfx::B2DHomMatrix aTransform;
     aTransform.set(0, 0, constMMPerLogical);
     aTransform.set(1, 1, constMMPerLogical);
     const double nOrientation = rState.font.GetOrientation().get() * 0.1 * M_PI / 180.0;
     if (std::abs(nOrientation) > 1e-9)
-        aGeometry.transform(rotationMatrix(nOrientation));
-    aGeometry.transform(aTransform);
-    basegfx::B2DHomMatrix aTranslate
-        = basegfx::utils::createTranslateB2DHomMatrix(rBaseline.getX(), rBaseline.getY());
-    aGeometry.transform(aTranslate);
+        rGeometry.transform(rotationMatrix(nOrientation));
+    rGeometry.transform(aTransform);
+    rGeometry.transform(
+        basegfx::utils::createTranslateB2DHomMatrix(rBaseline.getX(), rBaseline.getY()));
+    return true;
+}
+
+void MetaFileMapper::Impl::addGlyphOutlines(const OUString& rText,
+                                            const basegfx::B2DPoint& rBaseline,
+                                            const MapperState& rState)
+{
+    basegfx::B2DPolyPolygon aGeometry;
+    if (!glyphOutlines(rText, rBaseline, rState, aGeometry))
+    {
+        degrade(u"text-outline"_ustr, u"glyph outlines are not available"_ustr);
+        return;
+    }
 
     MapperState aOutline(rState);
     // Outlined text is stroke only; a reader must show the same glyph contours
@@ -881,6 +1390,138 @@ void MetaFileMapper::Impl::addGlyphOutlines(const OUString& rText,
     aOutline.lineColor = rState.textColor;
     const double nSize = std::abs(rState.font.GetFontSize().Height()) * constMMPerLogical;
     addPath(aGeometry, aOutline, false, true, std::max(0.03, nSize * 0.005));
+}
+
+void MetaFileMapper::Impl::addTextLines(const std::vector<std::pair<double, double>>& rSegments,
+                                        FontLineStyle eUnderline, FontLineStyle eOverline,
+                                        FontStrikeout eStrikeout,
+                                        const TextLineMetrics& rMetrics,
+                                        const basegfx::B2DHomMatrix& rRotation,
+                                        const basegfx::B2DPoint& rBaseline,
+                                        const MapperState& rState)
+{
+    if (rSegments.empty())
+        return;
+    // VCL falls back to the text colour when no explicit line colour is set
+    // (OutputDevice::ImplDrawTextLine()).
+    const ::Color aUnderlineColor
+        = rState.textLineColor == COL_TRANSPARENT ? rState.textColor : rState.textLineColor;
+    const ::Color aOverlineColor
+        = rState.overlineColor == COL_TRANSPARENT ? rState.textColor : rState.overlineColor;
+
+    const auto emit = [&](const TextLineSpec& rSpec, const ::Color& rColor) {
+        if (rSpec.kind == TextLineSpec::Kind::None || rSpec.size <= 0.0
+            || rColor == COL_TRANSPARENT)
+            return;
+        for (const double nOffset : rSpec.offsets)
+        {
+            basegfx::B2DPolyPolygon aLocal;
+            for (const auto& [nFrom, nTo] : rSegments)
+            {
+                if (nTo <= nFrom)
+                    continue;
+                if (rSpec.kind == TextLineSpec::Kind::Wave)
+                    aLocal.append(waveTextLine(nFrom, nTo, nOffset, rSpec.height));
+                else if (rSpec.kind == TextLineSpec::Kind::StrikeoutChar)
+                    appendStrikeoutChars(aLocal, nFrom, nTo, nOffset, rSpec);
+                else
+                    aLocal.append(straightTextLine(nFrom, nTo, nOffset));
+            }
+            if (!aLocal.count())
+                continue;
+            // The geometry is built in text coordinates and mapped with the
+            // rotation of the font, so rotated text keeps its decorations.
+            basegfx::B2DHomMatrix aMatrix(rRotation);
+            aMatrix.set(0, 2, rBaseline.getX());
+            aMatrix.set(1, 2, rBaseline.getY());
+            basegfx::B2DPolyPolygon aPage(aLocal);
+            aPage.transform(aMatrix);
+
+            MapperState aLine(rState);
+            aLine.fillColor = COL_TRANSPARENT;
+            aLine.lineColor = rColor;
+            addPath(aPage, aLine, false, true, rSpec.size, rSpec.dashes);
+        }
+    };
+
+    emit(textLineSpec(eUnderline, rMetrics, false), aUnderlineColor);
+    emit(textLineSpec(eOverline, rMetrics, true), aOverlineColor);
+    emit(strikeoutSpec(eStrikeout, rMetrics), rState.textColor);
+}
+
+void MetaFileMapper::Impl::addEmphasisMarks(const OUString& rText,
+                                            const std::vector<double>& rCharacterAdvances,
+                                            const TextLineMetrics& rMetrics,
+                                            const vcl::Font& rFont,
+                                            const basegfx::B2DHomMatrix& rRotation,
+                                            const basegfx::B2DPoint& rBaseline,
+                                            const MapperState& rState)
+{
+    const FontEmphasisMark eMark = rFont.GetEmphasisMark();
+    const FontEmphasisMark eStyle = eMark & FontEmphasisMark::Style;
+    if (eStyle == FontEmphasisMark::NONE || rMetrics.emphasisHeight <= 0.0)
+        return;
+    // vcl::font::EmphasisMark sizes the mark from the emphasis area: 55 % of it
+    // for a dot, 80 % for circle, disc and accent.
+    const double nHeight = std::max(rMetrics.emphasisHeight, 3.0 * constTextLinePixelMM);
+    const double nSize
+        = (eStyle == FontEmphasisMark::Dot ? 0.55 : 0.8) * nHeight;
+    const double nGap = 2.0 * constTextLinePixelMM;
+    const bool bBelow = bool(eMark & FontEmphasisMark::PosBelow);
+    // OutputDevice::ImplDrawEmphasisMarks() places the mark one visible device
+    // pixel away from the ascent (or descent); a dot is centred in its cell.
+    const double nTop = bBelow ? rMetrics.descent + nGap
+                               : -(rMetrics.ascent + nGap + nSize
+                                   + (eStyle == FontEmphasisMark::Dot ? 0.125 * nHeight : 0.0));
+
+    basegfx::B2DPolyPolygon aMarks;
+    double nX = 0.0;
+    const sal_Int32 nLength = static_cast<sal_Int32>(
+        std::min<size_t>(size_t(rText.getLength()), rCharacterAdvances.size()));
+    for (sal_Int32 i = 0; i < nLength; ++i)
+    {
+        const double nAdvance = rCharacterAdvances[size_t(i)];
+        const sal_Unicode cChar = rText[i];
+        if (cChar != u' ' && cChar != u'\t' && cChar != u'\n' && nAdvance > 0.0)
+        {
+            basegfx::B2DPolyPolygon aShape = emphasisMarkShape(eStyle, nSize);
+            aShape.transform(basegfx::utils::createTranslateB2DHomMatrix(
+                nX + (nAdvance - nSize) / 2.0, nTop));
+            aMarks.append(aShape);
+        }
+        nX += nAdvance;
+    }
+    if (!aMarks.count())
+        return;
+
+    basegfx::B2DHomMatrix aMatrix(rRotation);
+    aMatrix.set(0, 2, rBaseline.getX());
+    aMatrix.set(1, 2, rBaseline.getY());
+    aMarks.transform(aMatrix);
+
+    // The ring of the circle mark is the gap between two circles, which needs
+    // the even-odd rule like the VCL polygon fill.
+    MapperState aFill(rState);
+    aFill.fillColor = rState.textColor;
+    aFill.lineColor = COL_TRANSPARENT;
+    addPath(aMarks, aFill, true, false, 0.0, {}, LineCap::Butt, LineJoin::Miter,
+            eStyle == FontEmphasisMark::Circle);
+}
+
+void MetaFileMapper::Impl::addTextLineAction(const Point& rStart, double nWidth,
+                                             FontStrikeout eStrikeout, FontLineStyle eUnderline,
+                                             FontLineStyle eOverline, const MapperState& rState)
+{
+    if (nWidth <= 0.0)
+        return;
+    FontMetric aMetric;
+    vcl::Font aFontMM;
+    if (!fontMetrics(rState, aMetric, aFontMM))
+        return;
+    const TextLineMetrics aLineMetrics = textLineMetrics(aMetric, rState.font);
+    const double nOrientation = rState.font.GetOrientation().get() * 0.1 * M_PI / 180.0;
+    addTextLines({ { 0.0, nWidth } }, eUnderline, eOverline, eStrikeout, aLineMetrics,
+                 rotationMatrix(nOrientation), toMM(rStart, rState.mapMode), rState);
 }
 
 void MetaFileMapper::Impl::addTextObject(const OUString& rText,
@@ -947,6 +1588,74 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
 
     const double nOrientation = rFont.GetOrientation().get() * 0.1 * M_PI / 180.0;
     const basegfx::B2DHomMatrix aRotation(rotationMatrix(nOrientation));
+    const TextLineMetrics aLineMetrics = textLineMetrics(aMetric, rFont);
+
+    // Text colour and the offset copy of the shadow and relief effects.  VCL
+    // draws those as extra glyph runs in ImplDrawSpecialText(); the OFD export
+    // keeps the run selectable by drawing the copy as filled glyph outlines.
+    ::Color aTextColor = rState.textColor == COL_TRANSPARENT ? COL_BLACK : rState.textColor;
+    ::Color aCopyColor = COL_TRANSPARENT;
+    basegfx::B2DPoint aCopyOffset(0.0, 0.0);
+    if (rFont.GetRelief() != FontRelief::NONE)
+    {
+        // Black text is drawn white with a grey offset copy, the way VCL
+        // implements the relief effect (see ImplDrawSpecialText()).
+        aCopyColor = COL_LIGHTGRAY;
+        if (aTextColor == COL_BLACK)
+            aTextColor = COL_WHITE;
+        if (aTextColor == COL_WHITE)
+            aCopyColor = COL_BLACK;
+        double nOffset = std::max(0.12, nSize / 60.0);
+        if (rFont.GetRelief() == FontRelief::Engraved)
+            nOffset = -nOffset;
+        aCopyOffset = basegfx::B2DPoint(nOffset, nOffset);
+    }
+    else if (rFont.IsShadow())
+    {
+        aCopyColor
+            = (aTextColor == COL_BLACK || aTextColor.GetLuminance() < 8) ? COL_LIGHTGRAY : COL_BLACK;
+        const double nOffset = std::max(3.0 * constTextLinePixelMM, nSize / 24.0);
+        aCopyOffset = basegfx::B2DPoint(nOffset, nOffset);
+    }
+    MapperState aTextState(rState);
+    aTextState.textColor = aTextColor;
+
+    // Background of the text run: VCL fills the box from the ascent down to the
+    // descent when the font has a text fill colour.
+    if (rState.textFillColor != COL_TRANSPARENT && nTextWidth > 0.0
+        && nAscent + nDescent > 0.0)
+    {
+        basegfx::B2DPolyPolygon aBackground;
+        aBackground.append(basegfx::utils::createPolygonFromRect(
+            basegfx::B2DRange(0.0, -nAscent, nTextWidth, nDescent)));
+        basegfx::B2DHomMatrix aMatrix(aRotation);
+        aMatrix.set(0, 2, rBaseline.getX());
+        aMatrix.set(1, 2, rBaseline.getY());
+        aBackground.transform(aMatrix);
+        MapperState aFillState(rState);
+        aFillState.fillColor = rState.textFillColor;
+        aFillState.lineColor = COL_TRANSPARENT;
+        addPath(aBackground, aFillState, true, false, 0.0);
+    }
+
+    // The offset copy is painted below the text, as in VCL.
+    if (aCopyColor != COL_TRANSPARENT)
+    {
+        basegfx::B2DPolyPolygon aCopy;
+        const basegfx::B2DPoint aCopyBaseline = rBaseline + aCopyOffset;
+        if (glyphOutlines(rText, aCopyBaseline, rState, aCopy))
+        {
+            MapperState aCopyState(rState);
+            aCopyState.fillColor = aCopyColor;
+            aCopyState.lineColor = COL_TRANSPARENT;
+            addPath(aCopy, aCopyState, true, false, 0.0);
+        }
+        else
+        {
+            degrade(u"text-decoration"_ustr,
+                    u"the glyph outlines of the text shadow are not available"_ustr);
+        }
+    }
 
     const double nPad = std::max(0.25, std::max(nSize, 1.0) * 0.05);
     const double nLocalWidth = std::max(nTextWidth, 0.1) + 2.0 * nPad;
@@ -1008,7 +1717,7 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
     aObject.run.size = nSize;
     aObject.run.bold = rFont.GetWeight() >= WEIGHT_BOLD;
     aObject.run.italic = rFont.GetItalic() != ITALIC_NONE;
-    aObject.fill = toColor(rState.textColor);
+    aObject.fill = toColor(aTextColor);
     if (!aObject.fill.visible)
         aObject.fill = toColor(COL_BLACK);
     aObject.alpha = rState.alpha;
@@ -1016,6 +1725,44 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
     aObject.clips = localClips(rState, aPlacement);
     package.addText(aObject);
     ++mapped;
+
+    // Underline, overline, strikeout and emphasis marks.  VCL paints the text
+    // lines directly to the device in ImplDrawTextLines(), so the metafile has
+    // no drawing operations for them; the font action and the text line colours
+    // carry every attribute.  The geometry is derived from the font metrics and
+    // from the advances of this run.
+    std::vector<std::pair<double, double>> aSegments;
+    if (rFont.IsWordLineMode())
+    {
+        // VCL underlines every word of the run instead of the whole run.
+        double nStart = 0.0;
+        double nWidth = 0.0;
+        for (size_t i = 0; i < aCharacterAdvances.size(); ++i)
+        {
+            const sal_Unicode cChar = aText[i];
+            if (cChar == u' ' || cChar == u'\t')
+            {
+                if (nWidth > 0.0)
+                    aSegments.emplace_back(nStart, nStart + nWidth);
+                nStart += nWidth + aCharacterAdvances[i];
+                nWidth = 0.0;
+            }
+            else
+                nWidth += aCharacterAdvances[i];
+        }
+        if (nWidth > 0.0)
+            aSegments.emplace_back(nStart, nStart + nWidth);
+    }
+    else if (nTextWidth > 0.0)
+        aSegments.emplace_back(0.0, nTextWidth);
+
+    if (!aSegments.empty())
+        addTextLines(aSegments, rFont.GetUnderline(), rFont.GetOverline(), rFont.GetStrikeout(),
+                     aLineMetrics, aRotation, rBaseline, aTextState);
+
+    if ((rFont.GetEmphasisMark() & FontEmphasisMark::Style) != FontEmphasisMark::NONE)
+        addEmphasisMarks(aText, aCharacterAdvances, aLineMetrics, rFont, aRotation, rBaseline,
+                         aTextState);
 }
 
 void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState& rState,
@@ -1050,10 +1797,6 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
             }
             return;
         case MetaActionType::COMMENT:
-        case MetaActionType::TEXTLINECOLOR:
-        case MetaActionType::TEXTLINE:
-        case MetaActionType::OVERLINECOLOR:
-        case MetaActionType::TEXTFILLCOLOR:
         case MetaActionType::TEXTALIGN:
         case MetaActionType::LAYOUTMODE:
         case MetaActionType::TEXTLANGUAGE:
@@ -1063,6 +1806,39 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
             // No OFD counterpart: these only describe device state or hints.
             ++skipped;
             return;
+        case MetaActionType::TEXTLINECOLOR:
+        {
+            // The decoration colours are device state like TEXTCOLOR; the
+            // underline and overline of a run use them when they are set and
+            // fall back to the text colour otherwise.
+            const auto& rLine = static_cast<const MetaTextLineColorAction&>(rAction);
+            rState.textLineColor = rLine.IsSetting() ? rLine.GetColor() : COL_TRANSPARENT;
+            return;
+        }
+        case MetaActionType::OVERLINECOLOR:
+        {
+            const auto& rOverline = static_cast<const MetaOverlineColorAction&>(rAction);
+            rState.overlineColor = rOverline.IsSetting() ? rOverline.GetColor() : COL_TRANSPARENT;
+            return;
+        }
+        case MetaActionType::TEXTFILLCOLOR:
+        {
+            // Background fill of the text, see OutputDevice::IsTextFillColor().
+            const auto& rFill = static_cast<const MetaTextFillColorAction&>(rAction);
+            rState.textFillColor = rFill.IsSetting() ? rFill.GetColor() : COL_TRANSPARENT;
+            return;
+        }
+        case MetaActionType::TEXTLINE:
+        {
+            // Recorded by OutputDevice::DrawTextLine(): the decorations of an
+            // already positioned piece of text.
+            const auto& rLine = static_cast<const MetaTextLineAction&>(rAction);
+            addTextLineAction(rLine.GetStartPoint(),
+                              toMM(rLine.GetWidth(), rState.mapMode, false),
+                              rLine.GetStrikeout(), rLine.GetUnderline(), rLine.GetOverline(),
+                              rState);
+            return;
+        }
         case MetaActionType::LINECOLOR:
         {
             // OutputDevice::SetLineColor() without a colour records "no line"
@@ -1082,8 +1858,14 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
             rState.textColor = static_cast<const MetaTextColorAction&>(rAction).GetColor();
             return;
         case MetaActionType::FONT:
-            rState.font = static_cast<const MetaFontAction&>(rAction).GetFont();
+        {
+            const vcl::Font& rFont = static_cast<const MetaFontAction&>(rAction).GetFont();
+            rState.font = rFont;
+            // OutputDevice::SetFont() replaces the whole font, including the
+            // fill colour that the text background uses.
+            rState.textFillColor = rFont.IsTransparent() ? COL_TRANSPARENT : rFont.GetFillColor();
             return;
+        }
         case MetaActionType::CLIPREGION:
             rState.clip.clear();
             rState.clip.push_back(

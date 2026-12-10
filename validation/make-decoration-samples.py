@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Creates text decoration samples for the OFD export acceptance run.
+
+Every sample carries one short marker per decoration so that the acceptance
+script can find the text run in the OFD page and check the decoration
+geometry next to it:
+
+    make-decoration-samples.py writer  out.fodt
+    make-decoration-samples.py calc    out.fods
+    make-decoration-samples.py impress out.fodp
+
+The markers are ``DECOR-<NAME>`` with ``<NAME>`` from :data:`CASES`; the
+acceptance script (``check-ofd-decorations.py``) knows what to expect for each
+name.  ``soffice --convert-to odt|ods|odp`` turns the flat XML into a regular
+document that the export runs on.
+"""
+import argparse
+import sys
+
+NS = ('xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+      'xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" '
+      'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" '
+      'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" '
+      'xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" '
+      'xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0" '
+      'xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" '
+      'xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" '
+      'xmlns:xlink="http://www.w3.org/1999/xlink" '
+      'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+      'xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" '
+      'office:version="1.3"')
+
+#: One entry per decoration case: marker name, text style properties.
+CASES = [
+    ('UNDERLINE-SINGLE',
+     'style:text-underline-style="solid" style:text-underline-type="single" '
+     'style:text-underline-width="auto"'),
+    ('UNDERLINE-DOUBLE',
+     'style:text-underline-style="solid" style:text-underline-type="double" '
+     'style:text-underline-width="auto"'),
+    ('UNDERLINE-DOTTED', 'style:text-underline-style="dotted"'),
+    ('UNDERLINE-DASH', 'style:text-underline-style="dash"'),
+    ('UNDERLINE-LONGDASH', 'style:text-underline-style="long-dash"'),
+    ('UNDERLINE-DASHDOT', 'style:text-underline-style="dot-dash"'),
+    ('UNDERLINE-DASHDOTDOT', 'style:text-underline-style="dot-dot-dash"'),
+    ('UNDERLINE-WAVE', 'style:text-underline-style="wave"'),
+    ('UNDERLINE-BOLD', 'style:text-underline-style="solid" '
+                       'style:text-underline-width="bold"'),
+    ('OVERLINE-BLUE', 'style:text-overline-style="solid" '
+                      'style:text-overline-color="#0000cc"'),
+    ('STRIKEOUT-PLAIN', 'style:text-line-through-style="solid"'),
+    ('STRIKEOUT-REDTEXT', 'style:text-line-through-style="solid" '
+                          'fo:color="#cc0000"'),
+    ('STRIKEOUT-DOUBLE', 'style:text-line-through-style="solid" '
+                         'style:text-line-through-type="double"'),
+    ('UNDERLINE-RED', 'style:text-underline-style="solid" '
+                      'style:text-underline-color="#cc0000"'),
+    ('EMPHASIS-DOT', 'style:text-emphasize="dot above"'),
+    ('EMPHASIS-CIRCLE', 'style:text-emphasize="circle above"'),
+    ('SHADOW', 'fo:text-shadow="1pt 1pt"'),
+    ('RELIEF-EMBOSSED', 'style:font-relief="embossed"'),
+    ('RELIEF-ENGRAVED', 'style:font-relief="engraved"'),
+    ('WORD-LINE', 'style:text-underline-style="solid" '
+                  'style:text-underline-mode="skip-white-space"'),
+]
+
+
+def marker(case):
+    return f'DECOR-{case[0]}'
+
+
+def text_styles(indent='   '):
+    styles = []
+    for name, properties in CASES:
+        styles.append(f'\n{indent}<style:style style:name="T-{name}" '
+                      f'style:family="text">\n'
+                      f'{indent} <style:text-properties {properties}/>\n'
+                      f'{indent}</style:style>')
+    return ''.join(styles)
+
+
+def writer_body():
+    paragraphs = []
+    for case in CASES:
+        text = f'{marker(case)} the quick brown fox jumps over the lazy dog'
+        if case[0] == 'WORD-LINE':
+            text = f'{marker(case)} writer word underline sample'
+        paragraphs.append(
+            f'  <text:p text:style-name="Standard">'
+            f'<text:span text:style-name="T-{case[0]}">{text}</text:span>'
+            f'</text:p>')
+    return '\n'.join(paragraphs)
+
+
+def writer_page_styles():
+    return '''
+   <style:default-style style:family="paragraph">
+    <style:paragraph-properties fo:hyphenation-ladder-count="no-limit"/>
+    <style:text-properties style:font-name="Liberation Serif" fo:font-size="11pt"/>
+   </style:default-style>
+   <style:style style:name="Standard" style:family="paragraph" style:class="text"/>
+   <style:page-layout style:name="PL-A4">
+    <style:page-layout-properties fo:page-width="21cm" fo:page-height="29.7cm"
+        style:print-orientation="portrait" fo:margin-top="1.5cm"
+        fo:margin-bottom="1.5cm" fo:margin-left="2cm" fo:margin-right="2cm"/>
+   </style:page-layout>'''
+
+
+def build_writer():
+    return f'''<?xml version="1.0" encoding="UTF-8"?>
+<office:document {NS} office:mimetype="application/vnd.oasis.opendocument.text">
+ <office:meta>
+  <dc:title>Writer OFD text decorations</dc:title>
+  <meta:generator>make-decoration-samples.py</meta:generator>
+ </office:meta>
+ <office:styles>{writer_page_styles()}</office:styles>
+ <office:automatic-styles>{text_styles()}</office:automatic-styles>
+ <office:master-styles>
+  <style:master-page style:name="Standard" style:page-layout-name="PL-A4"/>
+ </office:master-styles>
+ <office:body>
+  <office:text>
+{writer_body()}
+  </office:text>
+ </office:body>
+</office:document>
+'''
+
+
+def build_calc():
+    rows = []
+    for case in CASES:
+        text = f'{marker(case)} calc sample'
+        rows.append(f'''    <table:table-row>
+     <table:table-cell table:style-name="Cell" office:value-type="string">
+      <text:p text:style-name="Cell"><text:span text:style-name="T-{case[0]}">{text}</text:span></text:p>
+     </table:table-cell>
+    </table:table-row>''')
+    styles = '''
+   <style:style style:name="Cell" style:family="paragraph">
+    <style:paragraph-properties fo:margin="0cm"/>
+    <style:text-properties fo:font-size="12pt"/>
+   </style:style>
+   <style:style style:name="CellBox" style:family="table-cell">
+    <style:table-cell-properties fo:border="0.02cm solid #000000" fo:padding="0.1cm"/>
+   </style:style>
+   <style:style style:name="T-Table" style:family="table">
+    <style:table-properties style:width="17cm" table:align="left"/>
+   </style:style>'''
+    return f'''<?xml version="1.0" encoding="UTF-8"?>
+<office:document {NS} office:mimetype="application/vnd.oasis.opendocument.spreadsheet">
+ <office:meta>
+  <dc:title>Calc OFD text decorations</dc:title>
+  <meta:generator>make-decoration-samples.py</meta:generator>
+ </office:meta>
+ <office:automatic-styles>{styles}{text_styles()}</office:automatic-styles>
+ <office:body>
+  <office:spreadsheet>
+   <table:table table:name="Decorations" table:style-name="T-Table">
+    <table:table-column table:number-columns-repeated="1"/>
+{chr(10).join(rows)}
+   </table:table>
+  </office:spreadsheet>
+ </office:body>
+</office:document>
+'''
+
+
+def build_impress():
+    frames = []
+    for index, case in enumerate(CASES):
+        row, column = divmod(index, 2)
+        frames.append(f'''   <draw:frame draw:style-name="Box" draw:text-style-name="Box"
+       svg:width="12cm" svg:height="1cm" svg:x="{1 + column * 13}cm"
+       svg:y="{1 + row * 1.4}cm">
+    <draw:text-box>
+     <text:p><text:span text:style-name="T-{case[0]}">{marker(case)} impress sample</text:span></text:p>
+    </draw:text-box>
+   </draw:frame>''')
+    styles = '''
+   <style:style style:name="Box" style:family="graphic">
+    <style:graphic-properties draw:fill="none" draw:stroke="none"
+        style:vertical-pos="top" style:vertical-rel="page"
+        style:horizontal-pos="left" style:horizontal-rel="page"/>
+   </style:style>
+   <style:style style:name="Box-Text" style:family="paragraph">
+    <style:text-properties fo:font-size="12pt"/>
+   </style:style>
+   <style:page-layout style:name="PL-Slide">
+    <style:page-layout-properties fo:page-width="28cm" fo:page-height="15.8cm"
+        style:print-orientation="landscape"/>
+   </style:page-layout>'''
+    return f'''<?xml version="1.0" encoding="UTF-8"?>
+<office:document {NS} office:mimetype="application/vnd.oasis.opendocument.presentation">
+ <office:meta>
+  <dc:title>Impress OFD text decorations</dc:title>
+  <meta:generator>make-decoration-samples.py</meta:generator>
+ </office:meta>
+ <office:automatic-styles>{styles}{text_styles()}</office:automatic-styles>
+ <office:master-styles>
+  <style:master-page style:name="Default" style:page-layout-name="PL-Slide"/>
+ </office:master-styles>
+ <office:body>
+  <office:presentation>
+   <draw:page draw:name="Decorations" draw:style-name="dp1"
+       draw:master-page-name="Default">
+{chr(10).join(frames)}
+   </draw:page>
+  </office:presentation>
+ </office:body>
+</office:document>
+'''
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('kind', choices=('writer', 'calc', 'impress'))
+    parser.add_argument('output')
+    args = parser.parse_args()
+    builder = {'writer': build_writer, 'calc': build_calc, 'impress': build_impress}
+    with open(args.output, 'w', encoding='utf-8') as stream:
+        stream.write(builder[args.kind]())
+    print(f'wrote {args.output} ({len(CASES)} decoration cases)')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -119,9 +119,12 @@ Calc 的原生打印语义因此原样保留（与 PDF 导出走同一条路径�
 | 绘制操作（VCL metafile） | OFD 元素 | 说明 |
 |---|---|---|
 | `TEXTARRAY` / `TEXT` / `STRETCHTEXT` | `TextObject` | `Size` 为字体高度（mm），`DeltaX` 写逐字宽度（由记录的 dx 数组得到，缺少时用同字体度量），`Weight`/`Italic`、`FillColor`/`StrokeColor` |
-
-字体高度和 dx 数组都是录制时的 map mode 逻辑单位（Writer 为 twip，Draw/Calc/Impress 通常为 1/100 mm），映射时统一换算为毫米。VCL 的 dx 数组是字符的**累积位置**，不是逐字宽度，`DeltaX` 必须写相邻位置之差；最后一个字符的宽度由最后一个位置减前一个位置得到。
 | 字体为轮廓（`Font::IsOutline`，Draw 的「空心字」） | `PathObject` | 用 `OutputDevice::GetTextOutlines()` 取字形轮廓，只描边不填充，字腔保留为轮廓内环 |
+| 字体装饰：下划线 / 删除线 / 上划线（`Font::GetUnderline`、`GetStrikeout`、`GetOverline`） | `PathObject` | 见「文本装饰」一节。实线/双线/粗线写直线，点线/虚线/长虚线/点划线写 `DashPattern`，波浪线写三角波折线；线宽、偏移、颜色均来自字体度量和 `TEXTLINECOLOR`/`OVERLINECOLOR` |
+| 着重号（`Font::GetEmphasisMark`） | `PathObject` | 每个非空白字符一个圆点/圆环/重音符号，按 `style` 与 `PosAbove`/`PosBelow` 定位；文字仍是可选中的 `TextObject` |
+| 阴影 / 浮雕（`Font::IsShadow`、`GetRelief`） | 偏移的字形轮廓 `PathObject` | 用 `GetTextOutlines()` 画偏移副本并填充，正文仍是可选中的 `TextObject`，不重复选中的文字 |
+| `TEXTLINE`（`OutputDevice::DrawTextLine()`） | `PathObject` | 动作自带位置和宽度，装饰几何与字体属性走同一条路径 |
+| `TEXTFILLCOLOR`（文字背景） | `PathObject`（填充） | `MetaTextFillColorAction` 为设置态时在文字之前画升部到降部的背景矩形；未设置或 `SetTextFillColor()` 无参数时不画（Writer 的高亮另有 `DrawRect`，不会重复） |
 | `POLYLINE` / `POLYGON` / `POLYPOLYGON` / `RECT` / `ROUNDRECT` / `ELLIPSE` / `LINE` | `PathObject` | 贝塞尔段写 `B`，闭合写 `C`；线宽 0 视为 hairline |
 | `BMPSCALE` / `BMPEXSCALE` / `BMPSCALEPART` / `BMPEXSCALEPART` / `BMP` / `BMPEX` | `ImageObject` | 图片按 PNG 写入资源；`CTM` 为单位方块到目标框的缩放；交集裁剪先按裁剪区裁切位图再定位。VCL 用负的目标宽高表示镜像（`AdjustTwoRect`），映射时按同一翻转换算裁剪区并把位图翻转，OFD 侧不使用负 `CTM` |
 | `WALLPAPER`（纯色） | `PathObject` | 页面底色 |
@@ -132,7 +135,22 @@ Calc 的原生打印语义因此原样保留（与 PDF 导出走同一条路径�
 | `FLOATTRANSPARENT` + 非均匀遮罩（渐变） | 重放整条动作的 `ImageObject` | 用 `MetaFloatTransparentAction::Execute()` 在 300 dpi 的 alpha 设备上重放内部 metafile、外层遮罩、位置与尺寸，像素 alpha 即 VCL 的遮罩结果 |
 | `GRADIENT` / `GRADIENTEX` / `HATCH` / `MASK*` / `EPS` / `ARC` / `PIE` / `CHORD` | 局部栅格化 `ImageObject` | 只把受影响区域（与当前裁剪的交集）在 300 dpi（上限 2048×2048 像素）栅格化，原样执行记录的动作，不影响页面其余部分 |
 | `LINECOLOR` / `FILLCOLOR` | 状态 | `OutputDevice::SetLineColor()` / `SetFillColor()` 不带颜色时记录的是黑色占位值，必须看动作的 `IsSetting()`：非设置态表示“无线条/无填充”，否则 Writer 的页面背景会被写成整页黑矩形 |
-| `COMMENT` / `TEXTLINECOLOR` / `TEXTALIGN` / `LAYOUTMODE` / `TEXTLANGUAGE` / `REFPOINT` / `PIXEL` / `POINT` | 忽略 | 无 OFD 对应或仅为设备状态 |
+| `TEXTLINECOLOR` / `OVERLINECOLOR` / `TEXTCOLOR` / `TEXTFILLCOLOR` / `FONT` | 状态 | 文本颜色、装饰线颜色、文字背景色和字体属性都是后续文字动作的状态；`FONT` 会像 `OutputDevice::SetFont()` 一样整体替换字体（含文字背景的填充色） |
+| `COMMENT` / `TEXTALIGN` / `LAYOUTMODE` / `TEXTLANGUAGE` / `REFPOINT` / `PIXEL` / `POINT` | 忽略 | 无 OFD 对应或仅为设备状态 |
+
+字体高度和 dx 数组都是录制时的 map mode 逻辑单位（Writer 为 twip，Draw/Calc/Impress 通常为 1/100 mm），映射时统一换算为毫米。VCL 的 dx 数组是字符的**累积位置**，不是逐字宽度，`DeltaX` 必须写相邻位置之差；最后一个字符的宽度由最后一个位置减前一个位置得到。
+
+### 文本装饰
+
+VCL 在 `OutputDevice::ImplDrawTextLines()` 里把下划线、删除线、上划线直接画到设备，不生成 `MetaTextLineAction`，因此这些装饰只能从 `FONT` 动作里的字体属性还原。映射器不依赖固定偏移，而是按字体度量计算（`TextLineMetrics`）：
+
+- 线厚、偏移、双线间距来自 `FontMetricData::ImplInitTextLineSize()` / `ImplInitAboveTextLineSize()` 的公式，用 `FontMetric`（1/100 mm）的升部、降部和内部行距换算到毫米；公式里“1 个设备像素”的常量取 1/300 英寸（约 0.085 mm），因此结果与分辨率无关。
+- 线的横向范围来自本次 run 的实际 advance（`TEXTARRAY` 的 dx 数组，缺失时用同字体度量），`IsWordLineMode()` 时按空格切分为每个单词一段。
+- 装饰几何先在文字局部坐标（基线为原点、Y 向下）生成，再用字体 `Orientation` 旋转并平移到基线，旋转文字的装饰与文字保持同一方向。
+- 点线为“线厚实、线厚空”，虚线为 1 mm / 0.5 mm，长虚线为 2 mm / 1 mm，点划线、双点划线按 VCL 的段序；实线/粗线/双线用直线（双线两条 `PathObject`），波浪线用与 VCL 同形的三角波折线（峰谷高度取度量值）。
+- 颜色：下划线用 `TEXTLINECOLOR`（未设置时用文字颜色），上划线用 `OVERLINECOLOR`（未设置时用文字颜色），删除线始终用文字颜色，与 `ImplDrawTextLine()` 的规则一致。
+- 着重号按 `FontEmphasisMark::Style`（圆点/圆圈/圆片/重音）与 `PosAbove`/`PosBelow` 生成填充几何；圆圈用两个同心圆 + `Rule="Even-Odd"` 得到圆环。
+- 阴影/浮雕用偏移的字形轮廓填充几何（颜色规则同 `ImplDrawSpecialText()`：黑字用亮灰阴影、浮雕黑字改画白色），正文仍是 `TextObject`，文字保持可选、不重复。
 
 对象顺序即记录顺序，图层顺序因此与页面绘制顺序一致。
 
@@ -203,6 +221,14 @@ Doc_0/Res/image_N.png
 - Calc 的打印选项（`IsSuppressEmptyPages`、`PrintContent`、`PageRange`、`EvenOdd` 等）没有接入 FilterData，输出固定使用 Calc 原生 PDF 导出的缺省值，保证两种格式的页数与页序一致；要改变空白页或页面范围应修改文档的打印区域/页面样式，或用 `Selection` 导出指定范围。
 - Calc 与 PDF 导出一样只输出静态页面内容：批注（默认不打印）、超链接、表单控件、数据有效性提示等没有交互语义；图表与嵌入对象按 Calc 的打印结果输出。
 - 渐变填充、阴影、纹理填充、图案遮罩、`ARC/PIE/CHORD` 走局部栅格化（矢量性丢失，但范围受限）。
+- 文本装饰：
+  - Writer 没有删除线颜色（`SvxCrossedOutItem` 只有样式），ODF 也会丢掉 `style:text-line-through-color`；删除线因此始终用文字颜色，与 Writer 自己的 PDF 一致。
+  - 波浪线用三角波折线近似 VCL 的逐像素折线：幅度与 VCL 的度量值一致（HarfBuzz 字体为 2 倍下划线厚，其余为降部一半），水平周期按 1/300 英寸的像素常量取 `2*(峰谷高 + 2 像素)`，与 PDF 的差异在 25% 以内。
+  - 着重号、阴影、浮雕都用矢量几何实现，不触发局部栅格化；只有 `GetTextOutlines()` 失败（位图字体）时记录 `text-decoration` / `text-outline` 降级并省略那一副本。
+  - 空心字（`IsOutline`）的 run 仍按原来的轮廓路径输出，暂不加装饰。
+  - Writer 的「竖排/旋转字符」（`style:text-rotation-angle`）不是 VCL 的横向 run：映射器按字体 `Orientation` 旋转装饰，但 run 的 advance 方向与 Writer 的竖排布局不一致，这一模式属于既有限制（文字本身的定位同样不完整）。真实旋转的图形对象（Draw/Impress 文本框）走同一路径，装饰与文字方向一致（`DecorationTest::testRotatedDecoration`）。
+  - 竖排文字（`Font::IsVertical`）的 run 仍按横向 advance 映射（既有限制，见 C10），装饰沿用同一模型；CJK 竖排的“上划线在右侧”语义没有单独实现。
+  - 文字背景（`TEXTFILLCOLOR`）只在显式设置了文字填充色时生成；Writer 的字符高亮/底纹走 `DrawRect`，不会重复。
 - 虚线由 VCL 记录为逐段折线，导出后是多个描边段而非 `DashPattern`。
 - 填充规则按非零环绕输出（OFD 默认），显式的 even-odd 空心形状可能表现为实心。
 - 链接、批注、表单域、动画不导出（仅静态页面内容）。
@@ -211,6 +237,16 @@ Doc_0/Res/image_N.png
 ## 测试与验证入口
 
 ```sh
+# 文本装饰（下划线/删除线/上划线/着重号/阴影/浮雕）
+#   DecorationTest          Writer twip 页面下的单/双/点线/虚线/波浪线、颜色、
+#                           TEXTLINE 动作、逐词模式、着重号、阴影、浮雕、文字背景、旋转
+make CppunitTest_filter_ofd
+
+# 三组件端到端：Writer/Calc/Impress 样张（validation/make-decoration-samples.py）
+# → OFD + 原生 PDF，检查每个装饰对应的 PathObject（线型/颜色/位置/条数）与页数，
+# 并在 96/144 dpi 下用 ofd-engine 与 poppler 渲染比较
+validation/run-ofd-decorations.sh /tmp/decor-accept
+
 # 包写入、渲染失败/取消的回归、透明组映射
 #   OfdPackageTest          页尺寸、资源复用、原子写入、失败保留目标
 #   ExportFilterTest        渲染失败终止导出、取消的三个时机、取消后重试、流交付
