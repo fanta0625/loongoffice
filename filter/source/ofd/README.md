@@ -304,7 +304,7 @@ Doc_0/Res/image_N.png
 - **符号字体里的私用区文字依赖阅读端字体，只有记录侧有字形时才转轮廓。** Writer/Impress 的项目符号是 Unicode 字符，任何阅读端都能显示（`validation/run-ofd-symbol-fallback.sh` 在没有 OpenSymbol 的字体集下渲染也仍然可见）；旧文档的 OpenSymbol 私用区项目符号（`U+F0B7` 等）在当前 OpenSymbol 里没有字形，LibreOffice 自己也画成替代框，导出因此保留 `TextObject`（`text-symbol` 降级），有该字符的符号字体（如 Windows 的 `Symbol`）的阅读端仍能显示，没有的则显示缺字。Wingdings/Symbol 这类记录侧有字形的 run 导出为字形轮廓，不再依赖阅读端字体，代价是这些字符不可选中、也不参与文本搜索。
 - 组透明度：对象不重叠时按对象 `Alpha` 写出（与组合成等价）；对象重叠时整组栅格化为一张带 alpha 的图，保证组级合成语义；两种情况都不再产生“按对象近似”的偏差。渐变透明遮罩必须栅格化，会记录 `transparency-gradient` 降级。
 - 透明组的坐标映射用组内 `MAPMODE` 表达，原点是整数逻辑单位（1/100 mm 坐标下误差 ≤0.01 mm）。组内**另录制**的 `MAPMODE` 动作按 VCL 重放语义叠加（`GDIMetaFile::Play()` 先建立组映射，之后每条 `MetaMapModeAction::Execute()` 就是一次 `OutputDevice::SetMapMode()`）：
-  - `MapUnit::MapRelative`：缩放乘到当前缩放上，当前原点除以该缩放后再加上记录原点，单位不变；组映射仍是基准，记录坐标的单位按该缩放变细/变粗。PUSH/POP 恢复切换前的映射。
+  - `MapUnit::MapRelative`：缩放乘到当前缩放上，当前原点除以该缩放后再加上记录原点，单位不变；组映射仍是基准，记录坐标的单位按该缩放变细/变粗。PUSH/POP 恢复切换前的映射。原点的换算用 64 位整数并采用与 `ImplCalcMapResolution()` 相同的取整，缩放相乘走 `Fraction::MakeFraction()`：原点（页面坐标，最大到 1e6 量级）乘以细分数（图表录制 `15623541/15625000`）的分母会超出 `tools::Fraction` 的 32 位分子，用 `Fraction` 直接除会回绕（1905 → 421），图表文字与网格整体落到页首。无参考 `VirtualDevice` 时图表也是这个录制形态（`S1`）。
   - 绝对单位：替换整个映射，与 VCL 一样丢掉组的缩放，但组缓冲区自己的原点（目标矩形左上角）保留，因此位置仍相对组；设备分辨率相关的单位（`MapPixel`、`MapSysFont`、`MapAppFont`）无法换算，整组回退为栅格化。
   - 无法换算时整组改为重放完整透明动作的局部栅格化，并记录 `transparency-group` 降级。
   - `PUSH`/`POP` 按记录顺序整体恢复映射状态；记录的 `PushFlags` 只决定 VCL 恢复哪些项，这里一律全部恢复。
@@ -499,6 +499,15 @@ validation/run-calc-ofd-acceptance.sh /tmp/calc-accept
 # 点「文件 → 导出」，在文件类型里输入 ofd 选中
 #   OFD - Open Fixed-layout Document (LoongOffice) 并保存，逐步截图
 validation/run-calc-gui-export.sh /tmp/calc-accept/sample.ods /tmp/calc-gui 98
+
+# Calc 图表/条件格式端到端（S1）：样张（validation/make-calc-charts-sample.py：柱状图/
+# 折线图/饼图，含标题、图例、坐标轴标题与网格线；渐变/图案/40% 透明填充的四个图形；
+# 数据条/色阶/图标集；旋转与斜体单元格）→ 命令行 OFD（导出两次逐字节相同）+ 原生 PDF
+# 参考，检查页数/纸张、图表与条件格式文字（标题/图例/类目/轴标题）、图表文字必须在图表
+# 框内且不在页眉带、渐变/图案/透明对应的图元与 Alpha、没有占半页的降级大图，
+# 再在 96 dpi 下用 ofd-engine 与 poppler 逐页比较
+#   PROGRAM=<build tree>/instdir/program OFD_ENGINE=<ofd-engine build> \
+#       validation/run-calc-charts-ofd.sh /tmp/calc-charts-accept
 
 # 独立阅读器（ofdrw）读取与渲染
 validation/ofdcheck/run.sh inspect /tmp/accept/cli/in.ofd

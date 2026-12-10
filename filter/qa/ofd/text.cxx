@@ -79,6 +79,33 @@ std::string exportPublicRes(const std::string& rPackage)
     return aContent;
 }
 
+/// Records a page whose text is drawn with the relative map mode of a Calc
+/// chart: the page map mode carries the origin of the printed block, the chart
+/// plays its own metafile with a fine relative scale on top of it, and the chart
+/// text is recorded in the local coordinates of the chart.  This is exactly the
+/// action sequence of a chart inside a spreadsheet.
+GDIMetaFile relativeMapModePage()
+{
+    ScopedVclPtrInstance<VirtualDevice> aDevice;
+    aDevice->SetOutputSizePixel(Size(2400, 2400));
+
+    GDIMetaFile aPage;
+    aPage.Record(aDevice.get());
+    aDevice->Push();
+    aDevice->SetMapMode(MapMode(MapUnit::Map100thMM, Point(1905, 2540),
+                                Fraction(1, 1), Fraction(1, 1)));
+    // Chart primitives are replayed with a MapRelative map mode: scale
+    // 15623541/15625000 and the origin of the chart (165, 7146).
+    aDevice->SetMapMode(MapMode(MapUnit::MapRelative, Point(165, 7146),
+                                Fraction(15623541, 15625000),
+                                Fraction(199954473, 200000000)));
+    aDevice->SetFont(vcl::Font(u"Liberation Sans"_ustr, Size(0, 353)));
+    aDevice->DrawText(Point(9078, 806), u"Annual Revenue"_ustr);
+    aDevice->Pop();
+    aPage.Stop();
+    return aPage;
+}
+
 sal_Int32 countOccurrences(const std::string& rContent, std::string_view rNeedle)
 {
     sal_Int32 nCount = 0;
@@ -314,6 +341,7 @@ public:
     void testRtlRunUsesReadDirection();
     void testLatinRunOfRtlParagraphStaysHorizontal();
     void testHorizontalRunHasNoDirectionAttributes();
+    void testRelativeMapModeKeepsChartOrigin();
 
     CPPUNIT_TEST_SUITE(TextMappingTest);
     CPPUNIT_TEST(testWriterTwipFontSizeAndAdvances);
@@ -333,6 +361,7 @@ public:
     CPPUNIT_TEST(testRtlRunUsesReadDirection);
     CPPUNIT_TEST(testLatinRunOfRtlParagraphStaysHorizontal);
     CPPUNIT_TEST(testHorizontalRunHasNoDirectionAttributes);
+    CPPUNIT_TEST(testRelativeMapModeKeepsChartOrigin);
     CPPUNIT_TEST_SUITE_END();
 };
 
@@ -721,6 +750,29 @@ void TextMappingTest::testHorizontalRunHasNoDirectionAttributes()
     CPPUNIT_ASSERT(attribute(aTexts.front(), "ReadDirection").empty());
     CPPUNIT_ASSERT(attribute(aTexts.front(), "CharDirection").empty());
     CPPUNIT_ASSERT(aContent.find("DeltaY=") == std::string::npos);
+}
+
+void TextMappingTest::testRelativeMapModeKeepsChartOrigin()
+{
+    // A chart records its labels with a MapRelative map mode on top of the page
+    // map mode.  OutputDevice::SetMapMode() divides the offset of the current map
+    // mode by the relative scale and adds the origin of the relative map mode, so
+    // the chart starts at 2070/100 mm and 9687/100 mm.  The offset times the
+    // denominator leaves the 32 bit numerator of tools::Fraction, and computing
+    // it with Fraction arithmetic wrapped around and put every chart label and
+    // grid line of a Calc chart at the page origin.
+    const std::string aContent = exportPage(relativeMapModePage());
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<std::string> aTexts = objectsOfKind(aContent, "TextObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aTexts.size());
+    const std::vector<double> aBox = numbersIn(attribute(aTexts.front(), "Boundary"));
+    CPPUNIT_ASSERT_EQUAL(size_t(4), aBox.size());
+    // The chart starts at (1905 / scale + 165, 2540 / scale + 7146) = (2070, 9687)
+    // and the label is at (111.2, 101.5) mm.  With the wrapped around offset
+    // (the defect) the label ended up at (92.9, 4.1) mm, on top of the tables.
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(111.2, aBox[0], 0.5);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(101.5, aBox[1], 0.5);
 }
 
 CPPUNIT_TEST_SUITE_REGISTRATION(TextMappingTest);

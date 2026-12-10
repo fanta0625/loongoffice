@@ -1873,13 +1873,45 @@ bool MetaFileMapper::Impl::applyMapMode(const MapMode& rRecorded, MapperState& r
         return false;
     const Point aOrigin(aCurrent.GetOrigin());
     const Point aRecorded(rRecorded.GetOrigin());
-    const Fraction aOriginX = Fraction(aOrigin.X()) / aRelativeX + Fraction(aRecorded.X());
-    const Fraction aOriginY = Fraction(aOrigin.Y()) / aRelativeY + Fraction(aRecorded.Y());
+    // OutputDevice::SetMapMode() divides the offset of the current map mode by
+    // the relative scale and adds the recorded origin (ImplCalcMapResolution,
+    // funcCalcOffset).  The offsets are page coordinates in the logical unit of
+    // the current map mode while the relative scale is a fine fraction: a chart
+    // records 15623541/15625000 on top of an offset of 1905, and the product
+    // 29765625000 leaves the 32 bit numerator of tools::Fraction.  The Fraction
+    // arithmetic wrapped around, so the origin became small (421, -1 instead of
+    // 2070, 9687) and put every chart label and grid line of a Calc chart at the
+    // page origin.  The scaling is done in 64 bit integers here, with the same
+    // rounding as VCL.
+    const auto scaleOrigin = [](tools::Long nOffset, const Fraction& rScale) {
+        const sal_Int64 nNumerator = rScale.GetNumerator();
+        const sal_Int64 nDenominator = rScale.GetDenominator();
+        if (nNumerator == 0)
+            return sal_Int64(nOffset);
+        sal_Int64 nValue = sal_Int64(nOffset) * nDenominator;
+        if (nOffset >= 0)
+            nValue += nNumerator >= 0 ? nNumerator / 2 : (nNumerator + 1) / 2;
+        else
+            nValue -= nNumerator >= 0 ? (nNumerator - 1) / 2 : nNumerator / 2;
+        return nValue / nNumerator;
+    };
+    const auto addOrigin = [](sal_Int64 nOffset, tools::Long nRecorded) {
+        constexpr sal_Int64 nMin = std::numeric_limits<sal_Int32>::min();
+        constexpr sal_Int64 nMax = std::numeric_limits<sal_Int32>::max();
+        return tools::Long(std::clamp(nOffset + nRecorded, nMin, nMax));
+    };
     rState.mapMode = MapMode(
         aCurrent.GetMapUnit(),
-        Point(tools::Long(std::lround(static_cast<double>(aOriginX))),
-              tools::Long(std::lround(static_cast<double>(aOriginY)))),
-        aCurrent.GetScaleX() * aRelativeX, aCurrent.GetScaleY() * aRelativeY);
+        Point(addOrigin(scaleOrigin(aOrigin.X(), aRelativeX), aRecorded.X()),
+              addOrigin(scaleOrigin(aOrigin.Y(), aRelativeY), aRecorded.Y())),
+        Fraction::MakeFraction(aCurrent.GetScaleX().GetNumerator(),
+                               aRelativeX.GetNumerator(),
+                               aCurrent.GetScaleX().GetDenominator(),
+                               aRelativeX.GetDenominator()),
+        Fraction::MakeFraction(aCurrent.GetScaleY().GetNumerator(),
+                               aRelativeY.GetNumerator(),
+                               aCurrent.GetScaleY().GetDenominator(),
+                               aRelativeY.GetDenominator()));
     return true;
 }
 
