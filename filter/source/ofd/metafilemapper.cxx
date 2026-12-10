@@ -441,6 +441,28 @@ basegfx::B2DRange toMM(const tools::Rectangle& rRect, const MapMode& rMapMode)
                              std::max(aFirst.getY(), aSecond.getY()));
 }
 
+/** The box a recorded destination point and size covers.
+
+    A negative width or height mirrors the bitmap in place: VCL records
+    `DrawBitmap( point, Size( -width, height ) )` for a horizontally mirrored
+    picture and the pixels are mirrored into the box left of the point.  A
+    tools::Rectangle stores an inclusive right edge, which loses one logical
+    unit on a mirrored side, so the box is built from the open interval of the
+    recording instead: [x, x+width) for a positive width and [x+width, x) for a
+    negative one. */
+basegfx::B2DRange toMMBox(const Point& rPoint, const Size& rSize, const MapMode& rMapMode)
+{
+    // The point carries the origin of the map mode (a module can shift it to
+    // draw in page coordinates), a size never does.
+    const basegfx::B2DPoint aPoint = toMM(rPoint, rMapMode);
+    const double nWidth = toMM(rSize.Width(), rMapMode, false);
+    const double nHeight = toMM(rSize.Height(), rMapMode, true);
+    return basegfx::B2DRange(aPoint.getX() + std::min(0.0, nWidth),
+                             aPoint.getY() + std::min(0.0, nHeight),
+                             aPoint.getX() + std::max(0.0, nWidth),
+                             aPoint.getY() + std::max(0.0, nHeight));
+}
+
 basegfx::B2DPolygon toMM(const tools::Polygon& rPolygon, const MapMode& rMapMode)
 {
     const basegfx::B2DPolygon aSource(rPolygon.getB2DPolygon());
@@ -1607,6 +1629,60 @@ struct MetaFileMapper::Impl
                  rState);
     }
 
+    /** Maps a BMPSCALEPART style action: a part of a bitmap drawn into a box.
+
+        The source rectangle is in bitmap pixels and can reach beyond the
+        bitmap.  VCL clips the source to the bitmap and shrinks the destination
+        with it (AdjustTwoRect()), so the visible pixels keep their place
+        instead of being stretched over the whole destination.  A negative
+        destination width or height mirrors the part, see addImage(). */
+    void addScalePart(Bitmap aBitmap, const Point& rSrcPoint, const Size& rSrcSize,
+                      const Point& rDestPoint, const Size& rDestSize, const MapperState& rState)
+    {
+        if (aBitmap.IsEmpty() || rSrcSize.Width() <= 0 || rSrcSize.Height() <= 0)
+            return;
+        const Size aBitmapSize = aBitmap.GetSizePixel();
+        const tools::Long nLeft = std::max<tools::Long>(0, rSrcPoint.X());
+        const tools::Long nTop = std::max<tools::Long>(0, rSrcPoint.Y());
+        const tools::Long nRight = std::min(aBitmapSize.Width(), rSrcPoint.X() + rSrcSize.Width());
+        const tools::Long nBottom
+            = std::min(aBitmapSize.Height(), rSrcPoint.Y() + rSrcSize.Height());
+        if (nRight <= nLeft || nBottom <= nTop)
+        {
+            ++skipped;
+            return;
+        }
+
+        // The part of the source that the bitmap does not cover, as a fraction
+        // of the recorded source rectangle.
+        const double nCutLeft = double(nLeft - rSrcPoint.X()) / rSrcSize.Width();
+        const double nCutTop = double(nTop - rSrcPoint.Y()) / rSrcSize.Height();
+        const double nCutRight
+            = double(rSrcPoint.X() + rSrcSize.Width() - nRight) / rSrcSize.Width();
+        const double nCutBottom
+            = double(rSrcPoint.Y() + rSrcSize.Height() - nBottom) / rSrcSize.Height();
+
+        basegfx::B2DRange aTarget = toMMBox(rDestPoint, rDestSize, rState.mapMode);
+        const bool bFlipX = rDestSize.Width() < 0;
+        const bool bFlipY = rDestSize.Height() < 0;
+        // A mirrored destination shows the source in reverse order, so the part
+        // that is cut from the start of the source is cut from the end of the
+        // destination box.
+        const double nWidth = aTarget.getWidth();
+        const double nHeight = aTarget.getHeight();
+        const double nCutMinX = bFlipX ? nCutRight : nCutLeft;
+        const double nCutMaxX = bFlipX ? nCutLeft : nCutRight;
+        const double nCutMinY = bFlipY ? nCutBottom : nCutTop;
+        const double nCutMaxY = bFlipY ? nCutTop : nCutBottom;
+        aTarget = basegfx::B2DRange(aTarget.getMinX() + nCutMinX * nWidth,
+                                    aTarget.getMinY() + nCutMinY * nHeight,
+                                    aTarget.getMaxX() - nCutMaxX * nWidth,
+                                    aTarget.getMaxY() - nCutMaxY * nHeight);
+
+        aBitmap.Crop(tools::Rectangle(Point(nLeft, nTop), Size(nRight - nLeft, nBottom - nTop)));
+        addImage(std::move(aBitmap), aTarget, rState, bFlipX, bFlipY);
+    }
+
     /// Glyph outlines of a text run in page millimetres around the baseline.
     /// rAdvances optionally gives the per character advances of the run; they
     /// place the glyphs the way the recording laid the run out instead of using
@@ -2563,46 +2639,30 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
         {
             const auto& rBmp = static_cast<const MetaBmpScaleAction&>(rAction);
             const Size aSize = rBmp.GetSize();
-            addImage(Bitmap(rBmp.GetBitmap()),
-                     toMM(tools::Rectangle(rBmp.GetPoint(), aSize), rState.mapMode), rState,
-                     aSize.Width() < 0, aSize.Height() < 0);
+            addImage(Bitmap(rBmp.GetBitmap()), toMMBox(rBmp.GetPoint(), aSize, rState.mapMode),
+                     rState, aSize.Width() < 0, aSize.Height() < 0);
             return;
         }
         case MetaActionType::BMPEXSCALE:
         {
             const auto& rBmp = static_cast<const MetaBmpExScaleAction&>(rAction);
             const Size aSize = rBmp.GetSize();
-            addImage(Bitmap(rBmp.GetBitmap()),
-                     toMM(tools::Rectangle(rBmp.GetPoint(), aSize), rState.mapMode), rState,
-                     aSize.Width() < 0, aSize.Height() < 0);
+            addImage(Bitmap(rBmp.GetBitmap()), toMMBox(rBmp.GetPoint(), aSize, rState.mapMode),
+                     rState, aSize.Width() < 0, aSize.Height() < 0);
             return;
         }
         case MetaActionType::BMPSCALEPART:
         {
             const auto& rBmp = static_cast<const MetaBmpScalePartAction&>(rAction);
-            Bitmap aBitmap(rBmp.GetBitmap());
-            tools::Rectangle aSource(rBmp.GetSrcPoint(), rBmp.GetSrcSize());
-            aSource.Intersection(tools::Rectangle(Point(0, 0), aBitmap.GetSizePixel()));
-            if (!aSource.IsEmpty())
-                aBitmap.Crop(aSource);
-            const Size aDestSize = rBmp.GetDestSize();
-            addImage(Bitmap(aBitmap),
-                     toMM(tools::Rectangle(rBmp.GetDestPoint(), aDestSize), rState.mapMode),
-                     rState, aDestSize.Width() < 0, aDestSize.Height() < 0);
+            addScalePart(Bitmap(rBmp.GetBitmap()), rBmp.GetSrcPoint(), rBmp.GetSrcSize(),
+                         rBmp.GetDestPoint(), rBmp.GetDestSize(), rState);
             return;
         }
         case MetaActionType::BMPEXSCALEPART:
         {
             const auto& rBmp = static_cast<const MetaBmpExScalePartAction&>(rAction);
-            Bitmap aBitmap(rBmp.GetBitmap());
-            tools::Rectangle aSource(rBmp.GetSrcPoint(), rBmp.GetSrcSize());
-            aSource.Intersection(tools::Rectangle(Point(0, 0), aBitmap.GetSizePixel()));
-            if (!aSource.IsEmpty())
-                aBitmap.Crop(aSource);
-            const Size aDestSize = rBmp.GetDestSize();
-            addImage(aBitmap,
-                     toMM(tools::Rectangle(rBmp.GetDestPoint(), aDestSize), rState.mapMode),
-                     rState, aDestSize.Width() < 0, aDestSize.Height() < 0);
+            addScalePart(Bitmap(rBmp.GetBitmap()), rBmp.GetSrcPoint(), rBmp.GetSrcSize(),
+                         rBmp.GetDestPoint(), rBmp.GetDestSize(), rState);
             return;
         }
         case MetaActionType::WALLPAPER:

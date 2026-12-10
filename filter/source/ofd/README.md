@@ -127,7 +127,7 @@ Calc 的原生打印语义因此原样保留（与 PDF 导出走同一条路径�
 | `TEXTLINE`（`OutputDevice::DrawTextLine()`） | `PathObject` | 动作自带位置和宽度，装饰几何与字体属性走同一条路径 |
 | `TEXTFILLCOLOR`（文字背景） | `PathObject`（填充） | 文字背景有两个来源，VCL 只用其中一个：`MetaTextFillColorAction` 的设置态（`SetTextFillColor()` 带参）和 `FONT` 动作里的字体填充色（`Font::IsTransparent()` 为假时的 `GetFillColor()`，Calc/Impress 的字符背景就走这条）。两者都在文字之前画升部到降部的背景矩形，每个 run 只画一次；未设置或 `SetTextFillColor()` 无参数时不画。Writer 的字符高亮/底纹由 `SwTextPaintInfo::DrawBackBrush()` 自己 `DrawRect`、字体填充色保持透明，因此不会重复 |
 | `POLYLINE` / `POLYGON` / `POLYPOLYGON` / `RECT` / `ROUNDRECT` / `ELLIPSE` / `LINE` | `PathObject` | 贝塞尔段写 `B`，闭合写 `C`；线宽 0 视为 hairline |
-| `BMPSCALE` / `BMPEXSCALE` / `BMPSCALEPART` / `BMPEXSCALEPART` / `BMP` / `BMPEX` | `ImageObject` | 图片按 PNG 写入资源；`CTM` 为单位方块到目标框的缩放；交集裁剪先按裁剪区裁切位图再定位。VCL 用负的目标宽高表示镜像（`AdjustTwoRect`），映射时按同一翻转换算裁剪区并把位图翻转，OFD 侧不使用负 `CTM` |
+| `BMPSCALE` / `BMPEXSCALE` / `BMPSCALEPART` / `BMPEXSCALEPART` / `BMP` / `BMPEX` | `ImageObject` | 图片按 PNG 写入资源；`CTM` 为单位方块到目标框的缩放；交集裁剪先按裁剪区裁切位图再定位。VCL 用负的目标宽高表示镜像（`AdjustTwoRect`），映射时按同一翻转换算裁剪区并把位图翻转，OFD 侧不使用负 `CTM`；目标框由记录的点与尺寸直接构成（`toMMBox()`，负宽高向点的左侧/上方展开），不走 `tools::Rectangle(point, size)` 的闭区间右边界，否则镜像图片的框会窄两个逻辑单位。`BMP*SCALEPART` 的源矩形按 `AdjustTwoRect()` 的语义处理：源超出位图时裁到位图，并把目标框按裁掉的**比例**缩小（镜像时左右互换），否则可见像素会被拉伸铺满整个目标框。旋转不写进 `CTM`：VCL 记录旋转图片时已经把它栅格化成旋转后的位图（`OutputDevice::DrawTransformedBitmapEx()`），所以 OFD 里是一张轴对齐的 PNG（四周透明），任意角度的清晰度由记录时的源像素分辨率决定，90/180/270 度与镜像在像素上是无损的 |
 | `WALLPAPER`（纯色） | `PathObject` | 页面底色 |
 | `CLIPREGION` / `ISECTRECTCLIPREGION` / `ISECTREGIONCLIPREGION` / `MOVECLIPREGION` | `Clips` | 裁剪在页面坐标维护，写对象时反变换到对象局部坐标；覆盖整个对象或整页的裁剪不写出 |
 | `Transparent`（单多边形 + 百分比） | `PathObject` + `Alpha` | 透明度可表达 |
@@ -266,6 +266,10 @@ Doc_0/Res/image_N.png
   - 旋转的 run（Writer 的 `style:text-rotation-angle`、Draw/Impress 的旋转文字）用 `Boundary` + `CTM` 定位：本地盒先按旋转后的包围盒平移，平移量再从页面坐标反旋回本地坐标，因此本地几何仍在 `[0,width]×[0,height]` 内，装饰（页面坐标）与文字（CTM 坐标）落在同一个区域（`DecorationTest::testRotatedTextPlacement`）。
   - 竖排日文（`Font::IsVertical()` + 日文）的下划线按 VCL 的 `Font::IsUnderlineAbove()` 用“上方”度量画在基线以上；其他竖排 run 仍按横向 advance 映射（见 C10），装饰沿用同一模型，CJK 竖排的“上划线在右侧”语义没有单独实现。
   - 文字背景（`TEXTFILLCOLOR`）只在显式设置了文字填充色时生成：`SetTextFillColor()` 的颜色动作，或记录字体自带的填充色（Calc/Impress 的字符背景是 EditEngine 的 `EE_CHAR_BKGCOLOR`，落在 `vcl::Font::GetFillColor()` 上，VCL 的 `ImplDrawTextBackground()` 只画不录，所以由 `FONT` 状态补出）。Writer 的字符高亮/底纹走自己的 `DrawRect`，不会重复。
+- 图片：
+  - 旋转图片在记录侧已经是旋转后的位图（VCL 的 `DrawTransformedBitmapEx()` 在写 metafile 时把像素转好），所以 OFD 里是一张轴对齐的 PNG。90/180/270 度的像素无损；任意角度按源像素分辨率旋转，四周是透明像素，放大到 96 dpi 以上渲染时比原生 PDF（原始图片 + 旋转矩阵）略模糊，这是 VCL 记录的精度上限，不是映射引入的。
+  - 只有宽高都大于 1 像素的位图才会被裁剪（`addImage()` 的比例换算需要），1 像素高的图片在裁剪+镜像时保持整幅，实际文档不会出现这种资源。
+  - 裁剪边界按 `vcl::Region` 换算，矩形 region 的右/下边是闭区间，裁剪边界因此比 VCL 少一个逻辑单位（1/100 mm 坐标下 0.01 mm）；`ImageMappingTest` 的裁剪用例为此用 0.015 mm 的容差，非裁剪用例是 0.005 mm。
 - 虚线由 VCL 记录为逐段折线，导出后是多个描边段而非 `DashPattern`。
 - 填充规则按非零环绕输出（OFD 默认），显式的 even-odd 空心形状可能表现为实心。
 - 链接、批注、表单域、动画不导出（仅静态页面内容）。
@@ -302,6 +306,22 @@ make CppunitTest_filter_ofd
 # 并在 96/144 dpi 下用 ofd-engine 与 poppler 渲染比较（尺寸差 1 px 时取公共区域）
 #   PROGRAM=<build tree>/instdir/program  使用另一棵构建树的 soffice
 validation/run-ofd-decorations.sh /tmp/decor-accept
+
+# 图片映射（旋转/裁剪/翻转）
+#   ImageMappingTest        无裁剪镜像、垂直/双轴镜像（Boundary/CTM 精确）、
+#                           镜像+clip 的裁剪方向（含 3/8 非整数裁剪）、
+#                           普通图片+clip、BMP*SCALEPART 负目标宽高、
+#                           源矩形超出位图时目标框按比例缩小、记录 map mode 的 origin、
+#                           旋转（VCL 预旋转成位图，OFD 不再旋转对象）、旋转+clip、
+#                           镜像+裁剪后的 alpha 通道
+make CppunitTest_filter_ofd
+
+# 三组件端到端：Draw/Impress/Writer 样张（validation/make-image-samples.py，
+# 标记图有四个色块和一个不对称的 "F"，另有一张带 alpha 的图片）
+# → OFD + 原生 PDF，检查每个 ImageObject 的 Boundary/CTM/资源尺寸
+# （validation/check-ofd-images.py），并在 96 dpi 下用 ofd-engine 与 poppler 比较
+#   PROGRAM=<build tree>/instdir/program DIFF_LIMIT=3.0 \
+#       validation/run-ofd-images.sh /tmp/image-accept
 
 # 包写入、渲染失败/取消的回归、透明组映射、渐变/图案/遮罩降级范围
 #   OfdPackageTest          页尺寸、资源复用、原子写入、失败保留目标
