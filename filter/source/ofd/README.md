@@ -133,7 +133,7 @@ Calc 的原生打印语义因此原样保留（与 PDF 导出走同一条路径�
 | `FLOATTRANSPARENT` + 均匀遮罩 | 子对象 + `Alpha` | 遮罩按 VCL 语义取灰度的亮度（亮度×强度 = 透明度）。组的坐标按 `GDIMetaFile::Play(rOut, rPos, rSize)` 的语义换算：内部 metafile 的首选原点落到外层目标矩形左上角，首选尺寸缩放到目标矩形（首选 scale 不参与，`GDIMetaFile::Play()` 缩放的是整个首选尺寸）。该映射写成组内 `MAPMODE`，因此文字大小、线宽、内部裁剪与几何一起换算，重叠判定与实际写出使用同一套状态，外层裁剪仍在页面坐标下应用。组的可见范围取 VCL 组缓冲区（目标矩形 ∩ 页面 ∩ 外层裁剪），组内对象按它裁剪。组内另录制的 `MAPMODE` 按 `OutputDevice::SetMapMode()` 的语义叠加（见“已知限制”）。对象互不重叠时逐对象写 `Alpha`，合成结果与组一致 |
 | `FLOATTRANSPARENT` + 对象重叠 | 组级合成的 `ImageObject` | 重叠对象逐对象混合会多叠加一次，因此先把整组按 VCL 绘制到带 alpha 的设备再写出，`Alpha` 直接取自实际渲染 |
 | `FLOATTRANSPARENT` + 非均匀遮罩（渐变） | 重放整条动作的 `ImageObject` | 用 `MetaFloatTransparentAction::Execute()` 在 300 dpi 的 alpha 设备上重放内部 metafile、外层遮罩、位置与尺寸，像素 alpha 即 VCL 的遮罩结果 |
-| `GRADIENT` / `GRADIENTEX` / `HATCH` / `MASK*` / `EPS` / `ARC` / `PIE` / `CHORD` | 局部栅格化 `ImageObject` | 只把受影响区域（与当前裁剪的交集）在 300 dpi（上限 2048×2048 像素）栅格化，原样执行记录的动作，不影响页面其余部分 |
+| `GRADIENT` / `GRADIENTEX` / `HATCH` / `MASK*` / `EPS` / `ARC` / `PIE` / `CHORD` | 局部栅格化 `ImageObject` | 只把**动作自身的几何范围**（`GRADIENT` 用 `GetRect()`，`GRADIENTEX`/`HATCH` 用 `GetPolyPolygon()` 的包围盒，`MASK*` 用目标点/尺寸或目标矩形/源矩形，`EPS` 用点位尺寸）与当前裁剪求交的结果在 300 dpi（上限 2048×2048 像素）栅格化，原样执行记录的动作，不影响页面其余部分。裁剪只限制范围，不作为填充形状。重放时图像的页面原点同时使用记录 map mode 的单位、缩放和 origin（例如 Calc 图表以图表左上角为 origin 记录内部坐标），否则重放的内容会整体偏移到图表外 |
 | `LINECOLOR` / `FILLCOLOR` | 状态 | `OutputDevice::SetLineColor()` / `SetFillColor()` 不带颜色时记录的是黑色占位值，必须看动作的 `IsSetting()`：非设置态表示“无线条/无填充”，否则 Writer 的页面背景会被写成整页黑矩形 |
 | `TEXTLINECOLOR` / `OVERLINECOLOR` / `TEXTCOLOR` / `TEXTFILLCOLOR` / `FONT` | 状态 | 文本颜色、装饰线颜色、文字背景色和字体属性都是后续文字动作的状态；`FONT` 会像 `OutputDevice::SetFont()` 一样整体替换字体（含文字背景的填充色） |
 | `COMMENT` / `TEXTALIGN` / `LAYOUTMODE` / `TEXTLANGUAGE` / `REFPOINT` / `PIXEL` / `POINT` | 忽略 | 无 OFD 对应或仅为设备状态 |
@@ -249,10 +249,13 @@ make CppunitTest_filter_ofd
 # 并在 96/144 dpi 下用 ofd-engine 与 poppler 渲染比较
 validation/run-ofd-decorations.sh /tmp/decor-accept
 
-# 包写入、渲染失败/取消的回归、透明组映射
+# 包写入、渲染失败/取消的回归、透明组映射、渐变/图案/遮罩降级范围
 #   OfdPackageTest          页尺寸、资源复用、原子写入、失败保留目标
 #   ExportFilterTest        渲染失败终止导出、取消的三个时机、取消后重试、流交付
 #                           （flush/writeBytes 抛异常的流、失败后重试、交付失败保留目标）
+#   RasterFallbackTest      GRADIENT/GRADIENTEX/HATCH/MASK* 的 ImageObject Boundary
+#                           等于动作几何（不是整页/整个 clip）、与 clip 求交、
+#                           重放使用记录 map mode 的 origin（图表内部坐标）
 #   TransparencyTest        均匀遮罩（矢量/组合成）、按内层首选尺寸/原点缩放平移后的
 #                           位置尺寸（以 VCL 重放为参考）、组内相对/绝对 MAPMODE 切换
 #                           与 PUSH/POP 恢复（切换前后的图形范围按 VCL 重放核对）、

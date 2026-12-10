@@ -313,6 +313,52 @@ basegfx::B2DPolyPolygon toMM(const vcl::Region& rRegion, const MapMode& rMapMode
     return aResult;
 }
 
+/** Page area that a rasterised operation really affects.
+
+    A gradient, a hatch, a mask and an embedded EPS draw their own geometry.
+    The clip that is active while they are recorded only limits that geometry;
+    it is not the filled area.  Replaying the operation into an image has to use
+    the geometry of the action, otherwise the image covers the whole clip (for
+    example the complete chart area of a Calc chart). */
+basegfx::B2DRange actionTargetRange(const MetaAction& rAction, const MapMode& rMapMode)
+{
+    switch (rAction.GetType())
+    {
+        case MetaActionType::GRADIENT:
+            return toMM(static_cast<const MetaGradientAction&>(rAction).GetRect(), rMapMode);
+        case MetaActionType::GRADIENTEX:
+            return toMM(static_cast<const MetaGradientExAction&>(rAction).GetPolyPolygon(),
+                        rMapMode)
+                .getB2DRange();
+        case MetaActionType::HATCH:
+            return toMM(static_cast<const MetaHatchAction&>(rAction).GetPolyPolygon(), rMapMode)
+                .getB2DRange();
+        case MetaActionType::MASK:
+        {
+            const auto& rMask = static_cast<const MetaMaskAction&>(rAction);
+            return toMM(tools::Rectangle(rMask.GetPoint(), rMask.GetBitmap().GetSizePixel()),
+                        rMapMode);
+        }
+        case MetaActionType::MASKSCALE:
+        {
+            const auto& rMask = static_cast<const MetaMaskScaleAction&>(rAction);
+            return toMM(tools::Rectangle(rMask.GetPoint(), rMask.GetSize()), rMapMode);
+        }
+        case MetaActionType::MASKSCALEPART:
+        {
+            const auto& rMask = static_cast<const MetaMaskScalePartAction&>(rAction);
+            return toMM(tools::Rectangle(rMask.GetDestPoint(), rMask.GetDestSize()), rMapMode);
+        }
+        case MetaActionType::EPS:
+        {
+            const auto& rEps = static_cast<const MetaEPSAction&>(rAction);
+            return toMM(tools::Rectangle(rEps.GetPoint(), rEps.GetSize()), rMapMode);
+        }
+        default:
+            return {};
+    }
+}
+
 std::vector<PathCommand> toCommands(const basegfx::B2DPolyPolygon& rPolyPolygon)
 {
     std::vector<PathCommand> aCommands;
@@ -1154,14 +1200,16 @@ struct MetaFileMapper::Impl
         // One millimetre of the page must cover nPixelsPerMM pixels.  The map
         // mode of the recording already describes the logical units, so only the
         // difference to the device resolution is applied, and the target
-        // rectangle becomes the origin of the image.
+        // rectangle becomes the origin of the image.  The origin of the map
+        // mode has to be taken into account as well: a chart records its
+        // contents relative to the top left corner of the chart, and dropping
+        // that offset would move every replayed operation by the position of
+        // the chart on the page.
         const MapMode aRecorded(rState.mapMode);
-        const MapMode aOriginFree(aRecorded.GetMapUnit(), Point(), aRecorded.GetScaleX(),
-                                  aRecorded.GetScaleY());
         const Point aOrigin = OutputDevice::LogicToLogic(
             Point(tools::Long(std::lround(aTarget.getMinX() * 100.0)),
                   tools::Long(std::lround(aTarget.getMinY() * 100.0))),
-            MapMode(MapUnit::Map100thMM), aOriginFree);
+            MapMode(MapUnit::Map100thMM), aRecorded);
         const Fraction aDpiFactor(nDPI, aDevice->GetDPIX());
         aDevice->SetMapMode(MapMode(aRecorded.GetMapUnit(), Point(-aOrigin.X(), -aOrigin.Y()),
                                    aRecorded.GetScaleX() * aDpiFactor,
@@ -2261,11 +2309,19 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
         case MetaActionType::GRADIENT:
         case MetaActionType::GRADIENTEX:
         {
-            // A gradient recorded on its own fills the current clip area; OFD
-            // gradients are part of a path fill, so rasterise this operation.
-            basegfx::B2DRange aRange = clipRange(rState);
+            // A gradient is recorded on its own and fills its own rectangle or
+            // polygon; OFD gradients are part of a path fill, so replay the
+            // operation into an image.  The rasterised area is the geometry of
+            // the action (intersected with the clip by rasterizeInto()), not
+            // the clip itself: a chart records its wall gradient with the clip
+            // of the whole chart area, which would otherwise produce a huge
+            // image that covers the title, the axes and the legend.
+            basegfx::B2DRange aRange = actionTargetRange(rAction, rState.mapMode);
             if (!isUsable(aRange) || aRange.isEmpty())
+            {
+                degrade(u"gradient-fill"_ustr, u"the gradient has no target area"_ustr);
                 return;
+            }
             GDIMetaFile aSub;
             aSub.AddAction(rAction.Clone());
             aSub.SetPrefMapMode(rState.mapMode);
@@ -2278,12 +2334,23 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
         case MetaActionType::MASKSCALEPART:
         case MetaActionType::EPS:
         {
+            // The same applies to a hatch, a mask and an embedded EPS: the
+            // operation knows the area it affects, the clip only limits it.
+            basegfx::B2DRange aRange = actionTargetRange(rAction, rState.mapMode);
+            if (!isUsable(aRange) || aRange.isEmpty())
+            {
+                if (rAction.GetType() == MetaActionType::EPS)
+                    aRange = pageRange();
+                else
+                {
+                    degrade(u"unsupported-action"_ustr,
+                            u"the recorded operation has no target area"_ustr);
+                    return;
+                }
+            }
             GDIMetaFile aSub;
             aSub.AddAction(rAction.Clone());
             aSub.SetPrefMapMode(rState.mapMode);
-            basegfx::B2DRange aRange = clipRange(rState);
-            if (!isUsable(aRange) || aRange.isEmpty())
-                aRange = pageRange();
             rasterize(aSub, aRange, rState, u"unsupported-action"_ustr);
             return;
         }

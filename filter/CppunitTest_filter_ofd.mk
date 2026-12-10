@@ -22,6 +22,7 @@ $(eval $(call gb_CppunitTest_use_externals,filter_ofd,\
 $(eval $(call gb_CppunitTest_add_exception_objects,filter_ofd, \
     filter/qa/ofd/dash \
     filter/qa/ofd/decorations \
+    filter/qa/ofd/gradient \
     filter/qa/ofd/image \
     filter/qa/ofd/ofdexport \
     filter/qa/ofd/ofdpackage \
