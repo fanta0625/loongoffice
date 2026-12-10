@@ -30,6 +30,7 @@
 #include <vcl/outdev.hxx>
 #include <vcl/filter/PngImageWriter.hxx>
 #include <vcl/region.hxx>
+#include <vcl/rendercontext/State.hxx>
 #include <vcl/svapp.hxx>
 #include <vcl/virdev.hxx>
 #include <vcl/graph.hxx>
@@ -648,6 +649,68 @@ basegfx::B2DHomMatrix rotationMatrix(double nAngle)
     return aMatrix;
 }
 
+/** Vertical layout of a run: VCL records it with a vertical font and a line
+    orientation of a quarter turn, so the advances run along the page Y axis and
+    the glyphs of the run are turned by the font orientation.
+
+    A vertical font without a quarter turn is not a vertical recording (the
+    orientation is what makes the recorded run vertical) and keeps the
+    horizontal mapping. */
+bool isVerticalRun(const vcl::Font& rFont)
+{
+    return rFont.IsVertical() && (rFont.GetOrientation().get() % 900 == 0)
+           && rFont.GetOrientation().get() != 0;
+}
+
+/** Normalised quarter turn of a VCL font orientation, in OFD degrees.
+
+    VCL rotates clockwise in its Y down coordinate system, cairo (the OFD
+    reader) counter-clockwise, so the two conventions differ in sign. */
+int ofdAngle(Degree10 nOrientation)
+{
+    int nDegrees = -nOrientation.get() / 10;
+    nDegrees %= 360;
+    if (nDegrees < 0)
+        nDegrees += 360;
+    return nDegrees;
+}
+
+/** True when a character of a vertical run keeps its upright shape.  Characters
+    with the Unicode vertical orientation U or Tu stay upright, everything else
+    (Latin, digits, characters with a rotated vertical form) is drawn rotated.
+    This mirrors GenericSalLayout::GetVerticalOrientation() in VCL. */
+bool isUprightVerticalGlyph(sal_UCS4 nChar)
+{
+    const int32_t nOrientation = u_getIntPropertyValue(nChar, UCHAR_VERTICAL_ORIENTATION);
+    return nOrientation == U_VO_UPRIGHT || nOrientation == U_VO_TRANSFORMED_UPRIGHT;
+}
+
+/** True when the first strong character of a run is a right to left one.  A
+    run of neutral characters (digits, punctuation) keeps the direction of the
+    paragraph, the same rule the Unicode bidi algorithm uses for a single run. */
+bool isRtlText(const OUString& rText)
+{
+    for (sal_Int32 i = 0; i < rText.getLength();)
+    {
+        const sal_UCS4 nChar = rText.iterateCodePoints(&i);
+        switch (u_charDirection(nChar))
+        {
+            case U_LEFT_TO_RIGHT:
+            case U_LEFT_TO_RIGHT_EMBEDDING:
+            case U_LEFT_TO_RIGHT_OVERRIDE:
+                return false;
+            case U_RIGHT_TO_LEFT:
+            case U_RIGHT_TO_LEFT_ARABIC:
+            case U_RIGHT_TO_LEFT_EMBEDDING:
+            case U_RIGHT_TO_LEFT_OVERRIDE:
+                return true;
+            default:
+                break;
+        }
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // Text decorations (underline, overline, strikeout, emphasis, shadow, relief)
 
@@ -1131,6 +1194,9 @@ struct MapperState
     /// Background fill of the text (TEXTFILLCOLOR); transparent means none.
     ::Color textFillColor = COL_TRANSPARENT;
     vcl::Font font;
+    /// Layout mode of the recording (MetaLayoutModeAction), which tells an
+    /// RTL run from a left to right one.
+    vcl::text::ComplexTextLayoutFlags layoutMode = vcl::text::ComplexTextLayoutFlags::Default;
     double alpha = 1.0;
     /// Clip areas in page millimetres; every entry further restricts the area.
     std::vector<basegfx::B2DPolyPolygon> clip;
@@ -1710,6 +1776,16 @@ struct MetaFileMapper::Impl
 
     void addTextObject(const OUString& rText, const basegfx::B2DPoint& rBaseline,
                        const std::vector<double>& rAdvances, const MapperState& rState);
+    /** Text object of a vertical run (tb-rl / tb-lr), written with the OFD
+        vertical form: the run advances along DeltaY, ReadDirection is 90 and
+        CharDirection keeps the upright glyphs upright.  Returns false when the
+        run has nothing to place. */
+    bool addVerticalTextObject(const OUString& rText,
+                               const std::vector<OUString>& rCharacters,
+                               const std::vector<double>& rAdvances,
+                               const basegfx::B2DPoint& rBaseline, double nAscent, double nDescent,
+                               double nSize, double nCharScale, const ::Color& rTextColor,
+                               const vcl::Font& rFont, const MapperState& rState);
     void addGlyphOutlines(const OUString& rText, const basegfx::B2DPoint& rBaseline,
                           const MapperState& rState);
     /** Filled glyph outlines of a run of private use symbol characters (the
@@ -2080,6 +2156,111 @@ void MetaFileMapper::Impl::addTextLineAction(const Point& rStart, double nWidth,
                  rotationMatrix(nOrientation), toMM(rStart, rState.mapMode), rState, false);
 }
 
+bool MetaFileMapper::Impl::addVerticalTextObject(
+    const OUString& rText, const std::vector<OUString>& rCharacters,
+    const std::vector<double>& rAdvances, const basegfx::B2DPoint& rBaseline, double nAscent,
+    double nDescent, double nSize, double nCharScale, const ::Color& rTextColor,
+    const vcl::Font& rFont, const MapperState& rState)
+{
+    if (rText.isEmpty() || rCharacters.empty() || rCharacters.size() != rAdvances.size())
+        return false;
+
+    // The recorded point is the origin of the column and the run advances
+    // downwards along it; the OFD form keeps that axis (ReadDirection 90 with one
+    // DeltaY per character) and turns the glyphs with CharDirection.  Rotated
+    // glyphs sit with their baseline on the axis, upright glyphs are centred in
+    // their character cell, which VCL shifts towards the ascent side of the axis
+    // (the vertical origin of the glyph).  Both stay inside the box
+    // [axis - descent, axis + ascent].
+    const double nPad = std::max(0.25, std::max(nSize, 1.0) * 0.05);
+    const double nAcross = nAscent + nDescent + 2.0 * nPad;
+    const double nAxis = nPad + nDescent;
+    const double nCentre = (nAscent - nDescent) / 2.0;
+    const int nRotatedDirection = ofdAngle(rFont.GetOrientation());
+    const int nUprightDirection = ofdAngle(rFont.GetOrientation() + 900_deg10);
+
+    size_t nIndex = 0;
+    double nCumulative = 0.0;
+    while (nIndex < rCharacters.size())
+    {
+        sal_Int32 nPosition = 0;
+        const bool bUpright
+            = isUprightVerticalGlyph(rCharacters[nIndex].iterateCodePoints(&nPosition));
+        const int nCharDirection = bUpright ? nUprightDirection : nRotatedDirection;
+        const double nCell = rAdvances[nIndex];
+        size_t nEnd = nIndex + 1;
+        double nLength = nCell;
+        while (nEnd < rCharacters.size())
+        {
+            sal_Int32 nNext = 0;
+            const bool bNextUpright
+                = isUprightVerticalGlyph(rCharacters[nEnd].iterateCodePoints(&nNext));
+            if ((bNextUpright ? nUprightDirection : nRotatedDirection) != nCharDirection)
+                break;
+            // Upright glyphs are centred in their cell, so a group can only
+            // share one across position while the cells are about the same size;
+            // everything else carries its own DeltaY entry.
+            if (bUpright && std::abs(rAdvances[nEnd] - nCell) > 0.02)
+                break;
+            nLength += rAdvances[nEnd];
+            ++nEnd;
+        }
+
+        TextObject aObject;
+        aObject.placement.x = rBaseline.getX() - nAxis;
+        aObject.placement.y = rBaseline.getY() + nCumulative - nPad;
+        aObject.placement.width = nAcross;
+        aObject.placement.height = std::max(nLength, 0.1) + 2.0 * nPad;
+        // A dry run only collects the ranges; the remaining groups of the run
+        // still have to be visited, so this is not a reason to stop.
+        if (collectOnly(basegfx::B2DRange(aObject.placement.x, aObject.placement.y,
+                                          aObject.placement.x + aObject.placement.width,
+                                          aObject.placement.y + aObject.placement.height)))
+        {
+            nCumulative += nLength;
+            nIndex = nEnd;
+            continue;
+        }
+
+        TextCode aCode;
+        if (bUpright)
+        {
+            aCode.x = nAxis + nCentre - nCell / 2.0;
+            aCode.y = nPad + nCentre + nCell / 2.0;
+        }
+        else
+        {
+            aCode.x = nAxis;
+            aCode.y = nPad;
+        }
+        for (size_t i = nIndex; i < nEnd; ++i)
+        {
+            aCode.text += rCharacters[i];
+            aCode.verticalAdvances.push_back(rAdvances[i]);
+        }
+
+        aObject.run.readDirection = 90;
+        aObject.run.charDirection = nCharDirection;
+        aObject.run.familyName = familyNameOf(rFont, rText);
+        aObject.run.size = nSize;
+        aObject.run.charScale = nCharScale;
+        aObject.run.bold = rFont.GetWeight() >= WEIGHT_BOLD;
+        aObject.run.italic = rFont.GetItalic() != ITALIC_NONE;
+        aObject.run.codes.push_back(std::move(aCode));
+        aObject.fill = toColor(rTextColor);
+        if (!aObject.fill.visible)
+            aObject.fill = toColor(COL_BLACK);
+        aObject.alpha = rState.alpha;
+        aObject.clips = localClips(rState, aObject.placement);
+        package.addText(aObject);
+        ++mapped;
+
+        nCumulative += nLength;
+        nIndex = nEnd;
+    }
+    return true;
+}
+
 void MetaFileMapper::Impl::addTextObject(const OUString& rText,
                                          const basegfx::B2DPoint& rBaseline,
                                          const std::vector<double>& rAdvances,
@@ -2244,6 +2425,13 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
         // The run is a private use symbol glyph (Writer/Impress bullet,
         // Wingdings text) and is now a filled path; see isSymbolGlyphRun().
     }
+    else if (isVerticalRun(rFont)
+             && addVerticalTextObject(aText, aCharacters, aCharacterAdvances, rBaseline, nAscent,
+                                     nDescent, nSize, nCharScale, aTextColor, rFont, rState))
+    {
+        // A vertical run keeps its own column layout; see
+        // addVerticalTextObject().
+    }
     else
     {
         const double nPad = std::max(0.25, std::max(nSize, 1.0) * 0.05);
@@ -2292,17 +2480,48 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
                                aRotation.get(1, 1), 0.0, 0.0 };
         }
 
+        // A run of RTL text is recorded in logical order with cumulative, left
+        // to right DX positions, while VCL paints it from the right edge
+        // leftwards: the recorded point of an RTL run is its right edge.  OFD
+        // has ReadDirection for exactly that, the run starts at the recorded
+        // point and advances against the local x axis.  Every character gets its
+        // own TextCode, because the advance that OFD applies after a character
+        // is the width of the *next* one in visual order.
+        const bool bRtl = std::abs(nOrientation) < 1e-9
+                          && (rState.layoutMode & vcl::text::ComplexTextLayoutFlags::BiDiRtl)
+                                 != vcl::text::ComplexTextLayoutFlags::Default
+                          && isRtlText(aText);
+        if (bRtl)
+            aPlacement.x -= nTextWidth;
+
         TextObject aObject;
         aObject.placement = aPlacement;
         if (collectOnly(basegfx::B2DRange(aPlacement.x, aPlacement.y, aPlacement.x + aPlacement.width,
                                           aPlacement.y + aPlacement.height)))
             return;
-        TextCode aCode;
-        aCode.text = aText;
-        aCode.x = aShiftedBaseline.getX();
-        aCode.y = aShiftedBaseline.getY();
-        aCode.advances = aCharacterAdvances;
-        aObject.run.codes.push_back(std::move(aCode));
+        if (bRtl)
+        {
+            aObject.run.readDirection = 180;
+            double nCumulative = 0.0;
+            for (size_t i = 0; i < aCharacters.size(); ++i)
+            {
+                nCumulative += aCharacterAdvances[i];
+                TextCode aCode;
+                aCode.text = aCharacters[i];
+                aCode.x = aShiftedBaseline.getX() + nTextWidth - nCumulative;
+                aCode.y = aShiftedBaseline.getY();
+                aObject.run.codes.push_back(std::move(aCode));
+            }
+        }
+        else
+        {
+            TextCode aCode;
+            aCode.text = aText;
+            aCode.x = aShiftedBaseline.getX();
+            aCode.y = aShiftedBaseline.getY();
+            aCode.advances = aCharacterAdvances;
+            aObject.run.codes.push_back(std::move(aCode));
+        }
         aObject.run.familyName = familyNameOf(rFont, aText);
         aObject.run.size = nSize;
         aObject.run.charScale = nCharScale;
@@ -2388,9 +2607,16 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
                 stateStack.pop_back();
             }
             return;
+        case MetaActionType::LAYOUTMODE:
+        {
+            // The layout mode decides whether a run of RTL text is laid out
+            // right to left; everything else about it is a device hint.
+            const auto& rLayout = static_cast<const MetaLayoutModeAction&>(rAction);
+            rState.layoutMode = rLayout.GetLayoutMode();
+            return;
+        }
         case MetaActionType::COMMENT:
         case MetaActionType::TEXTALIGN:
-        case MetaActionType::LAYOUTMODE:
         case MetaActionType::TEXTLANGUAGE:
         case MetaActionType::REFPOINT:
         case MetaActionType::PIXEL:

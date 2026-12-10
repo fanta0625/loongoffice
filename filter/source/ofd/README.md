@@ -118,7 +118,7 @@ Calc 的原生打印语义因此原样保留（与 PDF 导出走同一条路径�
 
 | 绘制操作（VCL metafile） | OFD 元素 | 说明 |
 |---|---|---|
-| `TEXTARRAY` / `TEXT` / `STRETCHTEXT` | `TextObject` | `Size` 为字体高度（mm），`DeltaX` 写逐字宽度（由记录的 dx 数组得到，缺少时用同字体度量），`HScale` 写记录字体的字符缩放，`Weight`/`Italic`、`FillColor`/`StrokeColor`；字体族名见「字体与符号」 |
+| `TEXTARRAY` / `TEXT` / `STRETCHTEXT` | `TextObject` | `Size` 为字体高度（mm），`DeltaX` 写逐字宽度（由记录的 dx 数组得到，缺少时用同字体度量），`HScale` 写记录字体的字符缩放，`Weight`/`Italic`、`FillColor`/`StrokeColor`；竖排 run 改写成 `ReadDirection`/`CharDirection`/`DeltaY`，RTL run 写 `ReadDirection="180"`，见「竖排与从右到左文本」；字体族名见「字体与符号」 |
 | 符号字体的私用区文字（OpenSymbol/Symbol/Wingdings 的 U+F000..U+F0FF） | 有字形时 `PathObject`（填充字形轮廓），否则仍是 `TextObject` | 见「字体与符号」 |
 | 字体为轮廓（`Font::IsOutline`，Draw 的「空心字」） | `PathObject` | 用 `OutputDevice::GetTextOutlines()` 取字形轮廓，只描边不填充，字腔保留为轮廓内环；VCL 对空心字同样画装饰线与着重号（`ImplDrawTextDirect()`），所以装饰照常输出 |
 | 字体装饰：下划线 / 删除线 / 上划线（`Font::GetUnderline`、`GetStrikeout`、`GetOverline`） | `PathObject` | 见「文本装饰」一节。实线/双线/粗线写直线，点线/虚线/长虚线/点划线写 `DashPattern`，波浪线写三角波折线；线宽、偏移、颜色均来自字体度量和 `TEXTLINECOLOR`/`OVERLINECOLOR` |
@@ -137,13 +137,44 @@ Calc 的原生打印语义因此原样保留（与 PDF 导出走同一条路径�
 | `GRADIENT` / `GRADIENTEX` / `HATCH` / `MASK*` / `EPS` / `ARC` / `PIE` / `CHORD` | 局部栅格化 `ImageObject` | 只把**动作自身的几何范围**（`GRADIENT` 用 `GetRect()`，`GRADIENTEX`/`HATCH` 用 `GetPolyPolygon()` 的包围盒，`MASK*` 用目标点/尺寸或目标矩形/源矩形，`EPS` 用点位尺寸）与当前裁剪求交的结果在 300 dpi（上限 2048×2048 像素）栅格化，原样执行记录的动作，不影响页面其余部分。裁剪只限制范围，不作为填充形状。重放时图像的页面原点同时使用记录 map mode 的单位、缩放和 origin（例如 Calc 图表以图表左上角为 origin 记录内部坐标），否则重放的内容会整体偏移到图表外 |
 | `LINECOLOR` / `FILLCOLOR` | 状态 | `OutputDevice::SetLineColor()` / `SetFillColor()` 不带颜色时记录的是黑色占位值，必须看动作的 `IsSetting()`：非设置态表示“无线条/无填充”，否则 Writer 的页面背景会被写成整页黑矩形 |
 | `TEXTLINECOLOR` / `OVERLINECOLOR` / `TEXTCOLOR` / `TEXTFILLCOLOR` / `FONT` | 状态 | 文本颜色、装饰线颜色、文字背景色和字体属性都是后续文字动作的状态；`FONT` 会像 `OutputDevice::SetFont()` 一样整体替换字体（含文字背景的填充色） |
-| `COMMENT` / `TEXTALIGN` / `LAYOUTMODE` / `TEXTLANGUAGE` / `REFPOINT` / `PIXEL` / `POINT` | 忽略 | 无 OFD 对应或仅为设备状态 |
+| `COMMENT` / `TEXTALIGN` / `TEXTLANGUAGE` / `REFPOINT` / `PIXEL` / `POINT` | 忽略 | 无 OFD 对应或仅为设备状态 |
+| `LAYOUTMODE` | 状态 | `BiDiRtl` 位说明该 run 是 RTL 段落的一部分，见「竖排与从右到左文本」；其余位仍被忽略 |
 
 字体高度和 dx 数组都是录制时的 map mode 逻辑单位（Writer 为 twip，Draw/Calc/Impress 通常为 1/100 mm），映射时统一换算为毫米。VCL 的 dx 数组是字符的**累积位置**，不是逐字宽度，`DeltaX` 必须写相邻位置之差；最后一个字符的宽度由最后一个位置减前一个位置得到。
 
 HarfBuzz 会把 `fi`、`ffi` 等连字排版成一个字形，VCL 因此只在连字簇的第一个字符上给出整簇宽度，后续字符的 advance 为 0。OFD 阅读器按 `TextCode` 的 `DeltaX` 逐字符定位，0 会让字符重叠或消失，所以映射器把连字簇的宽度按单字符测量的比例分摊到簇内各字符，整段文字的总宽度保持不变。组合标记、零宽空格/连接符、双向控制符等真正的零宽字符（Unicode 类别 `Mn`/`Me`/`Cf`/`Cc`）保留 0 advance；代理对在分摊前已合并为一个字符。含负 advance 的 RTL run 不做分摊，保持 VCL 记录的原始顺序。
 
 字符缩放（Writer 的「字符缩放」「缩小字体填充」、EditEngine 的比例宽度）也是字体状态：VCL 把请求的平均字宽写进字号宽度（`Font::GetAverageFontWidth()` 就是 `Font::GetFontSize().Width()`），Writer 的 `SwFntObj::CreatePrtFont()` 和 `ImpEditEngine::SeekAndSetFonte()` 在记录字体时写入缩放后的字宽。非 Windows 平台上字宽就是水平字号，VCL 按 `字宽 / 字高` 拉伸字形（`LogicalFontInstance::GetScale()`，`m_nAveWidthFactor` 为 1），drawinglayer 的 `getVclFontFromFontAttribute()` 也把同一比值叫 `FontScaleX`；映射器因此用毫米字号的 `字宽 / 字高` 作为 `TextObject` 的 `HScale`。字号的两个分量都经过 map mode 换算，所以各向异性 map mode 的 `ScaleX / ScaleY` 也一并包含在内。Windows 的字宽以字体的平均字符宽度为单位，那里按同字体在平均字宽为 0 时的度量取自然字宽再求比值（与 PDF 导出同一算法）。`HScale` 只作用于字形轮廓：`DeltaX` 已经是缩放后字体的逐字宽度，不能再乘一次；`Size` 仍是垂直字号。比例与 1 的差小于 1e-4 时视为普通文本，不写 `HScale`。实测 Writer/Impress 的 50 % 缩放记录为字宽 247、字高 494，`HScale` 为 0.5，与 PDF 导出的文本矩阵 `0.5 0 0 1` 和 `DeltaX` 总宽度（7.39 mm）一致。
+
+### 竖排与从右到左文本
+
+三个模块记录文本的方式不同，导出因此先看**录制侧**的方向信息，再看文本本身：
+
+| 形态 | VCL 记录 | OFD 输出 |
+|---|---|---|
+| Writer 竖排页面（`style:writing-mode="tb-rl"`） | `FONT` 的 `vertical=1`、`orientation=2700`，`TEXTARRAY` 的累积 dx 沿列方向递增，每列一个 run（列序从右到左） | `ReadDirection="90"`，`DeltaY` 逐字，`CharDirection` 按字形方向（CJK 0、拉丁/数字 90） |
+| Impress 竖排文本框（图形样式 `tb-rl`） | 同上，`orientation=-900`（即 2700），每行一个 `TEXTARRAY` | 同上 |
+| Writer 的「文字旋转 90°/270°」、Draw/Impress 的旋转文本 | `vertical=0`、`orientation=900`/`2700`，`TEXTARRAY` 沿 x 方向 | 保持现有映射：`CTM` 旋转 + `DeltaX`，**不**写成竖排 |
+| RTL 段落里的 run（`LAYOUTMODE` 带 `BiDiRtl`，文本首强字符为 RTL） | `LAYOUTMODE 3`（`BiDiRtl` + `BiDiStrong`），`TEXTARRAY` 按逻辑序、累积 dx 递增，起始点是**行尾**（VCL 从右往左画） | `ReadDirection="180"`，字符保持逻辑序，每字一个带绝对 `X` 的 `TextCode` |
+| RTL 段落里的拉丁 run | `LAYOUTMODE 2`（只有 `BiDiStrong`） | 普通横排输出，不写 `ReadDirection` |
+| Calc 竖排（堆叠）单元格 | **只有逐字形 `TEXTARRAY`**（每字一个动作，字体 `vertical=0`、`orientation=0`），布局信息已在录制时丢失 | 每个动作照旧导出为一个 `TextObject`，位置来自记录的点，字形保持直立（与 PDF 一致）；不推断竖排 |
+| Calc 旋转单元格（`style:rotation-angle`） | `FONT` 的 `orientation=900`/`2700`，单个 `TEXT` 动作 | 与 Writer 旋转文本相同：`CTM` 旋转 + `DeltaX` |
+
+竖排 run 的细节（`addVerticalTextObject()`）：
+
+- 只有 `Font::IsVertical()` **且** 字体方向是 90° 的整数倍时才算竖排：录制侧的竖排一定带这个方向（`SwitchHorizontalToVertical()` 把文本空间的 +x 映射到页面 +y），没有方向的 `IsVertical()` 字体不是竖排录制。
+- 沿列方向：`ReadDirection="90"`，`DeltaY` 写每字的列内 advance（与 dx 数组一致，正值）。
+- 字形方向：`CharDirection` 是**每个 `TextObject`** 的属性，所以一个 run 按字形方向拆成若干对象。Unicode 竖排方向为 `U`/`Tu` 的字符（CJK、假名、全角标点等）保持直立，`CharDirection` 为 0；其余字符（拉丁字母、数字、`Tr` 类）按字体方向旋转，`CharDirection` 为 90（VCL 在 `GenericSalLayout` 里对 TTB 子 run 把方向加 90°，所以 `orientation` 2700 的字形在页面上是直立的，拉丁字母则骑在列轴上）。
+- 列轴与盒：记录的点是 run 的原点。旋转字形以该点为基线，直立字形以该点为中心并偏向升部一侧（VCL 的竖排原点，实测偏移为 `(升部-降部)/2`）；`Boundary` 因此跨列为 `[轴-降部, 轴+升部]`、沿列为 run 长度，`CTM` 不写。
+
+RTL run 的细节：
+
+- 判定：`LAYOUTMODE` 的 `BiDiRtl` 位 + 文本的第一个强字符是 RTL（`u_charDirection()`）。只看布局标志会把 RTL 段落里的拉丁 run 也反转。
+- 位置：RTL run 记录的点是它的**右端**，`ReadDirection="180"` 让 run 向左展开；`Boundary` 相应整体左移一个 run 宽度。
+- 每个字符一个 `TextCode`：VCL 的 dx 是逻辑序的累积宽度，字符 i 的墨迹起点是 `行尾 - 累积(i)`，而 OFD 的 `DeltaX` 是“画完本字后前进的宽度”，两者错开一个字宽，无法用一个 `DeltaX` 数组表达。逐字写绝对 `X` 后，阅读器（以及 ofd-engine）得到的位置与 VCL 一致，文本顺序仍然是逻辑序，**不会二次反转**。
+- `DeltaX`/`DeltaY` 不出负值。
+
+检查入口：`validation/run-ofd-vertical.sh`（`make-vertical-samples.py` 生成 Writer/Impress/Calc 竖排与 RTL 样张，`check-ofd-vertical.py` 检查 `ReadDirection`/`CharDirection`/`DeltaY`/字符顺序，再与原生 PDF 逐页渲染比对）。
 
 ### 字体与符号
 
@@ -264,7 +295,7 @@ Doc_0/Res/image_N.png
   - 虚线/点线的几何按 VCL `ImplDrawStraightTextLine()` 的常量换算：点线为“线厚实、线厚空”，虚线 1 mm / 0.5 mm，长虚线 2 mm / 1 mm，点划线、双点划线按同一段序；线厚本身来自字体度量（HarfBuzz 的 OpenType underline 度量或 `ImplInitTextLineSize()` 的回退公式）。
   - 空心字（`IsOutline`）的 run 以前只有字形轮廓；VCL 在 `ImplDrawTextDirect()` 里对空心字同样调用 `ImplDrawTextLines()` 与 `ImplDrawEmphasisMarks()`，所以现在轮廓路径之外也会输出装饰线与着重号，阴影/浮雕的偏移副本则再画一次轮廓（不是填充）。
   - 旋转的 run（Writer 的 `style:text-rotation-angle`、Draw/Impress 的旋转文字）用 `Boundary` + `CTM` 定位：本地盒先按旋转后的包围盒平移，平移量再从页面坐标反旋回本地坐标，因此本地几何仍在 `[0,width]×[0,height]` 内，装饰（页面坐标）与文字（CTM 坐标）落在同一个区域（`DecorationTest::testRotatedTextPlacement`）。
-  - 竖排日文（`Font::IsVertical()` + 日文）的下划线按 VCL 的 `Font::IsUnderlineAbove()` 用“上方”度量画在基线以上；其他竖排 run 仍按横向 advance 映射（见 C10），装饰沿用同一模型，CJK 竖排的“上划线在右侧”语义没有单独实现。
+  - 竖排日文（`Font::IsVertical()` + 日文）的下划线按 VCL 的 `Font::IsUnderlineAbove()` 用“上方”度量画在基线以上；竖排 run 的文字改用 `ReadDirection`/`DeltaY` 后，装饰几何仍按记录的字体方向绕基线旋转（列的方向），CJK 竖排的“上划线在右侧”语义没有单独实现。
   - 文字背景（`TEXTFILLCOLOR`）只在显式设置了文字填充色时生成：`SetTextFillColor()` 的颜色动作，或记录字体自带的填充色（Calc/Impress 的字符背景是 EditEngine 的 `EE_CHAR_BKGCOLOR`，落在 `vcl::Font::GetFillColor()` 上，VCL 的 `ImplDrawTextBackground()` 只画不录，所以由 `FONT` 状态补出）。Writer 的字符高亮/底纹走自己的 `DrawRect`，不会重复。
 - 图片：
   - 旋转图片在记录侧已经是旋转后的位图（VCL 的 `DrawTransformedBitmapEx()` 在写 metafile 时把像素转好），所以 OFD 里是一张轴对齐的 PNG。90/180/270 度的像素无损；任意角度按源像素分辨率旋转，四周是透明像素，放大到 96 dpi 以上渲染时比原生 PDF（原始图片 + 旋转矩阵）略模糊，这是 VCL 记录的精度上限，不是映射引入的。
@@ -274,6 +305,12 @@ Doc_0/Res/image_N.png
 - 填充规则按非零环绕输出（OFD 默认），显式的 even-odd 空心形状可能表现为实心。
 - 链接、批注、表单域、动画不导出（仅静态页面内容）。
 - `TextCode` 的 `DeltaX` 逐字符写出，连字/字距调整（kashida）不单独表达。
+- 竖排/RTL：
+  - 竖排 run 按字形方向拆成多个 `TextObject`（直立的 CJK 一段、旋转的拉丁/数字一段），因为 `CharDirection` 是对象级属性；因此一个竖排 run 在阅读端是 1–2 个对象。`Tu`/`Tr` 字符（带竖排替换字形的标点）按 Unicode 竖排方向属性判定，没有查询字体的 `vert`/`vrt2` 覆盖：字体缺少竖排替换字形时方向仍与 VCL 一致（VCL 那时也退回横排字形）。
+  - 直到 90°/270° 的字体方向才按竖排处理；`Font::IsVertical()` 但没有方向（不是录制侧的竖排）仍按横排导出。
+  - RTL run 每个字符一个 `TextCode`（绝对 `X`），XML 因此比单个 `TextCode` 长；阅读器若忽略 `ReadDirection`，看到的仍是正确的视觉顺序（字符已按逻辑序给出且位置逐字给出）。
+  - Calc 的竖排（堆叠）单元格在录制时**没有任何方向信息**：每个字符是一个独立的 `TEXTARRAY` 动作，字体 `vertical=0`、`orientation=0`。导出因此保留记录的逐字位置（每字一个 `TextObject`），视觉上与 PDF 一致，但 OFD 里不是竖排文本对象，文本提取是按字符的。
+  - 阿拉伯文等连写文字的字形连接由阅读端完成：`ofd-engine` 目前逐字符取字形，因此 RTL 样张渲染为孤立字形（顺序与位置正确）。这是阅读端限制，导出侧的字符顺序与位置与 PDF 一致。
 
 ## 测试与验证入口
 
@@ -282,9 +319,19 @@ Doc_0/Res/image_N.png
 #   TextMappingTest         Writer twip 字号与 advance、连字簇、组合标记、
 #                           字符缩放 HScale（50 % 与 100 %）、普通文本不写 HScale、
 #                           无族名字体的回退（拉丁 / CJK）、正常族名不被替换且不重复登记、
-#                           符号字体私用区 run 只有一种表示（文本或轮廓）、普通字体的私用区文字不转轮廓
+#                           符号字体私用区 run 只有一种表示（文本或轮廓）、普通字体的私用区文字不转轮廓、
+#                           竖排 run 的 ReadDirection/DeltaY/CharDirection（CJK 直立、拉丁旋转、混排拆对象）、
+#                           旋转文本仍用 CTM、RTL run 的 ReadDirection=180 与逻辑序及非负 advance、
+#                           RTL 段落里的拉丁 run 不变、普通横排不写方向属性
 #   OfdPackageTest          ...、无名/空名字体写成通用族、只登记一次
 make CppunitTest_filter_ofd
+
+# 竖排与 RTL 端到端：Writer 竖排页 / Impress 竖排文本框 / Calc 堆叠与旋转单元格 / RTL 段落
+# 样张（validation/make-vertical-samples.py）→ OFD + 原生 PDF，检查 ReadDirection/CharDirection/DeltaY
+# 与 RTL 的字符顺序与位置（validation/check-ofd-vertical.py），并在 96 dpi 下用 ofd-engine 与 poppler
+# 逐页比较
+#   PROGRAM=<build tree>/instdir/program OFD_ENGINE=<ofd-engine build> \
+#       validation/run-ofd-vertical.sh /tmp/vert-accept
 
 # 字体与符号项目符号端到端：Writer/Impress 样张（validation/make-symbol-samples.py）
 # → OFD + 原生 PDF，检查 PublicRes 无空 FontName、普通族名未被替换、符号 run 的表示方式、

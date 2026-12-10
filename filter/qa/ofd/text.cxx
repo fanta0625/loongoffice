@@ -33,6 +33,7 @@
 #include <cctype>
 #include <cmath>
 #include <span>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -93,6 +94,72 @@ struct Run
     vcl::Font font;
     OUString text;
 };
+
+/// All objects of one kind of a page, as their complete XML elements.
+std::vector<std::string> objectsOfKind(const std::string& rContent, std::string_view rKind)
+{
+    std::vector<std::string> aObjects;
+    const std::string aOpen = "<ofd:" + std::string(rKind) + " ";
+    const std::string aClose = "</ofd:" + std::string(rKind) + ">";
+    size_t nPosition = 0;
+    while ((nPosition = rContent.find(aOpen, nPosition)) != std::string::npos)
+    {
+        const size_t nEnd = rContent.find(aClose, nPosition);
+        if (nEnd == std::string::npos)
+            break;
+        aObjects.push_back(rContent.substr(nPosition, nEnd + aClose.size() - nPosition));
+        nPosition = nEnd + aClose.size();
+    }
+    return aObjects;
+}
+
+/// Value of an attribute of an XML element, e.g. ReadDirection of a TextObject.
+std::string attribute(const std::string& rElement, std::string_view rName)
+{
+    const std::string aPattern = std::string(rName) + "=\"";
+    const size_t nPosition = rElement.find(aPattern);
+    if (nPosition == std::string::npos)
+        return {};
+    const size_t nStart = nPosition + aPattern.size();
+    const size_t nEnd = rElement.find('"', nStart);
+    if (nEnd == std::string::npos)
+        return {};
+    return rElement.substr(nStart, nEnd - nStart);
+}
+
+/// Numbers of a space separated attribute value, e.g. Boundary or DeltaY.
+std::vector<double> numbersIn(const std::string& rValues)
+{
+    std::vector<double> aValues;
+    std::istringstream aStream(rValues);
+    std::string aToken;
+    while (aStream >> aToken)
+        aValues.push_back(std::stod(aToken));
+    return aValues;
+}
+
+/** One text run recorded with the direction of the layout, the way Writer and
+    Impress record vertical text (vertical font plus a quarter turn) and the way
+    an RTL paragraph records its runs (layout mode BiDiRtl). */
+GDIMetaFile directedTextPage(const vcl::Font& rFont, const OUString& rText,
+                             const std::vector<double>& rDXArray, bool bRtl)
+{
+    ScopedVclPtrInstance<VirtualDevice> aDevice;
+    aDevice->SetOutputSizePixel(Size(1200, 1200));
+
+    GDIMetaFile aPage;
+    aPage.Record(aDevice.get());
+    aDevice->Push();
+    aDevice->SetMapMode(MapMode(MapUnit::MapTwip));
+    aDevice->SetFont(rFont);
+    if (bRtl)
+        aDevice->SetLayoutMode(vcl::text::ComplexTextLayoutFlags::BiDiRtl);
+    const std::span<const sal_Bool> aKashida;
+    aDevice->DrawTextArray(Point(1000, 1000), rText, rDXArray, aKashida, 0, rText.getLength());
+    aDevice->Pop();
+    aPage.Stop();
+    return aPage;
+}
 
 /// Records one page with the given runs, one line per run, in 1/100 mm.
 GDIMetaFile textRunsPage(const std::vector<Run>& rRuns)
@@ -241,6 +308,12 @@ public:
     void testFamilyNamesUnchanged();
     void testSymbolRunHasOneRepresentation();
     void testPrivateUseTextOfNormalFontStaysText();
+    void testVerticalRunUsesReadDirection();
+    void testVerticalRunKeepsLatinGlyphsRotated();
+    void testRotatedHorizontalRunKeepsItsCtm();
+    void testRtlRunUsesReadDirection();
+    void testLatinRunOfRtlParagraphStaysHorizontal();
+    void testHorizontalRunHasNoDirectionAttributes();
 
     CPPUNIT_TEST_SUITE(TextMappingTest);
     CPPUNIT_TEST(testWriterTwipFontSizeAndAdvances);
@@ -254,6 +327,12 @@ public:
     CPPUNIT_TEST(testFamilyNamesUnchanged);
     CPPUNIT_TEST(testSymbolRunHasOneRepresentation);
     CPPUNIT_TEST(testPrivateUseTextOfNormalFontStaysText);
+    CPPUNIT_TEST(testVerticalRunUsesReadDirection);
+    CPPUNIT_TEST(testVerticalRunKeepsLatinGlyphsRotated);
+    CPPUNIT_TEST(testRotatedHorizontalRunKeepsItsCtm);
+    CPPUNIT_TEST(testRtlRunUsesReadDirection);
+    CPPUNIT_TEST(testLatinRunOfRtlParagraphStaysHorizontal);
+    CPPUNIT_TEST(testHorizontalRunHasNoDirectionAttributes);
     CPPUNIT_TEST_SUITE_END();
 };
 
@@ -484,6 +563,164 @@ void TextMappingTest::testPrivateUseTextOfNormalFontStaysText()
     CPPUNIT_ASSERT_EQUAL(sal_Int32(0), countOccurrences(aPage, "<ofd:PathObject"));
     CPPUNIT_ASSERT(exportPublicRes(aPackage).find("FontName=\"Liberation Serif\"")
                    != std::string::npos);
+}
+
+void TextMappingTest::testVerticalRunUsesReadDirection()
+{
+    // A vertical page of Writer and a vertical text box of Impress record the run
+    // with a vertical font and a quarter turn: the advance runs down the column.
+    // OFD has the same form (ReadDirection plus DeltaY), which keeps CJK glyphs
+    // upright instead of turning the whole run.
+    vcl::Font aFont(u"Noto Sans CJK SC"_ustr, Size(0, 280)); // 14 pt in twips
+    aFont.SetVertical(true);
+    aFont.SetOrientation(2700_deg10);
+    const std::string aContent = exportPage(directedTextPage(
+        aFont, u"\u4e2d\u6587\u6d4b\u8bd5"_ustr, { 280, 560, 840, 1120 }, false));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<std::string> aTexts = objectsOfKind(aContent, "TextObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aTexts.size());
+    const std::string& rObject = aTexts.front();
+    CPPUNIT_ASSERT_EQUAL(std::string("90"), attribute(rObject, "ReadDirection"));
+    // Upright CJK glyphs are not turned: no CharDirection, and the run is not a
+    // rotated horizontal one either (no CTM).
+    CPPUNIT_ASSERT(attribute(rObject, "CharDirection").empty());
+    CPPUNIT_ASSERT(attribute(rObject, "CTM").empty());
+    CPPUNIT_ASSERT(aContent.find("DeltaX=") == std::string::npos);
+
+    // One advance per character along the column (280 twips = 4.9389 mm).
+    const std::vector<std::string> aCodes = objectsOfKind(aContent, "TextCode");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aCodes.size());
+    const std::vector<double> aAdvances = numbersIn(attribute(aCodes.front(), "DeltaY"));
+    CPPUNIT_ASSERT_EQUAL(size_t(4), aAdvances.size());
+    for (const double nAdvance : aAdvances)
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(4.9389, nAdvance, 0.005);
+
+    // The object is axis aligned: one line wide and as long as the run.
+    const std::vector<double> aBox = numbersIn(attribute(rObject, "Boundary"));
+    CPPUNIT_ASSERT_EQUAL(size_t(4), aBox.size());
+    // The run plus the padding of the object on both ends.
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(4.0 * 4.9389 + 0.5, aBox[3], 0.05);
+    CPPUNIT_ASSERT(aBox[2] < aBox[3]);
+}
+
+void TextMappingTest::testVerticalRunKeepsLatinGlyphsRotated()
+{
+    // Latin letters and digits have no upright vertical form: VCL turns them by
+    // the orientation of the font, which OFD expresses as the CharDirection of
+    // the run.
+    vcl::Font aFont(u"Noto Sans CJK SC"_ustr, Size(0, 280));
+    aFont.SetVertical(true);
+    aFont.SetOrientation(2700_deg10);
+    const std::vector<std::string> aObjects
+        = objectsOfKind(exportPage(directedTextPage(aFont, u"AB"_ustr, { 280, 560 }, false)),
+                        "TextObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aObjects.size());
+    CPPUNIT_ASSERT_EQUAL(std::string("90"), attribute(aObjects.front(), "ReadDirection"));
+    CPPUNIT_ASSERT_EQUAL(std::string("90"), attribute(aObjects.front(), "CharDirection"));
+
+    // A mixed run keeps its upright part upright and turns only the letters.
+    const std::vector<std::string> aMixed
+        = objectsOfKind(exportPage(directedTextPage(aFont, u"\u4e2dAB"_ustr, { 280, 560, 840 },
+                                                   false)),
+                        "TextObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aMixed.size());
+    CPPUNIT_ASSERT(attribute(aMixed[0], "CharDirection").empty());
+    CPPUNIT_ASSERT_EQUAL(std::string("90"), attribute(aMixed[1], "CharDirection"));
+    CPPUNIT_ASSERT(aMixed[0].find("\u4e2d") != std::string::npos);
+    CPPUNIT_ASSERT(aMixed[1].find("AB") != std::string::npos);
+}
+
+void TextMappingTest::testRotatedHorizontalRunKeepsItsCtm()
+{
+    // Writer's rotated characters and Draw/Impress rotated text are horizontal
+    // runs with a rotated baseline: they keep the CTM mapping and must not turn
+    // into vertical text.
+    vcl::Font aFont(u"Liberation Serif"_ustr, Size(0, 280));
+    aFont.SetOrientation(900_deg10);
+    const std::string aContent
+        = exportPage(directedTextPage(aFont, u"AB"_ustr, { 280, 560 }, false));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<std::string> aTexts = objectsOfKind(aContent, "TextObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aTexts.size());
+    CPPUNIT_ASSERT(attribute(aTexts.front(), "ReadDirection").empty());
+    CPPUNIT_ASSERT(attribute(aTexts.front(), "CharDirection").empty());
+    CPPUNIT_ASSERT(!attribute(aTexts.front(), "CTM").empty());
+    const std::vector<std::string> aCodes = objectsOfKind(aContent, "TextCode");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aCodes.size());
+    CPPUNIT_ASSERT_EQUAL(size_t(2), numbersIn(attribute(aCodes.front(), "DeltaX")).size());
+    CPPUNIT_ASSERT(aContent.find("DeltaY=") == std::string::npos);
+}
+
+void TextMappingTest::testRtlRunUsesReadDirection()
+{
+    // An RTL paragraph records its runs in logical order with cumulative DX
+    // positions, while VCL paints them from the right edge leftwards.  The export
+    // says so (ReadDirection 180) instead of reversing the characters a second
+    // time, and no advance is negative.
+    vcl::Font aFont(u"Liberation Serif"_ustr, Size(0, 280));
+    const OUString aArabic(u"\u0645\u0631\u062d\u0628\u0627"_ustr);
+    const std::string aContent
+        = exportPage(directedTextPage(aFont, aArabic, { 280, 560, 840, 1120, 1400 }, true));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<std::string> aTexts = objectsOfKind(aContent, "TextObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aTexts.size());
+    CPPUNIT_ASSERT_EQUAL(std::string("180"), attribute(aTexts.front(), "ReadDirection"));
+
+    // The characters stay in logical order and the run grows towards the left.
+    const std::vector<std::string> aCodes = objectsOfKind(aContent, "TextCode");
+    CPPUNIT_ASSERT_EQUAL(size_t(5), aCodes.size());
+    OUString aText;
+    std::vector<double> aX;
+    for (const auto& rCode : aCodes)
+    {
+        const size_t nTagEnd = rCode.find('>');
+        const size_t nEnd = rCode.find("</ofd:TextCode>");
+        CPPUNIT_ASSERT(nTagEnd != std::string::npos && nEnd != std::string::npos);
+        aText += OStringToOUString(rCode.substr(nTagEnd + 1, nEnd - nTagEnd - 1),
+                                   RTL_TEXTENCODING_UTF8);
+        aX.push_back(numbersIn(attribute(rCode, "X")).front());
+    }
+    CPPUNIT_ASSERT_EQUAL(aArabic, aText);
+    for (size_t i = 1; i < aX.size(); ++i)
+        CPPUNIT_ASSERT(aX[i] < aX[i - 1]);
+
+    for (const auto& rCode : aCodes)
+    {
+        for (const double nAdvance : numbersIn(attribute(rCode, "DeltaX")))
+            CPPUNIT_ASSERT(nAdvance >= 0.0);
+        for (const double nAdvance : numbersIn(attribute(rCode, "DeltaY")))
+            CPPUNIT_ASSERT(nAdvance >= 0.0);
+    }
+}
+
+void TextMappingTest::testLatinRunOfRtlParagraphStaysHorizontal()
+{
+    // A Latin run inside an RTL paragraph keeps the direction of its own text:
+    // the layout mode alone must not make it a right to left run.
+    vcl::Font aFont(u"Liberation Serif"_ustr, Size(0, 280));
+    const std::string aContent
+        = exportPage(directedTextPage(aFont, u"Latin"_ustr, { 280, 560, 840, 1120, 1400 }, true));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<std::string> aTexts = objectsOfKind(aContent, "TextObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aTexts.size());
+    CPPUNIT_ASSERT(attribute(aTexts.front(), "ReadDirection").empty());
+}
+
+void TextMappingTest::testHorizontalRunHasNoDirectionAttributes()
+{
+    // An ordinary horizontal run keeps the output it had before the vertical and
+    // RTL support: no ReadDirection, no CharDirection, no DeltaY.
+    const std::string aContent = exportPage(writerPage(true));
+    CPPUNIT_ASSERT(!aContent.empty());
+    const std::vector<std::string> aTexts = objectsOfKind(aContent, "TextObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aTexts.size());
+    CPPUNIT_ASSERT(attribute(aTexts.front(), "ReadDirection").empty());
+    CPPUNIT_ASSERT(attribute(aTexts.front(), "CharDirection").empty());
+    CPPUNIT_ASSERT(aContent.find("DeltaY=") == std::string::npos);
 }
 
 CPPUNIT_TEST_SUITE_REGISTRATION(TextMappingTest);

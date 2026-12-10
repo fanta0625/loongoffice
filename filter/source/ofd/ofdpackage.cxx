@@ -570,6 +570,18 @@ void Package::addText(const TextObject& rObject)
         rOut += formatNumber(rRun.charScale, 4);
         rOut += "\"";
     }
+    if (rRun.readDirection != 0)
+    {
+        rOut += " ReadDirection=\"";
+        rOut += std::to_string(rRun.readDirection);
+        rOut += "\"";
+    }
+    if (rRun.charDirection != 0)
+    {
+        rOut += " CharDirection=\"";
+        rOut += std::to_string(rRun.charDirection);
+        rOut += "\"";
+    }
     if (rRun.bold)
         rOut += " Weight=\"700\"";
     if (rRun.italic)
@@ -609,6 +621,17 @@ void Package::addText(const TextObject& rObject)
                 if (i)
                     rOut += " ";
                 rOut += formatNumber(code.advances[i], 4);
+            }
+            rOut += "\"";
+        }
+        if (!code.verticalAdvances.empty())
+        {
+            rOut += " DeltaY=\"";
+            for (size_t i = 0; i < code.verticalAdvances.size(); ++i)
+            {
+                if (i)
+                    rOut += " ";
+                rOut += formatNumber(code.verticalAdvances[i], 4);
             }
             rOut += "\"";
         }

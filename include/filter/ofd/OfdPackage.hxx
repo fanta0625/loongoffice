@@ -123,13 +123,17 @@ struct Gradient
 };
 
 /** One <ofd:TextCode>.  x/y is the baseline origin of the first character,
-    advances holds one width per character (UTF-16 index of the OFD text). */
+    advances holds one width per character (UTF-16 index of the OFD text) and
+    verticalAdvances the advance along the column of a vertical run. */
 struct TextCode
 {
     OUString text;
     double x = 0.0;
     double y = 0.0;
     std::vector<double> advances;
+    /** DeltaY: one advance per character of a vertical run.  Empty for
+        horizontal text, which keeps the existing DeltaX only output. */
+    std::vector<double> verticalAdvances;
 };
 
 /** Characters of one font.  One object carries one font, so that every run of
@@ -144,6 +148,14 @@ struct TextRun
     double charScale = 1.0;
     /** One or more text codes.  Positions are local millimetres. */
     std::vector<TextCode> codes;
+    /** The direction the run advances in, in degrees (OFD ReadDirection): 0 is
+        horizontal left to right, 90 is vertical top to bottom, 180 is right to
+        left.  Values other than 0 are written as an attribute. */
+    int readDirection = 0;
+    /** Extra rotation of every glyph about its own origin, in degrees (OFD
+        CharDirection).  A vertical run turns its Latin and digit glyphs with it
+        and keeps the upright glyphs (CJK) in a separate object without it. */
+    int charDirection = 0;
 };
 
 struct TextObject
