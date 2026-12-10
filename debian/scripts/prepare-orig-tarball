@@ -108,6 +108,16 @@ export_source helpcontent2 "$LO_HELP_COMMIT"
 export_source translations "$LO_TRANSLATIONS_COMMIT"
 export_source vendor/libreoffice-batch-print "$BATCH_PRINT_COMMIT"
 
+# pypdfium2 is an unpacked wheel rather than a Git checkout, so export the tree
+# with the digest marker that check-vendor-sources verifies. The orig tarball
+# must be self-contained: a source build never downloads the wheel itself.
+if [ ! -f "$root/vendor/pypdfium2/pypdfium2/__init__.py" ]; then
+    echo "ERROR: pypdfium2 wheel is not unpacked at $root/vendor/pypdfium2" >&2
+    exit 1
+fi
+mkdir -p "$stage/vendor"
+cp -a "$root/vendor/pypdfium2" "$stage/vendor/pypdfium2"
+
 tarball_destination="$stage/vendor/libreoffice-tarballs"
 mkdir -p "$tarball_destination"
 find "$root/vendor/libreoffice-tarballs" -maxdepth 1 -type f \

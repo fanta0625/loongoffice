@@ -37,6 +37,29 @@ check_source()
     fi
 }
 
+check_wheel()
+{
+    name=$1
+    path=$2
+    expected=$3
+    shift 3
+
+    for required_file in "$@"; do
+        if [ ! -e "$path/$required_file" ]; then
+            echo "ERROR: $name source is missing $required_file at $path" >&2
+            echo "Run debian/scripts/fetch-vendor-sources to unpack the wheel." >&2
+            exit 1
+        fi
+    done
+
+    actual=$(sed -n '1p' "$path/.wheel-sha256" 2>/dev/null || true)
+    if [ "$actual" != "$expected" ]; then
+        echo "ERROR: $name was unpacked from sha256:$actual; expected $expected" >&2
+        echo "Remove $path and run debian/scripts/fetch-vendor-sources again." >&2
+        exit 1
+    fi
+}
+
 check_gitlink()
 {
     path=$1
@@ -68,6 +91,9 @@ case " $(cat "$root/debian/build-variant") ${DEB_BUILD_PROFILES:-} " in
     *)
         check_source "batch print" \
             "$root/vendor/libreoffice-batch-print" "$BATCH_PRINT_COMMIT" main.py
+        check_wheel "pypdfium2" \
+            "$root/vendor/pypdfium2" "$PYPDFIUM2_WHEEL_SHA256" \
+            pypdfium2/__init__.py pypdfium2_raw/libpdfium.so
         ;;
 esac
 

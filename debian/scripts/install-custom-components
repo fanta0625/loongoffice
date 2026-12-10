@@ -24,6 +24,7 @@ case " $(cat "$root/debian/build-variant") ${DEB_BUILD_PROFILES:-} " in
 esac
 
 batch_source=${2:?missing batch print source}
+pypdfium_source=${3:?missing pypdfium2 source}
 if [ ! -f "$batch_source/main.py" ] || \
    [ ! -f "$batch_source/plugin-oxt/description.xml" ]; then
     echo "ERROR: batch print source is incomplete: $batch_source" >&2
@@ -47,6 +48,20 @@ cp -a \
     "$batch_source/ui" \
     "$batch_source/utils" \
     "$batch_app/"
+find "$batch_app" -type d -name __pycache__ -prune -exec rm -rf '{}' +
+find "$batch_app" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
+
+# The rasterizer does "import pypdfium2" and no distribution provides a loong64
+# python3-pypdfium2 package, so the wheel is vendored next to the application.
+# debian/loongoffice-batch-print puts $batch_app first on PYTHONPATH, so this
+# copy wins over anything installed system wide.
+for module in pypdfium2 pypdfium2_raw pypdfium2_cfg; do
+    if [ ! -d "$pypdfium_source/$module" ]; then
+        echo "ERROR: pypdfium2 source is incomplete: $pypdfium_source" >&2
+        exit 1
+    fi
+    cp -a "$pypdfium_source/$module" "$batch_app/"
+done
 find "$batch_app" -type d -name __pycache__ -prune -exec rm -rf '{}' +
 find "$batch_app" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
 

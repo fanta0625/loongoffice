@@ -36,6 +36,16 @@ Files: vendor/libreoffice-batch-print/*
 Copyright: Copyright (c) LoongOffice extension contributors.
 License: MPL-2.0
 
+Files: vendor/pypdfium2/*
+Copyright: Copyright (c) pypdfium2-team contributors.
+License: Apache-2.0 or BSD-3-Clause
+ pypdfium2 is distributed under Apache-2.0 OR BSD-3-Clause; the bundled
+ PDFium library is covered by its own BSD-3-Clause license.
+ .
+ On Debian systems the full texts can be found in
+ /usr/share/common-licenses/Apache-2.0 and
+ /usr/share/common-licenses/BSD.
+
 License: MPL-2.0
  On Debian systems the full text of the MPL-2.0 can be found in
  /usr/share/common-licenses/MPL-2.0.

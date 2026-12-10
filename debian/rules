@@ -13,6 +13,7 @@ PKGDIR := $(CURDIR)/debian/$(MAINPKG)
 OFFICE_HOME := /opt/loongoffice
 
 BATCH_PRINT_SOURCE ?= $(CURDIR)/vendor/libreoffice-batch-print
+PYPDFIUM2_SOURCE ?= $(CURDIR)/vendor/pypdfium2
 LO_TARBALLS ?= $(CURDIR)/vendor/libreoffice-tarballs
 OFD_SDK_DEB ?= $(CURDIR)/debian/prebuilt/ofd-engine_0.1.0_loong64.deb
 OFD_SDK_DEB_SHA256 ?= $(OFD_SDK_DEB).sha256
@@ -53,7 +54,7 @@ override_dh_auto_install:
 	DESTDIR="$(PKGDIR)" $(MAKE) distro-pack-install
 	find "$(PKGDIR)" -maxdepth 1 -type f -name 'gid_Module_*' -delete
 	debian/scripts/install-custom-components \
-		"$(PKGDIR)" "$(BATCH_PRINT_SOURCE)"
+		"$(PKGDIR)" "$(BATCH_PRINT_SOURCE)" "$(PYPDFIUM2_SOURCE)"
 	install -m 0644 "$(OFD_SDK_DIR)/usr/lib/$(DEB_HOST_MULTIARCH)/libofd.so.0" \
 		"$(PKGDIR)$(OFFICE_HOME)/program/libofd.so.0"
 	debian/scripts/isolate-loongoffice-installation "$(PKGDIR)"

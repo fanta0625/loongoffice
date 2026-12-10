@@ -74,7 +74,7 @@ Depends:
  python3-fitz <!pkg.loongoffice.qt6-only>,
  python3-lru-dict <!pkg.loongoffice.qt6-only>,
  python3-magic <!pkg.loongoffice.qt6-only>,
- python3-pypdfium2 <!pkg.loongoffice.qt6-only>,
+ python3-pil <!pkg.loongoffice.qt6-only>,
  python3-pyside6.qtwidgets <!pkg.loongoffice.qt6-only>
 Recommends:
  cups-client

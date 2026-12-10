@@ -105,6 +105,64 @@ fetch_submodule()
     echo "$name is locked at $commit"
 }
 
+# Python wheels are vendored as extracted trees: no wheel file is kept, an
+# unpacked copy plus a digest marker is the reproducible artifact.
+fetch_wheel()
+{
+    name=$1
+    url=$2
+    sha256=$3
+    path=$4
+
+    if [ -f "$path/.wheel-sha256" ] && \
+       [ "$(sed -n '1p' "$path/.wheel-sha256")" = "$sha256" ]; then
+        echo "$name is locked at sha256:$sha256"
+        return
+    fi
+
+    if [ -e "$path" ]; then
+        echo "ERROR: $path exists but does not match sha256:$sha256" >&2
+        echo "Remove it and run this script again." >&2
+        exit 1
+    fi
+
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT HUP INT TERM
+    wheel="$work/$(basename "$url")"
+
+    echo "Downloading $name from $url"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL -o "$wheel" "$url"
+    else
+        wget -q -O "$wheel" "$url"
+    fi
+
+    actual=$(sha256sum "$wheel" | awk '{ print $1 }')
+    if [ "$actual" != "$sha256" ]; then
+        echo "ERROR: $name digest is $actual; expected $sha256" >&2
+        exit 1
+    fi
+
+    mkdir -p "$work/root"
+    unzip -q "$wheel" -d "$work/root"
+    if [ ! -f "$work/root/pypdfium2/__init__.py" ]; then
+        echo "ERROR: $name wheel does not contain the pypdfium2 package" >&2
+        exit 1
+    fi
+    # Keep only the runtime modules the batch print rasterizer needs; the CLI
+    # and the dist-info metadata stay out of the package payload.
+    find "$work/root" -mindepth 1 -maxdepth 1 \
+        ! -name pypdfium2 ! -name pypdfium2_raw ! -name pypdfium2_cfg \
+        -exec rm -rf '{}' +
+    printf '%s\n' "$sha256" > "$work/root/.wheel-sha256"
+
+    mkdir -p "$(dirname "$path")"
+    mv "$work/root" "$path"
+    rm -rf "$work"
+    trap - EXIT HUP INT TERM
+    echo "$name is locked at sha256:$sha256"
+}
+
 mkdir -p "$root/vendor"
 fetch_submodule "LibreOffice dictionaries" dictionaries \
     "$LO_DICTIONARIES_URL" "$LO_DICTIONARIES_COMMIT"
@@ -114,5 +172,7 @@ fetch_submodule "LibreOffice translations" translations \
     "$LO_TRANSLATIONS_URL" "$LO_TRANSLATIONS_COMMIT"
 fetch_source "batch print" "$BATCH_PRINT_URL" "$BATCH_PRINT_COMMIT" \
     "$root/vendor/libreoffice-batch-print"
+fetch_wheel "pypdfium2" "$PYPDFIUM2_WHEEL_URL" "$PYPDFIUM2_WHEEL_SHA256" \
+    "$root/vendor/pypdfium2"
 
 "$root/debian/scripts/check-vendor-sources"
