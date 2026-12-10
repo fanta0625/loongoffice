@@ -1,0 +1,269 @@
+#!/bin/bash
+# Acceptance run for the OFD outline and link export (C11).
+#
+#   validation/run-ofd-navigation.sh <work-dir>
+#
+# For the samples of validation/make-navigation-samples.py the script
+#
+#   1. writes a presentation (slide names, a hidden slide, an external
+#      hyperlink, a rotated frame with an internal hyperlink) and a Writer
+#      document (headings, a bookmark, a hyperlink) as flat ODF and converts
+#      them,
+#   2. exports OFD and a PDF as layout reference,
+#   3. checks the package structure (validation/check-ofd-navigation.py):
+#      <ofd:Outlines> with one entry per exported slide that jumps to the page
+#      ID, the annotation index and the per page annotation parts with the area
+#      and the action of every link, and for Writer: no outline and no link,
+#      because its data needs a layout (documented limitation),
+#   4. checks the package through the OFD engine C API: outline count, title,
+#      depth, parent and page index of every entry, and the kind, target and
+#      area of every page link (ofd_open_file/ofd_outline_item/
+#      ofd_page_info_link),
+#   5. renders the package with ofd-engine and compares every page with the PDF
+#      render, which shows that the outline and the annotations do not change
+#      the pixels of a page; the presentation is compared a second time against
+#      the same package with the annotations removed.
+#
+# Environment:
+#   TREE=<build tree>          default: this repository (for the validation scripts)
+#   PROGRAM=<instdir>/program  soffice of the build to test, default $TREE/instdir
+#   OFD_ENGINE=<dir>           directory with ofd-render, libofd.so and ofd.h
+#   DIFF_LIMIT=<percent>       tolerated differing pixels per page, default 3.0
+#                              (font substitution and anti aliasing)
+#   SKIP_RENDER=1              skip step 5
+set -eu
+WORK=${1:?usage: run-ofd-navigation.sh <work-dir>}
+TREE=${TREE:-$(cd "$(dirname "$0")/.." && pwd)}
+PROGRAM=${PROGRAM:-$TREE/instdir/program}
+ENGINE=${OFD_ENGINE:-/tmp/ofd-sdk/usr}
+RENDER=$(find "$ENGINE" -maxdepth 3 -name ofd-render -type f -print -quit 2>/dev/null || true)
+LIBDIR=$(dirname "$(find "$ENGINE" -maxdepth 4 -name 'libofd.so*' -print -quit 2>/dev/null || true)")
+[ -n "$LIBDIR" ] || LIBDIR="$ENGINE"
+HEADER=$(find "$ENGINE" -maxdepth 3 -name ofd.h -type f -print -quit 2>/dev/null || true)
+LIMIT=${DIFF_LIMIT:-3.0}
+
+mkdir -p "$WORK"
+REPORT="$WORK/report.txt"
+: > "$REPORT"
+
+note() { echo "$@" | tee -a "$REPORT"; }
+
+difference() { # pdf-png ofd-png
+    python3 - "$1" "$2" <<'PY' 2>&1 | tail -1
+import sys
+from PIL import Image, ImageChops
+a = Image.open(sys.argv[1]).convert('L')
+b = Image.open(sys.argv[2]).convert('L')
+if a.size != b.size:
+    width = min(a.size[0], b.size[0])
+    height = min(a.size[1], b.size[1])
+    a = a.crop((0, 0, width, height))
+    b = b.crop((0, 0, width, height))
+mask = ImageChops.difference(a, b).point(lambda v: 255 if v > 48 else 0)
+count = sum(1 for value in mask.getdata() if value)
+total = a.size[0] * a.size[1]
+print('%.3f' % (100.0 * count / total))
+PY
+}
+
+check_limit() { # value limit what
+    python3 - "$1" "$2" "$3" <<'PY'
+import sys
+value, limit, what = float(sys.argv[1]), float(sys.argv[2]), sys.argv[3]
+if value > limit:
+    print(f'   FAILED: {what} differs in {value} % of the pixels (limit {limit} %)')
+    sys.exit(1)
+PY
+}
+
+# The engine C API is the acceptance instrument: it reports what a reader sees.
+build_engine_dump() {
+    [ -n "$HEADER" ] || { note "no ofd.h under $ENGINE, the engine check is skipped"; return 1; }
+    local source="$WORK/ofd-navigation-dump.c"
+    cat > "$source" <<'C'
+/* Outline and page link report of an OFD package through the engine C API. */
+#include <stdio.h>
+#include <string.h>
+#include <ofd.h>
+
+int main(int argc, char** argv)
+{
+    for (int argument = 1; argument < argc; ++argument)
+    {
+        ofd_document* document = NULL;
+        ofd_status status = ofd_open_file(argv[argument], &document);
+        if (status != OFD_OK)
+        {
+            printf("FAILED: cannot open %s: %s\n", argv[argument], ofd_status_string(status));
+            return 1;
+        }
+        printf("abi=%u pages=%d outlines=%d\n", ofd_abi_version(), ofd_page_count(document),
+               ofd_outline_count(document));
+        for (int index = 0; index < ofd_outline_count(document); ++index)
+        {
+            ofd_outline_entry entry;
+            if (ofd_outline_item(document, index, &entry) != OFD_OK)
+            {
+                printf("FAILED: outline entry %d unreadable\n", index);
+                return 1;
+            }
+            printf("outline[%d] title=\"%s\" depth=%u parent=%d page=%d\n", index, entry.title,
+                   entry.depth, entry.parent, entry.page_index);
+        }
+        for (int page = 0; page < ofd_page_count(document); ++page)
+        {
+            ofd_page* handle = NULL;
+            ofd_page_info* info = NULL;
+            if (ofd_load_page(document, page, &handle) != OFD_OK
+                || ofd_page_info_load(handle, &info) != OFD_OK)
+            {
+                printf("FAILED: page %d unreadable\n", page);
+                return 1;
+            }
+            printf("page[%d] links=%d\n", page, ofd_page_info_link_count(info));
+            for (int index = 0; index < ofd_page_info_link_count(info); ++index)
+            {
+                ofd_link link;
+                if (ofd_page_info_link(info, index, &link) != OFD_OK)
+                {
+                    printf("FAILED: link %d of page %d unreadable\n", index, page);
+                    return 1;
+                }
+                printf("link[%d] kind=%u page=%d bounds=%.2f %.2f %.2f %.2f uri=\"%s\"\n", index,
+                       link.kind, link.page_index, link.bounds.x, link.bounds.y,
+                       link.bounds.width, link.bounds.height, link.uri ? link.uri : "");
+            }
+            ofd_page_info_close(info);
+            ofd_close_page(handle);
+        }
+        ofd_close_document(document);
+    }
+    return 0;
+}
+C
+    cc -O1 -I"$(dirname "$HEADER")" -L"$LIBDIR" -o "$WORK/ofd-navigation-dump" "$source" -lofd
+}
+
+# Removes the annotation parts of a package, keeping everything else: a package
+# whose pages must render exactly like the one with the links.
+strip_annotations() { # input output
+    python3 - "$1" "$2" <<'PY'
+import re
+import sys
+import zipfile
+
+source, target = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(source) as archive:
+    entries = [(name, archive.read(name)) for name in archive.namelist()]
+with zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED) as archive:
+    for name, data in entries:
+        if name.startswith('Doc_0/Annotations/'):
+            continue
+        if name == 'Doc_0/Document.xml':
+            text = data.decode('utf-8')
+            text = re.sub(r'<ofd:Annotations>[^<]*</ofd:Annotations>', '', text)
+            data = text.encode('utf-8')
+        archive.writestr(name, data)
+PY
+}
+
+run_case() { # case native ofd-filter
+    local case=$1 native=$2 ofd_filter=$3
+    local flat
+    case $native in
+        odp) flat=fodp ;;
+        odt) flat=fodt ;;
+    esac
+    local source="$WORK/$case.$flat"
+    local sample="$WORK/$case.$native"
+    "$PROGRAM/soffice" --headless --norestore --convert-to "$native" --outdir "$WORK" \
+        "$source" 2>&1 | tail -1
+    "$PROGRAM/soffice" --headless --norestore --convert-to "ofd:$ofd_filter" --outdir "$WORK" \
+        "$sample" 2>&1 | tail -1
+    "$PROGRAM/soffice" --headless --norestore --convert-to pdf --outdir "$WORK" "$sample" \
+        2>&1 | tail -1
+
+    local base=${sample%.*}
+    note ""
+    note "== $case: package structure"
+    python3 "$TREE/validation/check-ofd-navigation.py" "$base.ofd" "$case" 2>&1 | tee -a "$REPORT"
+
+    if [ -x "$WORK/ofd-navigation-dump" ]; then
+        note ""
+        note "== $case: engine C API"
+        local dump="$WORK/$case.dump"
+        LD_LIBRARY_PATH="$LIBDIR" "$WORK/ofd-navigation-dump" "$base.ofd" > "$dump" 2>&1
+        cat "$dump" | tee -a "$REPORT"
+        if grep -q FAILED "$dump"; then
+            note "   FAILED: the engine does not read the package"
+            exit 1
+        fi
+        local expected
+        if [ "$case" = impress-navigation ]; then
+            expected='abi=1 pages=3 outlines=3
+outline[0] title="Overview" depth=0 parent=-1 page=0
+outline[1] title="Details" depth=0 parent=-1 page=1
+outline[2] title="Summary" depth=0 parent=-1 page=2
+page[0] links=2
+page[1] links=0
+page[2] links=0'
+        else
+            expected='abi=1 pages=1 outlines=0
+page[0] links=0'
+        fi
+        # The link areas are compared separately: the presentation has two of
+        # them and their geometry is checked by the package checker.
+        if ! printf '%s\n' "$expected" | diff -u - <(grep -v '^link\[' "$dump"); then
+            note "   FAILED: the engine reports another navigation than expected"
+            exit 1
+        fi
+        if [ "$case" = impress-navigation ]; then
+            grep -q 'link\[0\] kind=1 page=-1 bounds=20.00 40.00 100.00 30.00 uri="https://example.org/ofd?a=1&b=2"' "$dump" \
+                || { note "   FAILED: the external link is not the expected URI link"; exit 1; }
+            grep -q 'link\[1\] kind=2 page=1 bounds=.* uri=""' "$dump" \
+                || { note "   FAILED: the internal link is not a jump to page 2"; exit 1; }
+        fi
+    fi
+
+    [ -n "${SKIP_RENDER:-}" ] && return 0
+    [ -n "$RENDER" ] || { note "no ofd-render, rendering skipped"; return 0; }
+    mkdir -p "$WORK/render-$case"
+    LD_LIBRARY_PATH="$LIBDIR" "$RENDER" --all "$base.ofd" "$WORK/render-$case" 96 2 >/dev/null 2>&1
+    pdftoppm -r 96 -png "$base.pdf" "$WORK/render-$case/pdf"
+    note ""
+    note "== $case: ofd-engine against the PDF reference (96 dpi)"
+    local page index reference value
+    for page in "$WORK/render-$case"/page-*.png; do
+        index=$(basename "$page" .png | sed 's/page-//')
+        reference="$WORK/render-$case/pdf-$index.png"
+        [ -f "$reference" ] || continue
+        value=$(difference "$reference" "$page")
+        note "   page $index: $value % of the pixels differ"
+        check_limit "$value" "$LIMIT" "$case page $index" || exit 1
+    done
+
+    if [ "$case" = impress-navigation ]; then
+        # The annotations of the package must not change a single pixel: the same
+        # package without them renders identically.
+        strip_annotations "$base.ofd" "$WORK/$case-no-annotations.ofd"
+        mkdir -p "$WORK/render-$case-no-annotations"
+        LD_LIBRARY_PATH="$LIBDIR" "$RENDER" --all "$WORK/$case-no-annotations.ofd" \
+            "$WORK/render-$case-no-annotations" 96 2 >/dev/null 2>&1
+        note ""
+        note "== $case: annotations do not change the pixels"
+        for page in "$WORK/render-$case-no-annotations"/page-*.png; do
+            index=$(basename "$page" .png | sed 's/page-//')
+            value=$(difference "$WORK/render-$case/page-$index.png" "$page")
+            note "   page $index: $value % of the pixels differ without the annotations"
+            check_limit "$value" 0 "$case page $index without annotations" || exit 1
+        done
+    fi
+}
+
+build_engine_dump || true
+python3 "$TREE/validation/make-navigation-samples.py" "$WORK" >/dev/null
+run_case impress-navigation odp impress_ofd_export
+run_case writer-navigation odt writer_ofd_export
+
+note ""
+note "report: $REPORT"

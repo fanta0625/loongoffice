@@ -43,6 +43,7 @@ $(eval $(call gb_Library_use_libraries,ofdfilter,\
 $(eval $(call gb_Library_add_exception_objects,ofdfilter,\
 	filter/source/ofd/ofdexport \
 	filter/source/ofd/ofdfilter \
+	filter/source/ofd/ofdnavigation \
 	filter/source/ofd/ofdpackage \
 	filter/source/ofd/metafilemapper \
 ))

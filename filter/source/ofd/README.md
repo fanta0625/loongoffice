@@ -214,10 +214,13 @@ VCL 在 `OutputDevice::ImplDrawTextLines()` 里把下划线、删除线、上划
 
 ```
 OFD.xml
-Doc_0/Document.xml          MaxUnitID、PageArea、PublicRes、DocumentRes、页列表
+Doc_0/Document.xml          MaxUnitID、PageArea、PublicRes、DocumentRes、页列表、Outlines、
+                            Annotations（后两者只在文档有目录或链接时写）
 Doc_0/PublicRes.xml         RGB ColorSpace、字体（FontName/FamilyName/Bold/Italic）
 Doc_0/DocumentRes.xml       图片资源（MultiMedia → Res/image_N.png）
 Doc_0/Pages/Page_N/Content.xml   Area/PhysicalBox + Layer(Body) + 对象
+Doc_0/Annotations/Annotations.xml       有链接时的注释索引（PageID → 分页注释文件）
+Doc_0/Annotations/Page_N.xml            该页的链接注解（Annot Type="Link"）
 Doc_0/Res/image_N.png
 ```
 
@@ -225,6 +228,25 @@ Doc_0/Res/image_N.png
 - 标识从 1 开始（`ColorSpace` 也是），`MaxUnitID` 为最大值。
 - 相同图片字节只写一次，多页共用同一 `ResourceID`。
 - ZIP 由 `filter/source/ofd/ofdpackage.cxx` 内的最小写入器生成（XML 用 deflate，图片存储）。
+
+### 目录（Outlines）与链接注解
+
+两个部件都是**可选**的：没有目录也没有链接时，`Document.xml` 里不出现 `Outlines`/`Annotations`，包里也没有 `Annotations/` 下的任何文件，导出结果与加入这两项能力之前逐字节相同。
+
+- 目录写在 `Document.xml` 的 `Outlines` 里，节点元素是标准里的 `OutlineElem`（`Title` 必选），子节点直接嵌套在父节点内；带目标时节点内写 `<ofd:Actions><ofd:Action Event="CLICK"><ofd:Goto><ofd:Dest PageID="页 ID"/></ofd:Goto></ofd:Action></ofd:Actions>`，没有目标时不写 `Actions`。数据由 `Package::setOutlines()` 提供，是前序树：深度只能逐级增长（跳过层级会被压到“上一项深度 + 1”），标题为空白的项被丢弃——标准要求 `Title` 属性，空标题只能不写节点。
+- 链接是页面的注释：`Document.xml` 写 `<ofd:Annotations>Annotations/Annotations.xml</ofd:Annotations>`，索引文件按 `PageID` 指向该页的注释文件，注释文件里每个链接是 `<ofd:Annot Type="Link" Visible="true">`，`Appearance` 的 `Boundary` 是页面坐标（mm）里的可点击矩形，动作是 `URI`（外部地址）或 `Goto`/`Dest`（包内页）。数据由 `Package::addLink(页号, …)` 提供；没有面积、没有目标、指向不存在的页的链接在写包时被丢弃。
+- 注释 ID 在 `addLink()` 时从 `MaxUnitID` 的标识空间分配，因此 `Document.xml` 的 `MaxUnitID` 覆盖它们；注释部件参与 `DocID` 的内容摘要。
+- 只有 `Appearance` 带 `Boundary` 的注释会被阅读器当成链接区域，`Appearance` 里不画任何东西——链接不改变页面像素（`validation/run-ofd-navigation.sh` 会去掉注释后再渲染一遍，逐页 0.000 % 差异）。
+
+模块侧取数在 `filter/source/ofd/ofdnavigation.cxx`：
+
+| 模块 | 目录 | 链接 | 说明 |
+|---|---|---|---|
+| Impress / Draw | 每个导出的页一个顶层项，标题取页名（`LinkDisplayName`），指向该页 | 形状的 `Hyperlink` 属性（`com.sun.star.drawing.Shape::Hyperlink`） | 通过 `XDrawPagesSupplier` 读，不需要版式；隐藏页不导出，页码映射用渲染页号 → 导出页号，后面的项不会因跳过的页而错位；内部链接 `#页名` 按页名解析成 `Goto`，解析不到就不写；形状区域是轴对齐外接框（旋转/剪切按形状中心变换四个角再取包围盒，镜像不改变外接框）；组合形状递归到子形状 |
+| Writer | 不写 | 不写 | 标题树、书签、目录、超链接字段的页号与矩形只有 Writer 排版后才知道（`SwEnhancedPDFExportHelper` 在 `SwXTextDocument::render()` 里用 `SwEditShell` 与布局生成 PDF 书签/链接），`XRenderable` 没有把这份数据交给导出过滤器的接口。**不伪造页号**，因此 Writer 目前导出的包里没有目录与链接注解，页面内容不受影响 |
+| Calc | 不写 | 不写 | 与 Writer 同理；另外电子表格也实现 `XDrawPagesSupplier`（每张表一个 draw page，用于表单控件），所以取数只对演示文稿/绘图文档服务生效 |
+
+阅读端的兼容性：标准只规定 `OutlineElem`，`ofd-engine` 早先只认 `Outline`（且子节点必须包在 `Outlines` 里），因此标准写法的目录在任何生产者生成的包里都被丢弃。引擎已单独修正为两种写法都读（`ofd-engine` 提交 "Read standard OutlineElem outline nodes of an OFD package"，ABI 仍为 1）；使用旧版 `libofd.so` 的阅读端读不到本次导出的目录，链接注解不受影响。
 
 ### 文档元数据与 DocID
 
@@ -272,6 +294,8 @@ Doc_0/Res/image_N.png
 
 ## 已知限制
 
+- **Writer 不导出目录/书签/超链接。** 页号与矩形只有排版后才存在，`XRenderable` 不提供这条数据通道；后续方案见 `filter/source/ofd/ofdnavigation.cxx` 的注释与开发文档 C11 小节（与 `SwEnhancedPDFExportHelper` 同源的取数，通过渲染选项把收集器交给 Writer）。Impress/Draw 的幻灯片列表与形状链接已导出。
+- **注释不写 `Creator`/`LastModDate`。** 标准把它们列为注释的必选属性，但两者都是产生导出时刻的“新”元数据：写进去会让同一文档的两次导出不再逐字节相同（与 `DocID` 的可复现性冲突），也不代表文档的真实信息。阅读器不依赖它们显示链接。
 - **字体不嵌入。** `PublicRes` 只写字体族名，读取端用自己的字体渲染，字形与原文档内嵌字体不同（渲染比较中文字页约 1–5% 像素差异，无文字页 0.0–0.5%）。`FontFile` 需要 VCL 暴露字体文件路径（`PrintFontManager` 目前是 `vcl/inc/unx/` 私有头），留待后续阶段。
 - **符号字体里的私用区文字依赖阅读端字体，只有记录侧有字形时才转轮廓。** Writer/Impress 的项目符号是 Unicode 字符，任何阅读端都能显示（`validation/run-ofd-symbol-fallback.sh` 在没有 OpenSymbol 的字体集下渲染也仍然可见）；旧文档的 OpenSymbol 私用区项目符号（`U+F0B7` 等）在当前 OpenSymbol 里没有字形，LibreOffice 自己也画成替代框，导出因此保留 `TextObject`（`text-symbol` 降级），有该字符的符号字体（如 Windows 的 `Symbol`）的阅读端仍能显示，没有的则显示缺字。Wingdings/Symbol 这类记录侧有字形的 run 导出为字形轮廓，不再依赖阅读端字体，代价是这些字符不可选中、也不参与文本搜索。
 - 组透明度：对象不重叠时按对象 `Alpha` 写出（与组合成等价）；对象重叠时整组栅格化为一张带 alpha 的图，保证组级合成语义；两种情况都不再产生“按对象近似”的偏差。渐变透明遮罩必须栅格化，会记录 `transparency-gradient` 降级。
@@ -369,6 +393,22 @@ make CppunitTest_filter_ofd
 # （validation/check-ofd-images.py），并在 96 dpi 下用 ofd-engine 与 poppler 比较
 #   PROGRAM=<build tree>/instdir/program DIFF_LIMIT=3.0 \
 #       validation/run-ofd-images.sh /tmp/image-accept
+
+# 目录与链接（C11）
+#   OfdPackageTest          目录的嵌套结构与转义、无目标项不写 Actions、跳过层级被压平、
+#                           空白标题被丢弃、页 ID 引用、默认不写 Outlines/Annotations、
+#                           链接注解的索引/分页文件/Boundary/URI 转义/Goto 页 ID、
+#                           零面积与未知页的链接被丢弃、注释 ID 计入 MaxUnitID、
+#                           目录参与 DocID
+make CppunitTest_filter_ofd
+
+# Impress/Writer 端到端：样张（validation/make-navigation-samples.py：四个幻灯片名 + 隐藏页、
+# 外部超链接、含内嵌链接的 15° 旋转框；Writer 的两级标题 + 书签 + 超链接）
+# → OFD + 原生 PDF，检查 Outlines/注解部件（validation/check-ofd-navigation.py）、
+# 用 ofd-engine 的 C API 核对 outline 数量/标题/depth/parent/page_index 与 link 的 kind/页/Area，
+# 96 dpi 下与 PDF 逐页比较，并去掉注解后再渲染一次（必须 0.000 % 差异）
+#   PROGRAM=<build tree>/instdir/program OFD_ENGINE=<ofd-engine build> \
+#       validation/run-ofd-navigation.sh /tmp/nav-accept
 
 # 包写入、渲染失败/取消的回归、透明组映射、渐变/图案/遮罩降级范围
 #   OfdPackageTest          页尺寸、资源复用、原子写入、失败保留目标

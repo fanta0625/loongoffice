@@ -9,6 +9,7 @@
 #include <sal/types.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string_view>
@@ -199,6 +200,49 @@ struct ImageObject
     std::vector<ClipPath> clips;
 };
 
+/** One node of the document outline: the bookmark tree of a document, which for
+    a presentation is the list of slides.
+
+    The entries of a package are a pre-order tree: an entry is the child of the
+    closest preceding entry with a smaller depth.  A depth may therefore not
+    skip a level; setOutlines() clamps it. */
+struct OutlineEntry
+{
+    /** Title shown to the reader.  The OFD outline node requires a title, so an
+        entry without one is dropped. */
+    OUString title;
+    /** Nesting depth, 0 for a top level entry. */
+    int depth = 0;
+    /** Exported page index the entry jumps to, or -1 for an entry without a
+        destination (it then carries no action at all). */
+    sal_Int32 page = -1;
+};
+
+/** Kind of target of a page link. */
+enum class LinkKind
+{
+    /** An external address (OFD URI action). */
+    Uri,
+    /** Another page of the same package (OFD Goto action). */
+    Page
+};
+
+/** One interactive area of a page, written as an OFD annotation of type Link.
+
+    Readers only make an annotation clickable when it has an appearance with a
+    boundary, so the area is required and zero sized links are dropped. */
+struct LinkAnnot
+{
+    /** Area in page millimetres.  Only x/y/width/height are used, an annotation
+        has no local coordinate system of its own. */
+    Placement placement;
+    LinkKind kind = LinkKind::Uri;
+    /** Target of a Uri link. */
+    OUString uri;
+    /** Exported page index of a Page link. */
+    sal_Int32 page = -1;
+};
+
 /** Writes an OFD package (OFD.xml, document part, page content and resources).
 
     The package is assembled in memory and written to the target in one step, so
@@ -241,6 +285,18 @@ public:
     void addText(const TextObject& rObject);
     void addPath(const PathObject& rObject);
     void addImage(const ImageObject& rObject);
+
+    /** Replaces the outline of the document.  Entries without a title are
+        dropped and the depth is clamped to the preceding entries, so the
+        written tree is always well formed.  An empty outline writes no
+        <ofd:Outlines> element at all. */
+    void setOutlines(std::vector<OutlineEntry> aOutlines);
+    /** Adds one link area to an exported page (0 based).  A link whose page is
+        not part of the package is dropped when the package is written. */
+    void addLink(sal_Int32 nPage, const LinkAnnot& rLink);
+
+    /** Number of outline entries of the document, for logs and tests. */
+    size_t getOutlineCount() const;
 
     /** Notes a degraded object for the export report. */
     void addWarning(sal_Int32 nPage, std::u16string_view rKind, const OUString& rDetail);

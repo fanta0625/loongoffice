@@ -6,6 +6,7 @@
 #include "ofdexport.hxx"
 
 #include "metafilemapper.hxx"
+#include "ofdnavigation.hxx"
 
 #include <filter/ofd/OfdPackage.hxx>
 
@@ -140,6 +141,49 @@ void applyDocumentProperties(const uno::Reference<lang::XComponent>& rDocument,
     catch (...)
     {
         debugLog(u"ofd-export: exporting without document metadata: unknown error"_ustr);
+    }
+}
+
+/** Copies the outline and the link areas of the document into the package.
+
+    A module that exposes its pages without a layout (a presentation, a drawing)
+    is read through its own interfaces, see collectNavigation().  Modules that
+    only know where a heading or a link ends up while they lay the page out are
+    not readable this way, so a document without navigation data simply exports
+    without an outline or link annotations. */
+void applyNavigation(const uno::Reference<lang::XComponent>& rDocument,
+                     const std::vector<sal_Int32>& rRendererPages, Package& rPackage)
+{
+    try
+    {
+        Navigation aNavigation = collectNavigation(rDocument, rRendererPages);
+        if (aNavigation.empty())
+            return;
+        sal_Int32 nLinks = 0;
+        for (const auto& [nPage, rLinks] : aNavigation.links)
+        {
+            for (const auto& rLink : rLinks)
+            {
+                rPackage.addLink(nPage, rLink);
+                ++nLinks;
+            }
+        }
+        rPackage.setOutlines(std::move(aNavigation.outlines));
+        debugLog(u"ofd-export: "_ustr + OUString::number(rPackage.getOutlineCount())
+                 + u" outline entr(y/ies), "_ustr + OUString::number(nLinks)
+                 + u" link(s)"_ustr);
+    }
+    catch (const uno::Exception& rError)
+    {
+        // Navigation is an addition to the pages, never a reason to fail an
+        // export that could write every page.
+        SAL_WARN("filter.ofd", "Unable to read the navigation data: " << errorText(rError));
+        debugLog(u"ofd-export: exporting without navigation data: "_ustr
+                 + errorText(rError));
+    }
+    catch (...)
+    {
+        debugLog(u"ofd-export: exporting without navigation data: unknown error"_ustr);
     }
 }
 
@@ -432,6 +476,9 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     // Pages of the output, which can be fewer than the renderers: hidden slides
     // and, on request, empty pages are not part of the package.
     sal_Int32 nExportedPages = 0;
+    // Renderer index to exported page index (-1 when a page is not written);
+    // the navigation data of a document addresses its links by exported page.
+    std::vector<sal_Int32> aRendererPages(size_t(nPageCount), -1);
     for (sal_Int32 nPage = 0; nPage < nPageCount; ++nPage)
     {
         if (mbCancelled)
@@ -528,6 +575,7 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
             aPackage.endPage();
         }
         ++nMappedPages;
+        aRendererPages[size_t(nPage)] = nExportedPages;
         ++nExportedPages;
         debugLog(u"ofd-export: page "_ustr + OUString::number(nPage + 1) + u"/"_ustr
                  + OUString::number(nPageCount) + u" -> "_ustr
@@ -554,6 +602,11 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
                     u"Every page of the document was skipped, there is nothing to export"_ustr);
 
     applyDocumentProperties(mxDocument, aPackage);
+
+    // Outlines (the slide list of a presentation) and the link areas of its
+    // shapes are read from the document model; a module that needs its layout to
+    // know where a heading or a link is yields none, and nothing is written.
+    applyNavigation(mxDocument, aRendererPages, aPackage);
 
     // Test hook: the acceptance suite checks that a failed export leaves the
     // previous target content untouched.

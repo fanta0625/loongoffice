@@ -67,6 +67,43 @@ std::string storeAndReadOfdXml(filter::ofd::Package& rPackage)
     CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "OFD.xml", aXml));
     return aXml;
 }
+
+/// Stores the package and returns the whole ZIP container.
+std::string storeAndReadZip(filter::ofd::Package& rPackage)
+{
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+    OUString aError;
+    CPPUNIT_ASSERT_MESSAGE(OUStringToOString(aError, RTL_TEXTENCODING_UTF8).getStr(),
+                           rPackage.store(aTarget.GetURL(), aError));
+    std::string aZip;
+    CPPUNIT_ASSERT(ofdtest::readAll(aTarget.GetURL(), aZip));
+    return aZip;
+}
+
+/// Identifier of the nPage-th <ofd:Page> element of the document part.
+std::string pageIdOf(const std::string& rDocument, size_t nPage)
+{
+    const std::string aOpen = "<ofd:Page ID=\"";
+    size_t nPos = 0;
+    for (size_t i = 0; i <= nPage; ++i)
+    {
+        nPos = rDocument.find(aOpen, nPos);
+        CPPUNIT_ASSERT(nPos != std::string::npos);
+        nPos += aOpen.size();
+    }
+    return rDocument.substr(nPos, rDocument.find('"', nPos) - nPos);
+}
+
+/// Number of occurrences of a needle in a text.
+int countOf(const std::string& rContent, std::string_view rNeedle)
+{
+    int nCount = 0;
+    for (size_t nPos = rContent.find(rNeedle); nPos != std::string::npos;
+         nPos = rContent.find(rNeedle, nPos + rNeedle.size()))
+        ++nCount;
+    return nCount;
+}
 }
 
 class OfdPackageTest : public CppUnit::TestFixture
@@ -80,6 +117,10 @@ public:
     void testDocInfoOmitsEmptyFields();
     void testDocIdStaysForIdenticalContent();
     void testDocIdChangesWithContent();
+    void testOutlineStructure();
+    void testOutlineWithoutDestination();
+    void testNavigationPartsAreOptional();
+    void testLinkAnnotations();
 
     CPPUNIT_TEST_SUITE(OfdPackageTest);
     CPPUNIT_TEST(testPageGeometryAndResources);
@@ -89,6 +130,10 @@ public:
     CPPUNIT_TEST(testDocInfoOmitsEmptyFields);
     CPPUNIT_TEST(testDocIdStaysForIdenticalContent);
     CPPUNIT_TEST(testDocIdChangesWithContent);
+    CPPUNIT_TEST(testOutlineStructure);
+    CPPUNIT_TEST(testOutlineWithoutDestination);
+    CPPUNIT_TEST(testNavigationPartsAreOptional);
+    CPPUNIT_TEST(testLinkAnnotations);
     CPPUNIT_TEST_SUITE_END();
 };
 
@@ -355,7 +400,212 @@ void OfdPackageTest::testDocIdChangesWithContent()
     CPPUNIT_ASSERT(aOriginal != docIdOf(u"OFD"_ustr, u"changed"_ustr));
 }
 
+void OfdPackageTest::testOutlineStructure()
+{
+    // The outline is a pre-order tree that the standard nests directly inside a
+    // node; every entry jumps to the page it belongs to and carries an escaped
+    // title.  A depth that skips a level is clamped, a blank title is dropped.
+    filter::ofd::Package aPackage;
+    for (int nPage = 0; nPage < 3; ++nPage)
+    {
+        aPackage.startPage(210.0, 297.0);
+        aPackage.endPage();
+    }
+    std::vector<filter::ofd::OutlineEntry> aEntries{
+        { u"Chapter \"One\" & <more>"_ustr, 0, 0 },
+        { u"Section 1.1"_ustr, 1, 1 },
+        { u"Section 1.2"_ustr, 1, -1 },
+        { u"   "_ustr, 1, 2 },
+        { u"Chapter Two"_ustr, 0, 2 },
+        // A depth that skips a level is written as one level deeper than the
+        // previous entry, so the tree stays well formed.
+        { u"Deep"_ustr, 5, 0 },
+        { u"No Page"_ustr, -3, 99 },
+    };
+    aPackage.setOutlines(aEntries);
+    CPPUNIT_ASSERT_EQUAL(size_t(6), aPackage.getOutlineCount());
+
+    const std::string aZip = storeAndReadZip(aPackage);
+    std::string aDocument;
+    CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "Doc_0/Document.xml", aDocument));
+    const std::string aFirst = pageIdOf(aDocument, 0);
+    const std::string aSecond = pageIdOf(aDocument, 1);
+    const std::string aThird = pageIdOf(aDocument, 2);
+
+    auto action = [](const std::string& rPageId) {
+        return "<ofd:Actions><ofd:Action Event=\"CLICK\"><ofd:Goto><ofd:Dest PageID=\""
+               + rPageId + "\"/></ofd:Goto></ofd:Action></ofd:Actions>";
+    };
+    const std::string aExpected
+        = "<ofd:Outlines>"
+          "<ofd:OutlineElem Title=\"Chapter &quot;One&quot; &amp; &lt;more&gt;\">"
+          + action(aFirst)
+          + "<ofd:OutlineElem Title=\"Section 1.1\">" + action(aSecond) + "</ofd:OutlineElem>"
+          // An entry without a destination carries no action at all.
+          "<ofd:OutlineElem Title=\"Section 1.2\"></ofd:OutlineElem>"
+          "</ofd:OutlineElem>"
+          "<ofd:OutlineElem Title=\"Chapter Two\">"
+          + action(aThird)
+          + "<ofd:OutlineElem Title=\"Deep\">" + action(aFirst) + "</ofd:OutlineElem>"
+          "</ofd:OutlineElem>"
+          // page 99 does not exist, so the entry keeps its title only.
+          "<ofd:OutlineElem Title=\"No Page\"></ofd:OutlineElem>"
+          "</ofd:Outlines>";
+    CPPUNIT_ASSERT_MESSAGE(aDocument, contains(aDocument, aExpected));
+    // One block only: the pages carry no annotations and the container holds no
+    // annotation parts.
+    CPPUNIT_ASSERT_EQUAL(1, countOf(aDocument, "<ofd:Outlines>"));
+    CPPUNIT_ASSERT(!contains(aDocument, "<ofd:Annotations>"));
+    CPPUNIT_ASSERT(!contains(aZip, "Annotations/"));
+    // The outline is part of the content the DocID is derived from.
+    filter::ofd::Package aPlain;
+    for (int nPage = 0; nPage < 3; ++nPage)
+    {
+        aPlain.startPage(210.0, 297.0);
+        aPlain.endPage();
+    }
+    const std::string aPlainId = ofdtest::elementText(storeAndReadOfdXml(aPlain), "DocID");
+    CPPUNIT_ASSERT(ofdtest::isDocId(aPlainId));
+    CPPUNIT_ASSERT(aPlainId != ofdtest::elementText(storeAndReadOfdXml(aPackage), "DocID"));
+}
+
+void OfdPackageTest::testOutlineWithoutDestination()
+{
+    // A single entry that names no page is still a valid outline node; a
+    // package with only titles has no annotation parts.
+    filter::ofd::Package aPackage;
+    aPackage.setOutlines({ { u"Only a title"_ustr, 0, -1 } });
+    addTextPage(aPackage, u"OFD"_ustr);
+
+    const std::string aZip = storeAndReadZip(aPackage);
+    std::string aDocument;
+    CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "Doc_0/Document.xml", aDocument));
+    CPPUNIT_ASSERT(contains(aDocument,
+                            "<ofd:Outlines><ofd:OutlineElem Title=\"Only a title\"></ofd:OutlineElem>"
+                            "</ofd:Outlines>"));
+    CPPUNIT_ASSERT(!contains(aDocument, "<ofd:Actions>"));
+
+    // An outline that is cleared again writes nothing.
+    filter::ofd::Package aSecond;
+    aSecond.setOutlines({ { u"Gone"_ustr, 0, -1 } });
+    aSecond.setOutlines({});
+    addTextPage(aSecond, u"OFD"_ustr);
+    std::string aSecondDocument;
+    CPPUNIT_ASSERT(ofdtest::readEntry(storeAndReadZip(aSecond), "Doc_0/Document.xml", aSecondDocument));
+    CPPUNIT_ASSERT(!contains(aSecondDocument, "<ofd:Outlines>"));
+}
+
+void OfdPackageTest::testNavigationPartsAreOptional()
+{
+    // Without outline or links the package is the one the earlier export wrote:
+    // no Outlines element, no Annotations element and no annotation part.  This
+    // is what keeps every existing export byte for byte unchanged.
+    filter::ofd::Package aPackage;
+    addTextPage(aPackage, u"no navigation"_ustr);
+
+    const std::string aZip = storeAndReadZip(aPackage);
+    std::string aDocument;
+    CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "Doc_0/Document.xml", aDocument));
+    CPPUNIT_ASSERT(!contains(aDocument, "Outline"));
+    CPPUNIT_ASSERT(!contains(aDocument, "Annot"));
+    CPPUNIT_ASSERT(contains(aDocument, "</ofd:Pages></ofd:Document>"));
+    CPPUNIT_ASSERT(!contains(aZip, "Annotations"));
+    CPPUNIT_ASSERT(!contains(aZip, "PageAnnot"));
+    // Links of pages that were never added are not written either.
+    filter::ofd::LinkAnnot aLink;
+    aLink.placement.set(10.0, 10.0, 20.0, 20.0);
+    aLink.uri = u"https://example.org"_ustr;
+    filter::ofd::Package aSecond;
+    aSecond.addLink(3, aLink);
+    addTextPage(aSecond, u"no page 3 to link"_ustr);
+    std::string aSecondDocument;
+    CPPUNIT_ASSERT(
+        ofdtest::readEntry(storeAndReadZip(aSecond), "Doc_0/Document.xml", aSecondDocument));
+    CPPUNIT_ASSERT(!contains(aSecondDocument, "<ofd:Annotations>"));
+}
+
+void OfdPackageTest::testLinkAnnotations()
+{
+    // Link areas become OFD annotations of type Link: Document.xml points at an
+    // annotation index, the index names the file of every page with a link, and
+    // that file carries the area and the action.
+    filter::ofd::Package aPackage;
+    for (int nPage = 0; nPage < 2; ++nPage)
+    {
+        aPackage.startPage(210.0, 297.0);
+        aPackage.endPage();
+    }
+
+    filter::ofd::LinkAnnot aUriLink;
+    aUriLink.placement.set(10.0, 20.0, 40.0, 25.5);
+    aUriLink.kind = filter::ofd::LinkKind::Uri;
+    aUriLink.uri = u"https://example.org/?a=1&b=\"2\""_ustr;
+    aPackage.addLink(0, aUriLink);
+
+    filter::ofd::LinkAnnot aPageLink;
+    aPageLink.placement.set(50.0, 60.0, 80.0, 70.0);
+    aPageLink.kind = filter::ofd::LinkKind::Page;
+    aPageLink.page = 1;
+    aPackage.addLink(0, aPageLink);
+
+    // An area without an extent and a link without a target are not written.
+    filter::ofd::LinkAnnot aEmptyArea;
+    aEmptyArea.placement.set(5.0, 5.0, 5.0, 9.0);
+    aEmptyArea.uri = u"https://example.org/dropped"_ustr;
+    aPackage.addLink(0, aEmptyArea);
+    filter::ofd::LinkAnnot aEmptyUri;
+    aEmptyUri.placement.set(5.0, 5.0, 10.0, 10.0);
+    aEmptyUri.uri = u"   "_ustr;
+    aPackage.addLink(0, aEmptyUri);
+    // A page target that is not part of the package is dropped on writing.
+    filter::ofd::LinkAnnot aUnknownPage;
+    aUnknownPage.placement.set(5.0, 5.0, 10.0, 10.0);
+    aUnknownPage.kind = filter::ofd::LinkKind::Page;
+    aUnknownPage.page = 7;
+    aPackage.addLink(0, aUnknownPage);
+
+    const std::string aZip = storeAndReadZip(aPackage);
+    std::string aDocument;
+    CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "Doc_0/Document.xml", aDocument));
+    const std::string aFirst = pageIdOf(aDocument, 0);
+    const std::string aSecond = pageIdOf(aDocument, 1);
+    CPPUNIT_ASSERT(contains(aDocument, "<ofd:Annotations>Annotations/Annotations.xml"
+                                        "</ofd:Annotations></ofd:Document>"));
+
+    std::string aIndex;
+    CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "Doc_0/Annotations/Annotations.xml", aIndex));
+    CPPUNIT_ASSERT_MESSAGE(aIndex, contains(aIndex, "<ofd:Page PageID=\"" + aFirst
+                                                       + "\"><ofd:FileLoc>Page_0.xml"
+                                                         "</ofd:FileLoc></ofd:Page>"));
+    // Only page 0 carries links.
+    CPPUNIT_ASSERT_EQUAL(1, countOf(aIndex, "<ofd:Page "));
+
+    std::string aPage;
+    CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "Doc_0/Annotations/Page_0.xml", aPage));
+    CPPUNIT_ASSERT_MESSAGE(aPage, contains(aPage, "Type=\"Link\" Visible=\"true\""));
+    CPPUNIT_ASSERT(contains(aPage, "<ofd:Appearance Boundary=\"10 20 30 5.5\"/>"));
+    CPPUNIT_ASSERT(contains(aPage, "<ofd:Appearance Boundary=\"50 60 30 10\"/>"));
+    CPPUNIT_ASSERT(contains(aPage, "<ofd:URI URI=\"https://example.org/?a=1&amp;b=&quot;2&quot;\"/>"));
+    CPPUNIT_ASSERT(contains(aPage, "<ofd:Goto><ofd:Dest PageID=\"" + aSecond
+                                       + "\"/></ofd:Goto>"));
+    CPPUNIT_ASSERT(!contains(aPage, "dropped"));
+    // Two annotations, ids allocated from the unit id space of the package.
+    CPPUNIT_ASSERT_EQUAL(2, countOf(aPage, "<ofd:Annot "));
+
+    // MaxUnitID covers the annotation ids, as the standard requires.
+    const std::string aMaxUnitId = ofdtest::elementText(aDocument, "MaxUnitID");
+    CPPUNIT_ASSERT(!aMaxUnitId.empty());
+    const long nMaxUnitId = std::strtol(aMaxUnitId.c_str(), nullptr, 10);
+    CPPUNIT_ASSERT(nMaxUnitId > 0);
+    for (size_t nPos = aPage.find("<ofd:Annot ID=\""); nPos != std::string::npos;
+         nPos = aPage.find("<ofd:Annot ID=\"", nPos + 1))
+    {
+        const size_t nId = nPos + std::strlen("<ofd:Annot ID=\"");
+        const std::string aId = aPage.substr(nId, aPage.find('"', nId) - nId);
+        CPPUNIT_ASSERT(std::strtol(aId.c_str(), nullptr, 10) <= nMaxUnitId);
+    }
+}
+
 CPPUNIT_TEST_SUITE_REGISTRATION(OfdPackageTest);
 CPPUNIT_PLUGIN_IMPLEMENT();
-
 /* vim:set shiftwidth=4 softtabstop=4 expandtab: */

@@ -283,6 +283,11 @@ struct Package::Impl
     };
     std::map<ImageKey, Image> images;
     std::vector<Warning> warnings;
+    /// Document outline, a pre-order tree.
+    std::vector<OutlineEntry> outlines;
+    /// Link areas per exported page index; the identifier is the OFD unit ID of
+    /// the annotation and is assigned when the link is added.
+    std::map<sal_Int32, std::vector<std::pair<sal_Int32, LinkAnnot>>> links;
     /// DocInfo of OFD.xml; an empty value is not written.
     OUString title;
     OUString creator;
@@ -376,6 +381,44 @@ void Package::addWarning(sal_Int32 nPage, std::u16string_view rKind, const OUStr
 {
     m_impl->warnings.push_back({ nPage, OUString(rKind), rDetail });
 }
+
+void Package::setOutlines(std::vector<OutlineEntry> aOutlines)
+{
+    // An outline node requires a title and a well formed tree, so entries are
+    // normalised here instead of trusting the caller: no title means no node,
+    // and the depth never skips a level.
+    m_impl->outlines.clear();
+    m_impl->outlines.reserve(aOutlines.size());
+    for (auto& rEntry : aOutlines)
+    {
+        rEntry.title = rEntry.title.trim();
+        if (rEntry.title.isEmpty())
+            continue;
+        const size_t nLimit = m_impl->outlines.empty() ? 0 : size_t(m_impl->outlines.back().depth) + 1;
+        rEntry.depth = static_cast<int>(std::min(std::max(0, rEntry.depth), int(nLimit)));
+        m_impl->outlines.push_back(std::move(rEntry));
+    }
+}
+
+void Package::addLink(sal_Int32 nPage, const LinkAnnot& rLink)
+{
+    // A link that cannot be followed is not written: an empty target and an
+    // area without an extent are both unusable for a reader.
+    if (nPage < 0 || rLink.placement.width <= 0.0 || rLink.placement.height <= 0.0)
+        return;
+    LinkAnnot aLink = rLink;
+    if (aLink.kind == LinkKind::Uri)
+    {
+        aLink.uri = aLink.uri.trim();
+        if (aLink.uri.isEmpty())
+            return;
+    }
+    else if (aLink.page < 0)
+        return;
+    m_impl->links[nPage].emplace_back(nextId(m_impl->maxUnitID), std::move(aLink));
+}
+
+size_t Package::getOutlineCount() const { return m_impl->outlines.size(); }
 
 std::vector<Package::Warning>& Package::getWarnings() { return m_impl->warnings; }
 
@@ -843,6 +886,150 @@ std::string buildOfdXml(const Package::Impl& rImpl, std::string_view rDocId)
     return out;
 }
 
+/** Names of the annotation parts, relative to the document part.
+
+    OFD keeps annotations outside the page content: Document.xml points at an
+    index that lists the annotation file of every page.  The names are fixed so
+    that two exports of the same document stay comparable. */
+constexpr std::string_view constAnnotationIndex = "Annotations/Annotations.xml";
+constexpr std::string_view constAnnotationDir = "Annotations/";
+
+bool hasLinks(const Package::Impl& rImpl) { return !rImpl.links.empty(); }
+
+/** Drops the links the package cannot carry.
+
+    A link is attached to an exported page and a page link to another exported
+    page, so the page count decides whether a link is usable. */
+void pruneLinks(Package::Impl& rImpl)
+{
+    const sal_Int32 nPageCount = static_cast<sal_Int32>(rImpl.pages.size());
+    auto knownPage = [nPageCount](sal_Int32 nPage) { return nPage >= 0 && nPage < nPageCount; };
+    for (auto it = rImpl.links.begin(); it != rImpl.links.end();)
+    {
+        auto& rItems = it->second;
+        rItems.erase(std::remove_if(rItems.begin(), rItems.end(),
+                                    [&knownPage](const auto& rItem) {
+                                        return rItem.second.kind == LinkKind::Page
+                                               && !knownPage(rItem.second.page);
+                                    }),
+                     rItems.end());
+        if (!knownPage(it->first) || rItems.empty())
+            it = rImpl.links.erase(it);
+        else
+            ++it;
+    }
+}
+
+/** The outline of the document.
+
+    A node carries its title, the action that jumps to its page and its child
+    nodes.  The standard nests the children of a node directly inside it, so the
+    tree is written with a stack of open nodes: the closed nodes of the previous
+    entry are closed first.  An entry without a destination carries no Actions
+    element at all, which a reader shows as a plain (non clickable) title. */
+std::string buildOutlines(const Package::Impl& rImpl)
+{
+    std::string out = "<ofd:Outlines>";
+    int openDepth = -1;
+    for (const auto& rEntry : rImpl.outlines)
+    {
+        while (openDepth >= rEntry.depth)
+        {
+            out += "</ofd:OutlineElem>";
+            --openDepth;
+        }
+        out += "<ofd:OutlineElem Title=\"";
+        out += escapeXml(rEntry.title).getStr();
+        out += "\"";
+        if (rEntry.page >= 0 && rEntry.page < sal_Int32(rImpl.pages.size()))
+        {
+            out += "><ofd:Actions><ofd:Action Event=\"CLICK\"><ofd:Goto><ofd:Dest PageID=\"";
+            appendId(out, rImpl.pages[rEntry.page].id);
+            out += "\"/></ofd:Goto></ofd:Action></ofd:Actions>";
+        }
+        else
+        {
+            out += ">";
+        }
+        ++openDepth;
+    }
+    while (openDepth >= 0)
+    {
+        out += "</ofd:OutlineElem>";
+        --openDepth;
+    }
+    out += "</ofd:Outlines>";
+    return out;
+}
+
+/** The index of the pages that carry annotations.
+
+    The location of an annotation file is relative to this index, and a page is
+    referenced by the ID its <ofd:Page> element carries in Document.xml. */
+std::string buildAnnotationIndex(const Package::Impl& rImpl)
+{
+    std::string out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+    out += "<ofd:Annotations xmlns:ofd=\"";
+    out += constNamespace;
+    out += "\">";
+    for (const auto& [nPage, rLinks] : rImpl.links)
+    {
+        if (rLinks.empty() || nPage < 0 || nPage >= sal_Int32(rImpl.pages.size()))
+            continue;
+        out += "<ofd:Page PageID=\"";
+        appendId(out, rImpl.pages[nPage].id);
+        out += "\"><ofd:FileLoc>Page_";
+        out += std::to_string(nPage);
+        out += ".xml</ofd:FileLoc></ofd:Page>";
+    }
+    out += "</ofd:Annotations>";
+    return out;
+}
+
+/// The annotation file of one page: one <ofd:Annot> per link area.
+std::string buildPageAnnotations(const Package::Impl& rImpl, sal_Int32 nPage)
+{
+    std::string out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+    out += "<ofd:PageAnnot xmlns:ofd=\"";
+    out += constNamespace;
+    out += "\">";
+    const auto it = rImpl.links.find(nPage);
+    if (it != rImpl.links.end())
+    {
+        for (const auto& [nId, rLink] : it->second)
+        {
+            out += "<ofd:Annot ID=\"";
+            appendId(out, nId);
+            // A link annotation draws nothing of its own: its appearance only
+            // carries the area a reader makes clickable.
+            out += "\" Type=\"Link\" Visible=\"true\"><ofd:Appearance Boundary=\"";
+            out += formatNumber(rLink.placement.x, 4);
+            out += " ";
+            out += formatNumber(rLink.placement.y, 4);
+            out += " ";
+            out += formatNumber(rLink.placement.width, 4);
+            out += " ";
+            out += formatNumber(rLink.placement.height, 4);
+            out += "\"/><ofd:Actions><ofd:Action Event=\"CLICK\">";
+            if (rLink.kind == LinkKind::Uri)
+            {
+                out += "<ofd:URI URI=\"";
+                out += escapeXml(rLink.uri).getStr();
+                out += "\"/>";
+            }
+            else
+            {
+                out += "<ofd:Goto><ofd:Dest PageID=\"";
+                appendId(out, rImpl.pages[rLink.page].id);
+                out += "\"/></ofd:Goto>";
+            }
+            out += "</ofd:Action></ofd:Actions></ofd:Annot>";
+        }
+    }
+    out += "</ofd:PageAnnot>";
+    return out;
+}
+
 std::string buildDocumentXml(const Package::Impl& rImpl)
 {
     std::string out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
@@ -873,7 +1060,16 @@ std::string buildDocumentXml(const Package::Impl& rImpl)
         out += std::to_string(i);
         out += "/Content.xml\"/>";
     }
-    out += "</ofd:Pages></ofd:Document>";
+    out += "</ofd:Pages>";
+    if (!rImpl.outlines.empty())
+        out += buildOutlines(rImpl);
+    if (hasLinks(rImpl))
+    {
+        out += "<ofd:Annotations>";
+        out += constAnnotationIndex;
+        out += "</ofd:Annotations>";
+    }
+    out += "</ofd:Document>";
     return out;
 }
 
@@ -984,6 +1180,7 @@ bool Package::store(const OUString& rTargetURL, OUString& rError)
         }
         // Every part is built once: the DocID is derived from them, and the
         // package keeps exactly the parts the identifier was computed over.
+        pruneLinks(*m_impl);
         const std::string aDocInfo = buildDocInfo(*m_impl);
         const std::string aDocument = buildDocumentXml(*m_impl);
         const std::string aPublicRes = buildPublicRes(*m_impl);
@@ -992,13 +1189,32 @@ bool Package::store(const OUString& rTargetURL, OUString& rError)
         aPageContents.reserve(m_impl->pages.size());
         for (const PageContent& rPage : m_impl->pages)
             aPageContents.push_back(buildPageContent(rPage));
+        // Annotations live in their own parts: an index that lists the pages
+        // with annotations and one file per such page.
+        std::string aAnnotationIndex;
+        std::vector<std::pair<sal_Int32, std::string>> aPageAnnotations;
+        if (hasLinks(*m_impl))
+        {
+            aAnnotationIndex = buildAnnotationIndex(*m_impl);
+            for (const auto& [nPage, rLinks] : m_impl->links)
+                aPageAnnotations.emplace_back(nPage, buildPageAnnotations(*m_impl, nPage));
+        }
 
         std::vector<std::string> aHashedParts;
-        aHashedParts.reserve(3 + aPageContents.size());
+        aHashedParts.reserve(4 + aPageContents.size() + aPageAnnotations.size());
         aHashedParts.push_back(aDocument);
         aHashedParts.push_back(aPublicRes);
         aHashedParts.push_back(aDocumentRes);
         aHashedParts.insert(aHashedParts.end(), aPageContents.begin(), aPageContents.end());
+        if (!aAnnotationIndex.empty())
+        {
+            aHashedParts.push_back(aAnnotationIndex);
+            for (const auto& [nPage, rPart] : aPageAnnotations)
+            {
+                (void)nPage;
+                aHashedParts.push_back(rPart);
+            }
+        }
         const std::string aDocId = buildDocId(aDocInfo, aHashedParts, *m_impl);
 
         ZipWriter zip(stream);
@@ -1006,6 +1222,16 @@ bool Package::store(const OUString& rTargetURL, OUString& rError)
         zip.add("Doc_0/Document.xml", toBytes(aDocument), true);
         zip.add("Doc_0/PublicRes.xml", toBytes(aPublicRes), true);
         zip.add("Doc_0/DocumentRes.xml", toBytes(aDocumentRes), true);
+        if (!aAnnotationIndex.empty())
+        {
+            zip.add("Doc_0/" + std::string(constAnnotationIndex), toBytes(aAnnotationIndex), true);
+            for (const auto& [nPage, rPart] : aPageAnnotations)
+            {
+                zip.add("Doc_0/" + std::string(constAnnotationDir) + "Page_"
+                            + std::to_string(nPage) + ".xml",
+                        toBytes(rPart), true);
+            }
+        }
         for (size_t i = 0; i < aPageContents.size(); ++i)
         {
             zip.add("Doc_0/Pages/Page_" + std::to_string(i) + "/Content.xml",
