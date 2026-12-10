@@ -21,6 +21,8 @@ $(eval $(call gb_Library_set_include,ofdfilter,\
 $(eval $(call gb_Library_use_externals,ofdfilter,\
 	boost_headers \
 	zlib \
+	icu_headers \
+	icuuc \
 ))
 
 $(eval $(call gb_Library_use_libraries,ofdfilter,\

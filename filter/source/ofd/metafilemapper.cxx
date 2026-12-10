@@ -21,6 +21,7 @@
 #include <tools/mapunit.hxx>
 #include <tools/poly.hxx>
 #include <tools/stream.hxx>
+#include <unicode/uchar.h>
 #include <vcl/bitmap.hxx>
 #include <vcl/alpha.hxx>
 #include <vcl/gdimtf.hxx>
@@ -103,6 +104,118 @@ std::vector<double> toAdvances(const std::vector<double>& rPositions, double nUn
         nPrevious = nPosition;
     }
     return aAdvances;
+}
+
+/** The code point of a string that holds exactly one character. */
+sal_uInt32 firstCodePoint(const OUString& rCharacter)
+{
+    sal_uInt32 nCodePoint = rCharacter[0];
+    if (rCharacter.getLength() > 1 && nCodePoint >= 0xd800 && nCodePoint <= 0xdbff)
+        nCodePoint = 0x10000 + ((nCodePoint - 0xd800) << 10) + (rCharacter[1] - 0xdc00);
+    return nCodePoint;
+}
+
+/** Characters that really occupy no horizontal space.
+
+    A zero advance alone does not mean that: HarfBuzz shapes a ligature into a
+    single glyph of which VCL reports the advance only on the first character
+    and 0 on the following ones.  So combining marks, format characters (zero
+    width space, joiners, bidi controls, soft hyphen) and control characters
+    are the only ones whose zero advance has to be kept. */
+bool isZeroWidthCharacter(sal_uInt32 nCodePoint)
+{
+    switch (u_charType(static_cast<UChar32>(nCodePoint)))
+    {
+        case U_NON_SPACING_MARK: // combining marks, variation selectors
+        case U_ENCLOSING_MARK:
+        case U_FORMAT_CHAR:
+        case U_CONTROL_CHAR:
+        case U_LINE_SEPARATOR:
+        case U_PARAGRAPH_SEPARATOR:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/** Splits the advance of a ligature cluster over the characters of the cluster.
+
+    VCL reports the advance of a ligature such as fi or ffi on the first
+    character only and 0 for the rest, because they are one glyph.  An OFD
+    reader positions each TextCode character on its own, so a zero advance makes
+    the characters overlap or disappear.  The cluster advance is distributed in
+    proportion to the widths of the characters measured individually, which
+    keeps the total width of the run unchanged. */
+void distributeLigatureAdvances(const std::vector<OUString>& rCharacters,
+                                std::vector<double>& rAdvances, const OutputDevice& rDevice)
+{
+    // A right-to-left run can have negative advances; its glyph order is not
+    // handled here, so leave such a run exactly as VCL recorded it.
+    if (std::any_of(rAdvances.begin(), rAdvances.end(),
+                    [](double nAdvance) { return nAdvance < 0.0; }))
+        return;
+
+    const size_t nCount = std::min(rCharacters.size(), rAdvances.size());
+    size_t i = 0;
+    while (i < nCount)
+    {
+        if (rAdvances[i] <= 0.0 || isZeroWidthCharacter(firstCodePoint(rCharacters[i])))
+        {
+            ++i;
+            continue;
+        }
+
+        // The cluster starts at this character.  Following characters with a
+        // zero advance belong to the same glyph; real zero-width characters
+        // keep their zero advance and do not become part of the cluster.
+        std::vector<size_t> aCluster{ i };
+        size_t j = i + 1;
+        while (j < nCount)
+        {
+            if (isZeroWidthCharacter(firstCodePoint(rCharacters[j])))
+            {
+                ++j;
+                continue;
+            }
+            if (rAdvances[j] != 0.0)
+                break;
+            aCluster.push_back(j);
+            ++j;
+        }
+
+        if (aCluster.size() > 1)
+        {
+            std::vector<double> aWidths(aCluster.size(), 0.0);
+            double nWidthSum = 0.0;
+            for (size_t k = 0; k < aCluster.size(); ++k)
+            {
+                aWidths[k] = rDevice.GetTextWidth(rCharacters[aCluster[k]]) * constMMPerLogical;
+                nWidthSum += aWidths[k];
+            }
+            const double nClusterWidth = rAdvances[i];
+            for (size_t k = 0; k < aCluster.size(); ++k)
+            {
+                // Without usable glyph widths split evenly, so that no
+                // character is left with a zero advance.
+                rAdvances[aCluster[k]] = nWidthSum > 0.0
+                                             ? nClusterWidth * aWidths[k] / nWidthSum
+                                             : nClusterWidth / aCluster.size();
+            }
+        }
+        i = j;
+    }
+
+    // A spacing character must never keep a zero advance; this also covers a
+    // ligature at the very start of the run.  Leave characters alone whose
+    // width cannot be measured, and keep negative advances untouched.
+    for (size_t k = 0; k < nCount; ++k)
+    {
+        if (rAdvances[k] != 0.0 || isZeroWidthCharacter(firstCodePoint(rCharacters[k])))
+            continue;
+        const double nWidth = rDevice.GetTextWidth(rCharacters[k]) * constMMPerLogical;
+        if (nWidth > 0.0)
+            rAdvances[k] = nWidth;
+    }
 }
 
 basegfx::B2DRange toMM(const tools::Rectangle& rRect, const MapMode& rMapMode)
@@ -1559,32 +1672,35 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
 
     // OFD advances are per character, so surrogate pairs are merged.
     OUString aText;
+    std::vector<OUString> aCharacters;
     std::vector<double> aCharacterAdvances;
-    double nTextWidth = 0.0;
     {
         const sal_Unicode* pData = rText.getStr();
         sal_Int32 i = 0;
         while (i < rText.getLength())
         {
             double nAdvance = aAdvances[size_t(i)];
+            sal_Int32 nLength = 1;
             if (pData[i] >= 0xd800 && pData[i] <= 0xdbff && i + 1 < rText.getLength()
                 && pData[i + 1] >= 0xdc00 && pData[i + 1] <= 0xdfff)
             {
-                aText += rText.copy(i, 2);
                 nAdvance += aAdvances[size_t(i) + 1];
-                i += 2;
+                nLength = 2;
             }
-            else
-            {
-                aText += rText.copy(i, 1);
-                ++i;
-            }
+            const OUString aCharacter = rText.copy(i, nLength);
+            aText += aCharacter;
+            aCharacters.push_back(aCharacter);
             aCharacterAdvances.push_back(nAdvance);
-            nTextWidth += nAdvance;
+            i += nLength;
         }
     }
     if (aText.isEmpty())
         return;
+
+    distributeLigatureAdvances(aCharacters, aCharacterAdvances, *aDevice);
+    double nTextWidth = 0.0;
+    for (double nAdvance : aCharacterAdvances)
+        nTextWidth += nAdvance;
 
     const double nOrientation = rFont.GetOrientation().get() * 0.1 * M_PI / 180.0;
     const basegfx::B2DHomMatrix aRotation(rotationMatrix(nOrientation));

@@ -94,6 +94,28 @@ GDIMetaFile writerPage(bool bTextArray)
     return aPage;
 }
 
+/// Records a text run with a DX array that describes a ligature cluster the way
+/// VCL does: the advance of the whole cluster is on its first character and the
+/// following characters of the cluster have a zero advance.  This is what a
+/// shaped fi/ffi glyph looks like in the recorded metafile.
+GDIMetaFile ligaturePage(const OUString& rText, const KernArray& rDXArray)
+{
+    ScopedVclPtrInstance<VirtualDevice> aDevice;
+    aDevice->SetOutputSizePixel(Size(1200, 1200));
+
+    GDIMetaFile aPage;
+    aPage.Record(aDevice.get());
+    aDevice->Push();
+    aDevice->SetMapMode(MapMode(MapUnit::MapTwip));
+    aDevice->SetFont(vcl::Font(u"宋体"_ustr, Size(0, 280))); // 14 pt in twips
+
+    const std::span<const sal_Bool> aKashida;
+    aDevice->DrawTextArray(Point(1000, 1000), rText, rDXArray, aKashida, 0, rText.getLength());
+    aDevice->Pop();
+    aPage.Stop();
+    return aPage;
+}
+
 std::vector<double> numbersAfter(const std::string& rContent, std::string_view rName)
 {
     std::vector<double> aValues;
@@ -122,10 +144,14 @@ class TextMappingTest : public test::BootstrapFixture
 public:
     void testWriterTwipFontSizeAndAdvances();
     void testWriterTwipFallbackAdvances();
+    void testLigatureAdvances();
+    void testCombiningMarkAdvances();
 
     CPPUNIT_TEST_SUITE(TextMappingTest);
     CPPUNIT_TEST(testWriterTwipFontSizeAndAdvances);
     CPPUNIT_TEST(testWriterTwipFallbackAdvances);
+    CPPUNIT_TEST(testLigatureAdvances);
+    CPPUNIT_TEST(testCombiningMarkAdvances);
     CPPUNIT_TEST_SUITE_END();
 };
 
@@ -159,6 +185,45 @@ void TextMappingTest::testWriterTwipFallbackAdvances()
     // accumulate the position of the first one.
     CPPUNIT_ASSERT_DOUBLES_EQUAL(aAdvances[0], aAdvances[1], 0.15);
     CPPUNIT_ASSERT_DOUBLES_EQUAL(4.94, aAdvances[0], 0.15);
+}
+
+void TextMappingTest::testLigatureAdvances()
+{
+    // A DX array whose last entry stays on the first character describes a
+    // three-character ligature cluster: 840 twips = 14.8167 mm for the whole run.
+    const std::string aContent = exportPage(ligaturePage(u"ffi"_ustr, { 840.0, 840.0, 840.0 }));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<double> aAdvances = numbersAfter(aContent, "DeltaX");
+    CPPUNIT_ASSERT_EQUAL(size_t(3), aAdvances.size());
+
+    // The zero advances of the cluster must be split over its characters.
+    double nTotal = 0.0;
+    for (double nAdvance : aAdvances)
+    {
+        CPPUNIT_ASSERT(nAdvance > 0.0);
+        nTotal += nAdvance;
+    }
+    // The whole run keeps the width VCL recorded for it.
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(14.8167, nTotal, 0.01);
+
+    // The first character no longer carries the whole cluster, and the last
+    // character of the cluster is not lost.
+    CPPUNIT_ASSERT(aAdvances[0] < nTotal);
+    CPPUNIT_ASSERT(aAdvances[2] > 0.0);
+}
+
+void TextMappingTest::testCombiningMarkAdvances()
+{
+    // A combining acute accent really has no advance of its own and must keep
+    // it: only the base character carries the width and moves on the baseline.
+    const std::string aContent = exportPage(ligaturePage(u"a\u0301"_ustr, { 280.0, 280.0 }));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<double> aAdvances = numbersAfter(aContent, "DeltaX");
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aAdvances.size());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(4.94, aAdvances[0], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aAdvances[1], 0.0001);
 }
 
 CPPUNIT_TEST_SUITE_REGISTRATION(TextMappingTest);

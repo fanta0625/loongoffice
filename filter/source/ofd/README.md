@@ -140,6 +140,8 @@ Calc 的原生打印语义因此原样保留（与 PDF 导出走同一条路径�
 
 字体高度和 dx 数组都是录制时的 map mode 逻辑单位（Writer 为 twip，Draw/Calc/Impress 通常为 1/100 mm），映射时统一换算为毫米。VCL 的 dx 数组是字符的**累积位置**，不是逐字宽度，`DeltaX` 必须写相邻位置之差；最后一个字符的宽度由最后一个位置减前一个位置得到。
 
+HarfBuzz 会把 `fi`、`ffi` 等连字排版成一个字形，VCL 因此只在连字簇的第一个字符上给出整簇宽度，后续字符的 advance 为 0。OFD 阅读器按 `TextCode` 的 `DeltaX` 逐字符定位，0 会让字符重叠或消失，所以映射器把连字簇的宽度按单字符测量的比例分摊到簇内各字符，整段文字的总宽度保持不变。组合标记、零宽空格/连接符、双向控制符等真正的零宽字符（Unicode 类别 `Mn`/`Me`/`Cf`/`Cc`）保留 0 advance；代理对在分摊前已合并为一个字符。含负 advance 的 RTL run 不做分摊，保持 VCL 记录的原始顺序。
+
 ### 文本装饰
 
 VCL 在 `OutputDevice::ImplDrawTextLines()` 里把下划线、删除线、上划线直接画到设备，不生成 `MetaTextLineAction`，因此这些装饰只能从 `FONT` 动作里的字体属性还原。映射器不依赖固定偏移，而是按字体度量计算（`TextLineMetrics`）：
