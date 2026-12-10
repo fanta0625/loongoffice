@@ -195,6 +195,17 @@ Doc_0/Res/image_N.png
 - 相同图片字节只写一次，多页共用同一 `ResourceID`。
 - ZIP 由 `filter/source/ofd/ofdpackage.cxx` 内的最小写入器生成（XML 用 deflate，图片存储）。
 
+### 文档元数据与 DocID
+
+- `OFD.xml` 的 `DocInfo` 写出文档的 `Title`/`Author`/`Subject`/`Keywords`，再写 `Creator=LoongOffice` 与 `CreatorVersion=26.2`；属性为空（或只有空白）时整个元素不写，不产生空节点。`Creator` 是产品名，永远不是文档作者。
+- 元数据取自 `XDocumentPropertiesSupplier`（Title/Author/Subject/Keywords，Keywords 用 `", "` 连接成一个文本节点，与 PDF 导出一致）。读取属性抛异常时只记日志，导出照常进行：元数据不影响导出成败。
+- `DocID` 是 32 位十六进制，不写全 0。它**由内容推导**，而不是随机 UUID：对 `DocInfo`（不含 `DocID` 本身）+ `Document.xml` + `PublicRes.xml` + `DocumentRes.xml` + 每页 `Content.xml` + 每张图片（名字与字节哈希）做 MD5，取 128 位十六进制。每段数据带长度前缀，避免相邻两段互换字节而摘要不变；ZIP 容器时间戳不参与摘要。
+  - 同一文档重复导出得到**相同** `DocID`（`OFD.xml` 逐字节相同），重导出可逐部件比较；随机 UUID 会让每次导出都成为“另一份文档”。
+  - 内容或 Title/Author/Subject/Keywords 任一变化都会得到**不同** `DocID`，可以区分同一文档的两个版本。
+  - 不用时钟和随机源，导出可复现；MD5 在这里只做 128 位内容扩散，不作为安全原语。
+  - 摘要失败或全 0（实际不可达）时回退为常量非 0 标识，绝不写出全 0 `DocID`。
+- `ofd-engine` 的 `ofd_document_metadata()`（`OFD_METADATA_TITLE`=1、`AUTHOR`=2、`SUBJECT`=3、`ABSTRACT`=4、`KEYWORDS`=5、`CREATOR`=6、`CREATOR_VERSION`=7…）能直接读到这些字段。
+
 ## 交付语义
 
 导出分阶段执行，任一阶段失败都整体放弃本次导出，**渲染失败不再产生任何目标文件**：

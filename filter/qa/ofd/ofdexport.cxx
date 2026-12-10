@@ -16,8 +16,15 @@
 #include <com/sun/star/awt/Size.hpp>
 #include <com/sun/star/awt/XDevice.hpp>
 #include <com/sun/star/awt/XGraphics.hpp>
+#include <com/sun/star/beans/NamedValue.hpp>
 #include <com/sun/star/beans/PropertyValue.hpp>
+#include <com/sun/star/beans/XPropertyContainer.hpp>
+#include <com/sun/star/document/XDocumentProperties.hpp>
+#include <com/sun/star/document/XDocumentPropertiesSupplier.hpp>
 #include <com/sun/star/document/XFilter.hpp>
+#include <com/sun/star/embed/XStorage.hpp>
+#include <com/sun/star/lang/Locale.hpp>
+#include <com/sun/star/util/DateTime.hpp>
 #include <com/sun/star/io/IOException.hpp>
 #include <com/sun/star/io/XOutputStream.hpp>
 #include <com/sun/star/lang/XComponent.hpp>
@@ -128,10 +135,88 @@ public:
     void SAL_CALL reset() override {}
 };
 
+/// Attributes of XDocumentProperties the OFD export does not read.
+#define MOCK_UNUSED_PROPERTY(TYPE, NAME)                                                    \
+    TYPE SAL_CALL get##NAME() override { return TYPE(); }                                   \
+    void SAL_CALL set##NAME(const TYPE&) override {}
+
+/** Document properties as the export reads them: Title, Author, Subject and
+    Keywords are stored, every other attribute and operation of the interface is
+    not supported. */
+class MockDocumentProperties final
+    : public cppu::WeakImplHelper<document::XDocumentProperties>
+{
+public:
+    OUString maTitle;
+    OUString maAuthor;
+    OUString maSubject;
+    uno::Sequence<OUString> maKeywords;
+
+    OUString SAL_CALL getTitle() override { return maTitle; }
+    void SAL_CALL setTitle(const OUString& rTitle) override { maTitle = rTitle; }
+    OUString SAL_CALL getAuthor() override { return maAuthor; }
+    void SAL_CALL setAuthor(const OUString& rAuthor) override { maAuthor = rAuthor; }
+    OUString SAL_CALL getSubject() override { return maSubject; }
+    void SAL_CALL setSubject(const OUString& rSubject) override { maSubject = rSubject; }
+    uno::Sequence<OUString> SAL_CALL getKeywords() override { return maKeywords; }
+    void SAL_CALL setKeywords(const uno::Sequence<OUString>& rKeywords) override
+    {
+        maKeywords = rKeywords;
+    }
+
+    MOCK_UNUSED_PROPERTY(OUString, Generator)
+    MOCK_UNUSED_PROPERTY(util::DateTime, CreationDate)
+    MOCK_UNUSED_PROPERTY(OUString, Description)
+    MOCK_UNUSED_PROPERTY(lang::Locale, Language)
+    MOCK_UNUSED_PROPERTY(OUString, ModifiedBy)
+    MOCK_UNUSED_PROPERTY(util::DateTime, ModificationDate)
+    MOCK_UNUSED_PROPERTY(OUString, PrintedBy)
+    MOCK_UNUSED_PROPERTY(util::DateTime, PrintDate)
+    MOCK_UNUSED_PROPERTY(OUString, TemplateName)
+    MOCK_UNUSED_PROPERTY(OUString, TemplateURL)
+    MOCK_UNUSED_PROPERTY(util::DateTime, TemplateDate)
+    MOCK_UNUSED_PROPERTY(OUString, AutoloadURL)
+    MOCK_UNUSED_PROPERTY(OUString, DefaultTarget)
+    MOCK_UNUSED_PROPERTY(uno::Sequence<beans::NamedValue>, DocumentStatistics)
+    // These three setters raise IllegalArgumentException, so they take their
+    // value by value.
+    sal_Int32 SAL_CALL getAutoloadSecs() override { return 0; }
+    void SAL_CALL setAutoloadSecs(sal_Int32) override {}
+    sal_Int16 SAL_CALL getEditingCycles() override { return 0; }
+    void SAL_CALL setEditingCycles(sal_Int16) override {}
+    sal_Int32 SAL_CALL getEditingDuration() override { return 0; }
+    void SAL_CALL setEditingDuration(sal_Int32) override {}
+
+    void SAL_CALL resetUserData(const OUString&) override {}
+    uno::Reference<beans::XPropertyContainer> SAL_CALL getUserDefinedProperties() override
+    {
+        return {};
+    }
+    void SAL_CALL loadFromStorage(const uno::Reference<embed::XStorage>&,
+                                  const uno::Sequence<beans::PropertyValue>&) override
+    {
+    }
+    void SAL_CALL loadFromMedium(const OUString&,
+                                 const uno::Sequence<beans::PropertyValue>&) override
+    {
+    }
+    void SAL_CALL storeToStorage(const uno::Reference<embed::XStorage>&,
+                                 const uno::Sequence<beans::PropertyValue>&) override
+    {
+    }
+    void SAL_CALL storeToMedium(const OUString&,
+                                const uno::Sequence<beans::PropertyValue>&) override
+    {
+    }
+};
+
+#undef MOCK_UNUSED_PROPERTY
+
 /** A document that renders a fixed number of pages into the render device and
     can fail or cancel on a given page. */
 class MockRenderable final
-    : public cppu::WeakImplHelper<view::XRenderable, lang::XComponent>
+    : public cppu::WeakImplHelper<view::XRenderable, lang::XComponent,
+                                  document::XDocumentPropertiesSupplier>
 {
 public:
     MockRenderable(sal_Int32 nPages, sal_Int32 nFailPage, sal_Int32 nCancelPage)
@@ -153,6 +238,13 @@ public:
     bool mbExportHiddenSlides = false;
     /// Selection the pagination was requested with, last call.
     uno::Any maSelection;
+    /// Document properties of this document; empty when it has none.
+    uno::Reference<document::XDocumentProperties> mxProperties;
+
+    uno::Reference<document::XDocumentProperties> SAL_CALL getDocumentProperties() override
+    {
+        return mxProperties;
+    }
 
     sal_Int32 SAL_CALL getRendererCount(const uno::Any& rSelection,
                                         const uno::Sequence<beans::PropertyValue>&) override
@@ -252,6 +344,9 @@ public:
     void testAllPagesHiddenCreatesNoTarget();
     void testDocumentIsTheDefaultSelection();
     void testSelectionIsForwarded();
+    void testDocumentMetadataIsExported();
+    void testEmptyMetadataWritesNoNodes();
+    void testRepeatedExportKeepsDocId();
 
     CPPUNIT_TEST_SUITE(ExportFilterTest);
     CPPUNIT_TEST(testRenderFailureKeepsExistingTarget);
@@ -272,6 +367,9 @@ public:
     CPPUNIT_TEST(testAllPagesHiddenCreatesNoTarget);
     CPPUNIT_TEST(testDocumentIsTheDefaultSelection);
     CPPUNIT_TEST(testSelectionIsForwarded);
+    CPPUNIT_TEST(testDocumentMetadataIsExported);
+    CPPUNIT_TEST(testEmptyMetadataWritesNoNodes);
+    CPPUNIT_TEST(testRepeatedExportKeepsDocId);
     CPPUNIT_TEST_SUITE_END();
 
 private:
@@ -685,6 +783,109 @@ void ExportFilterTest::testSelectionIsForwarded()
     CPPUNIT_ASSERT(xDocument->maSelection >>= aSelection);
     CPPUNIT_ASSERT_EQUAL(u"calc-selection"_ustr, aSelection);
     CPPUNIT_ASSERT(!readFileBytes(aTarget.GetURL()).empty());
+}
+
+void ExportFilterTest::testDocumentMetadataIsExported()
+{
+    // The DocInfo of OFD.xml carries the properties of the document, the same
+    // way the PDF export writes its document information.
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+
+    rtl::Reference<MockDocumentProperties> xProperties(new MockDocumentProperties);
+    xProperties->maTitle = u"OFD \u5143\u6570\u636e"_ustr;
+    xProperties->maAuthor = u"LoongOffice QA"_ustr;
+    xProperties->maSubject = u"C8 metadata"_ustr;
+    xProperties->maKeywords = { u"ofd"_ustr, u"metadata"_ustr };
+
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(1, -1, -1));
+    xDocument->mxProperties = xProperties.get();
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    CPPUNIT_ASSERT(xFilter->filter(descriptor(aTarget.GetURL())));
+
+    std::string aZip;
+    CPPUNIT_ASSERT(ofdtest::readAll(aTarget.GetURL(), aZip));
+    std::string aOfdXml;
+    CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "OFD.xml", aOfdXml));
+    CPPUNIT_ASSERT_EQUAL(std::string("OFD \u5143\u6570\u636e"), ofdtest::elementText(aOfdXml, "Title"));
+    CPPUNIT_ASSERT_EQUAL(std::string("LoongOffice QA"), ofdtest::elementText(aOfdXml, "Author"));
+    CPPUNIT_ASSERT_EQUAL(std::string("C8 metadata"), ofdtest::elementText(aOfdXml, "Subject"));
+    CPPUNIT_ASSERT_EQUAL(std::string("ofd, metadata"), ofdtest::elementText(aOfdXml, "Keywords"));
+    CPPUNIT_ASSERT_EQUAL(std::string("LoongOffice"), ofdtest::elementText(aOfdXml, "Creator"));
+    CPPUNIT_ASSERT(ofdtest::isDocId(ofdtest::elementText(aOfdXml, "DocID")));
+}
+
+void ExportFilterTest::testEmptyMetadataWritesNoNodes()
+{
+    // A document without properties (every mock document here) exports without
+    // empty DocInfo elements and still with a valid DocID.
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(1, -1, -1));
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+    CPPUNIT_ASSERT(xFilter->filter(descriptor(aTarget.GetURL())));
+
+    std::string aZip;
+    CPPUNIT_ASSERT(ofdtest::readAll(aTarget.GetURL(), aZip));
+    std::string aOfdXml;
+    CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "OFD.xml", aOfdXml));
+    CPPUNIT_ASSERT(aOfdXml.find("<ofd:Title>") == std::string::npos);
+    CPPUNIT_ASSERT(aOfdXml.find("<ofd:Author>") == std::string::npos);
+    CPPUNIT_ASSERT(aOfdXml.find("<ofd:Subject>") == std::string::npos);
+    CPPUNIT_ASSERT(aOfdXml.find("<ofd:Keywords>") == std::string::npos);
+    CPPUNIT_ASSERT(ofdtest::isDocId(ofdtest::elementText(aOfdXml, "DocID")));
+
+    // Empty property values of a real document behave the same way.
+    rtl::Reference<MockDocumentProperties> xProperties(new MockDocumentProperties);
+    xProperties->maTitle = u"  "_ustr;
+    rtl::Reference<MockRenderable> xSecondDocument(new MockRenderable(1, -1, -1));
+    xSecondDocument->mxProperties = xProperties.get();
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xSecondDocument.get()));
+    CPPUNIT_ASSERT(xFilter->filter(descriptor(aTarget.GetURL())));
+
+    CPPUNIT_ASSERT(ofdtest::readAll(aTarget.GetURL(), aZip));
+    CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "OFD.xml", aOfdXml));
+    CPPUNIT_ASSERT(aOfdXml.find("<ofd:Title>") == std::string::npos);
+    CPPUNIT_ASSERT(aOfdXml.find("<ofd:Author>") == std::string::npos);
+}
+
+void ExportFilterTest::testRepeatedExportKeepsDocId()
+{
+    // The DocID identifies the document, not the export run: exporting the same
+    // document twice produces the same identifier, so a re-export remains
+    // comparable part by part.
+    rtl::Reference<MockDocumentProperties> xProperties(new MockDocumentProperties);
+    xProperties->maTitle = u"OFD"_ustr;
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(2, -1, -1));
+    xDocument->mxProperties = xProperties.get();
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    auto docIdOf = [&xFilter](const OUString& rURL) {
+        CPPUNIT_ASSERT(xFilter->filter(descriptor(rURL)));
+        std::string aZip;
+        CPPUNIT_ASSERT(ofdtest::readAll(rURL, aZip));
+        std::string aOfdXml;
+        CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "OFD.xml", aOfdXml));
+        const std::string aDocId = ofdtest::elementText(aOfdXml, "DocID");
+        CPPUNIT_ASSERT(ofdtest::isDocId(aDocId));
+        return aDocId;
+    };
+
+    utl::TempFileNamed aFirstTarget;
+    aFirstTarget.EnableKillingFile();
+    utl::TempFileNamed aSecondTarget;
+    aSecondTarget.EnableKillingFile();
+    const std::string aFirst = docIdOf(aFirstTarget.GetURL());
+    CPPUNIT_ASSERT_EQUAL(aFirst, docIdOf(aSecondTarget.GetURL()));
+
+    // A changed document gets a new identifier.
+    xProperties->maTitle = u"OFD 2"_ustr;
+    CPPUNIT_ASSERT(aFirst != docIdOf(aFirstTarget.GetURL()));
 }
 
 CPPUNIT_TEST_SUITE_REGISTRATION(ExportFilterTest);

@@ -18,7 +18,7 @@
 #include <string_view>
 #include <vector>
 
-/// Minimal ZIP reader for the OFD packages of the export tests.
+/// Minimal ZIP reader and XML helpers for the OFD packages of the export tests.
 namespace ofdtest
 {
 inline bool readAll(const OUString& rURL, std::string& rContent)
@@ -102,6 +102,30 @@ inline std::string readPage(const std::string& rZip, sal_Int32 nPage)
     std::string aContent;
     readEntry(rZip, "Doc_0/Pages/Page_" + std::to_string(nPage) + "/Content.xml", aContent);
     return aContent;
+}
+
+/// Text content of the first ofd: element with the given name, empty when the
+/// part does not contain the element.
+inline std::string elementText(const std::string& rXml, std::string_view rName)
+{
+    const std::string aOpen = "<ofd:" + std::string(rName) + ">";
+    const size_t nStart = rXml.find(aOpen);
+    if (nStart == std::string::npos)
+        return {};
+    const size_t nText = nStart + aOpen.size();
+    const size_t nEnd = rXml.find("</ofd:" + std::string(rName) + ">", nText);
+    if (nEnd == std::string::npos)
+        return {};
+    return rXml.substr(nText, nEnd - nText);
+}
+
+/// A DocID is 32 hexadecimal digits and never the all zero identifier of an
+/// anonymous document.
+inline bool isDocId(const std::string& rDocId)
+{
+    return rDocId.size() == 32
+           && rDocId.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos
+           && rDocId.find_first_not_of('0') != std::string::npos;
 }
 }
 

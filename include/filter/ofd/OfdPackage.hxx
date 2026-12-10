@@ -190,7 +190,13 @@ struct ImageObject
 /** Writes an OFD package (OFD.xml, document part, page content and resources).
 
     The package is assembled in memory and written to the target in one step, so
-    an existing target file stays intact when writing fails or is cancelled. */
+    an existing target file stays intact when writing fails or is cancelled.
+
+    The DocInfo of OFD.xml carries the metadata of the document.  A property that
+    is empty (or only whitespace) is not written at all, because an empty
+    element would make readers show an empty value instead of none.  The DocID
+    is derived from the content of the package, see the comment of the
+    implementation. */
 class SAL_DLLPUBLIC Package
 {
 public:
@@ -209,6 +215,11 @@ public:
     void setTitle(const OUString& rTitle);
     void setCreator(const OUString& rCreator);
     void setAuthor(const OUString& rAuthor);
+    void setSubject(const OUString& rSubject);
+    /** Keywords of the document as one string; OFD.xml keeps them in a single
+        text node, so a caller joins its keyword list the way the PDF export
+        does. */
+    void setKeywords(const OUString& rKeywords);
 
     /** Starts a new page whose PhysicalBox is widthMM x heightMM. */
     void startPage(double widthMM, double heightMM);

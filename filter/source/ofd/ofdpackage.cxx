@@ -8,6 +8,7 @@
 #include <comphelper/processfactory.hxx>
 #include <osl/file.hxx>
 #include <osl/process.h>
+#include <rtl/digest.h>
 #include <rtl/math.hxx>
 #include <sal/log.hxx>
 #include <tools/stream.hxx>
@@ -282,9 +283,12 @@ struct Package::Impl
     };
     std::map<ImageKey, Image> images;
     std::vector<Warning> warnings;
+    /// DocInfo of OFD.xml; an empty value is not written.
     OUString title;
     OUString creator;
     OUString author;
+    OUString subject;
+    OUString keywords;
     bool failStoreForTest = false;
 
     sal_Int32 fontId(const TextRun& rRun)
@@ -343,9 +347,13 @@ Package::Package()
 
 Package::~Package() = default;
 
-void Package::setTitle(const OUString& rTitle) { m_impl->title = rTitle; }
-void Package::setCreator(const OUString& rCreator) { m_impl->creator = rCreator; }
-void Package::setAuthor(const OUString& rAuthor) { m_impl->author = rAuthor; }
+// A property that only holds whitespace counts as unset: it must not become an
+// empty element in OFD.xml, so the value is trimmed when it arrives.
+void Package::setTitle(const OUString& rTitle) { m_impl->title = rTitle.trim(); }
+void Package::setCreator(const OUString& rCreator) { m_impl->creator = rCreator.trim(); }
+void Package::setAuthor(const OUString& rAuthor) { m_impl->author = rAuthor.trim(); }
+void Package::setSubject(const OUString& rSubject) { m_impl->subject = rSubject.trim(); }
+void Package::setKeywords(const OUString& rKeywords) { m_impl->keywords = rKeywords.trim(); }
 
 void Package::startPage(double widthMM, double heightMM)
 {
@@ -700,31 +708,113 @@ void Package::addImage(const ImageObject& rObject)
 
 namespace
 {
-std::string buildOfdXml(const Package::Impl& rImpl)
+/// Product name that is written when a caller sets no creator at all; it is not
+/// the author of the document.
+constexpr std::u16string_view constCreator = u"LoongOffice";
+
+/// Writes one DocInfo element, but only when it carries a value.
+void appendDocInfoText(std::string& rOut, std::string_view rName, const OUString& rValue)
+{
+    if (rValue.isEmpty())
+        return;
+    rOut += "<ofd:";
+    rOut += rName;
+    rOut += ">";
+    rOut += escapeXml(rValue).getStr();
+    rOut += "</ofd:";
+    rOut += rName;
+    rOut += ">";
+}
+
+/// Everything of the DocInfo except the DocID.
+std::string buildDocInfo(const Package::Impl& rImpl)
+{
+    std::string out;
+    appendDocInfoText(out, "Title", rImpl.title);
+    appendDocInfoText(out, "Author", rImpl.author);
+    appendDocInfoText(out, "Subject", rImpl.subject);
+    appendDocInfoText(out, "Keywords", rImpl.keywords);
+    appendDocInfoText(out, "Creator",
+                      rImpl.creator.isEmpty() ? OUString(constCreator) : rImpl.creator);
+    out += "<ofd:CreatorVersion>26.2</ofd:CreatorVersion>";
+    return out;
+}
+
+/** The 32 character DocID of the document.
+
+    The OFD specification asks for a 32 character document identifier.  Instead
+    of a random value the writer derives it from the content: the identifier is
+    the hex form of the MD5 digest of the DocInfo, of the document part, of the
+    resources and of every page (and of the images).  The DocID itself and the
+    ZIP container are not part of the digest, so nothing is self referential and
+    the timestamp of the container does not change the identity.
+
+    Consequences, which the tests pin down:
+
+    - exporting the same document twice produces the same DocID, so a re-export
+      stays comparable part by part (a random UUID would make every export a
+      different document);
+    - any change of the content or of Title/Author/Subject/Keywords produces a
+      different DocID, so two versions of a document are told apart;
+    - no clock and no random source is involved, which also keeps the export
+      reproducible.
+
+    MD5 is not used as a security primitive here; it only has to spread the
+    content over 128 bits, which is exactly the width of a DocID. */
+std::string buildDocId(std::string_view rDocInfo, const std::vector<std::string>& rParts,
+                       const Package::Impl& rImpl)
+{
+    rtlDigest pDigest = rtl_digest_createMD5();
+    // A length prefix keeps two adjacent parts from exchanging bytes without
+    // changing the digest.
+    auto update = [pDigest](std::string_view rValue) {
+        const std::string aLength = std::to_string(rValue.size()) + ":";
+        rtl_digest_updateMD5(pDigest, aLength.data(), aLength.size());
+        rtl_digest_updateMD5(pDigest, rValue.data(), rValue.size());
+    };
+    update(rDocInfo);
+    for (const std::string& rPart : rParts)
+        update(rPart);
+    // The image bytes are not an XML part, their hash identifies the resource.
+    for (const auto& [key, image] : rImpl.images)
+    {
+        (void)key;
+        update(image.name);
+        update(std::to_string(hashBytes(image.data)));
+    }
+
+    static const char* const s_digits = "0123456789abcdef";
+    sal_uInt8 aDigest[RTL_DIGEST_LENGTH_MD5] = {};
+    const sal_uInt32 nLength = sizeof(aDigest);
+    std::string aDocId;
+    if (rtl_digest_getMD5(pDigest, aDigest, nLength) == rtl_Digest_E_None)
+    {
+        aDocId.reserve(nLength * 2);
+        for (sal_uInt32 i = 0; i < nLength; ++i)
+        {
+            aDocId += s_digits[aDigest[i] >> 4];
+            aDocId += s_digits[aDigest[i] & 0x0f];
+        }
+    }
+    rtl_digest_destroyMD5(pDigest);
+
+    // rtl_digest_getMD5() only fails on a programming error; an all zero value
+    // would read as "this document has no identifier".  Neither may produce an
+    // invalid DocID, and a constant is better than nothing.
+    if (aDocId.size() != 32 || aDocId.find_first_not_of('0') == std::string::npos)
+        aDocId = "00000000000000000000000000000001";
+    return aDocId;
+}
+
+std::string buildOfdXml(const Package::Impl& rImpl, std::string_view rDocId)
 {
     std::string out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
     out += "<ofd:OFD xmlns:ofd=\"";
     out += constNamespace;
     out += "\" Version=\"1.0\" DocType=\"OFD\"><ofd:DocBody><ofd:DocInfo><ofd:DocID>";
-    out += "00000000000000000000000000000000";
+    out += rDocId;
     out += "</ofd:DocID>";
-    if (!rImpl.title.isEmpty())
-    {
-        out += "<ofd:Title>";
-        out += escapeXml(rImpl.title).getStr();
-        out += "</ofd:Title>";
-    }
-    if (!rImpl.author.isEmpty())
-    {
-        out += "<ofd:Author>";
-        out += escapeXml(rImpl.author).getStr();
-        out += "</ofd:Author>";
-    }
-    out += "<ofd:Creator>";
-    out += escapeXml(rImpl.creator.isEmpty() ? std::u16string_view(u"LoongOffice")
-                                            : std::u16string_view(rImpl.creator))
-               .getStr();
-    out += "</ofd:Creator><ofd:CreatorVersion>26.2</ofd:CreatorVersion>";
+    out += buildDocInfo(rImpl);
     out += "</ofd:DocInfo>";
     out += "<ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot></ofd:DocBody></ofd:OFD>";
     return out;
@@ -869,15 +959,34 @@ bool Package::store(const OUString& rTargetURL, OUString& rError)
             rError = u"Unable to write the OFD package"_ustr;
             return false;
         }
+        // Every part is built once: the DocID is derived from them, and the
+        // package keeps exactly the parts the identifier was computed over.
+        const std::string aDocInfo = buildDocInfo(*m_impl);
+        const std::string aDocument = buildDocumentXml(*m_impl);
+        const std::string aPublicRes = buildPublicRes(*m_impl);
+        const std::string aDocumentRes = buildDocumentRes(*m_impl);
+        std::vector<std::string> aPageContents;
+        aPageContents.reserve(m_impl->pages.size());
+        for (const PageContent& rPage : m_impl->pages)
+            aPageContents.push_back(buildPageContent(rPage));
+
+        std::vector<std::string> aHashedParts;
+        aHashedParts.reserve(3 + aPageContents.size());
+        aHashedParts.push_back(aDocument);
+        aHashedParts.push_back(aPublicRes);
+        aHashedParts.push_back(aDocumentRes);
+        aHashedParts.insert(aHashedParts.end(), aPageContents.begin(), aPageContents.end());
+        const std::string aDocId = buildDocId(aDocInfo, aHashedParts, *m_impl);
+
         ZipWriter zip(stream);
-        zip.add("OFD.xml", toBytes(buildOfdXml(*m_impl)), true);
-        zip.add("Doc_0/Document.xml", toBytes(buildDocumentXml(*m_impl)), true);
-        zip.add("Doc_0/PublicRes.xml", toBytes(buildPublicRes(*m_impl)), true);
-        zip.add("Doc_0/DocumentRes.xml", toBytes(buildDocumentRes(*m_impl)), true);
-        for (size_t i = 0; i < m_impl->pages.size(); ++i)
+        zip.add("OFD.xml", toBytes(buildOfdXml(*m_impl, aDocId)), true);
+        zip.add("Doc_0/Document.xml", toBytes(aDocument), true);
+        zip.add("Doc_0/PublicRes.xml", toBytes(aPublicRes), true);
+        zip.add("Doc_0/DocumentRes.xml", toBytes(aDocumentRes), true);
+        for (size_t i = 0; i < aPageContents.size(); ++i)
         {
             zip.add("Doc_0/Pages/Page_" + std::to_string(i) + "/Content.xml",
-                    toBytes(buildPageContent(m_impl->pages[i])), true);
+                    toBytes(aPageContents[i]), true);
         }
         for (auto& [key, image] : m_impl->images)
         {

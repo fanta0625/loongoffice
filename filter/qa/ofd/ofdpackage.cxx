@@ -9,6 +9,8 @@
 
 #include <filter/ofd/OfdPackage.hxx>
 
+#include "zipreader.hxx"
+
 #include <osl/file.hxx>
 #include <tools/stream.hxx>
 #include <unotools/tempfile.hxx>
@@ -18,8 +20,6 @@
 #include <cppunit/plugin/TestPlugIn.h>
 #include <cppunit/TestFixture.h>
 
-#include <zlib.h>
-
 #include <cstring>
 #include <string>
 #include <vector>
@@ -28,85 +28,44 @@ using namespace css;
 
 namespace
 {
-bool readAll(const OUString& rURL, std::string& rContent)
-{
-    SvFileStream aStream(rURL, StreamMode::READ);
-    if (!aStream.IsOpen())
-        return false;
-    const sal_uInt64 nSize = aStream.remainingSize();
-    rContent.resize(nSize);
-    return nSize == 0 || aStream.ReadBytes(rContent.data(), nSize) == nSize;
-}
-
 bool contains(const std::string& rContent, std::string_view rNeedle)
 {
     return rContent.find(rNeedle) != std::string::npos;
 }
 
-sal_uInt16 read16(const std::string& rZip, size_t nPos)
+/// Adds one page with a single text object, so that the page content of two
+/// packages can differ in a controlled way.
+void addTextPage(filter::ofd::Package& rPackage, const OUString& rText)
 {
-    return sal_uInt16(sal_uInt8(rZip[nPos])) | (sal_uInt16(sal_uInt8(rZip[nPos + 1])) << 8);
+    rPackage.startPage(210.0, 297.0);
+    filter::ofd::TextObject aText;
+    aText.placement.set(10.0, 20.0, 60.0, 26.0);
+    aText.run.familyName = u"Liberation Serif"_ustr;
+    aText.run.size = 3.5;
+    filter::ofd::TextCode aCode;
+    aCode.text = rText;
+    aCode.x = 0.5;
+    aCode.y = 4.0;
+    aCode.advances.assign(size_t(rText.getLength()), 2.0);
+    aText.run.codes.push_back(aCode);
+    aText.fill.visible = true;
+    rPackage.addText(aText);
+    rPackage.endPage();
 }
 
-sal_uInt32 read32(const std::string& rZip, size_t nPos)
+/// Writes the package and returns the OFD.xml part of the container.
+std::string storeAndReadOfdXml(filter::ofd::Package& rPackage)
 {
-    return sal_uInt32(read16(rZip, nPos)) | (sal_uInt32(read16(rZip, nPos + 2)) << 16);
-}
-
-std::string inflateRaw(std::string_view rData)
-{
-    z_stream aStream{};
-    if (inflateInit2(&aStream, -MAX_WBITS) != Z_OK)
-        return {};
-    std::string aResult;
-    aResult.resize(rData.size() * 4 + 1024);
-    aStream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(rData.data()));
-    aStream.avail_in = rData.size();
-    for (;;)
-    {
-        aStream.next_out = reinterpret_cast<Bytef*>(aResult.data() + aStream.total_out);
-        aStream.avail_out = aResult.size() - aStream.total_out;
-        const int nStatus = inflate(&aStream, Z_NO_FLUSH);
-        if (nStatus == Z_STREAM_END)
-        {
-            aResult.resize(aStream.total_out);
-            break;
-        }
-        if (nStatus != Z_OK && nStatus != Z_BUF_ERROR)
-        {
-            aResult.clear();
-            break;
-        }
-        if (aStream.avail_out == 0)
-            aResult.resize(aResult.size() * 2);
-        else if (nStatus == Z_BUF_ERROR)
-            break;
-    }
-    inflateEnd(&aStream);
-    return aResult;
-}
-
-/// Reads one entry of the written package (the writer stores or deflates them).
-bool readEntry(const std::string& rZip, std::string_view rName, std::string& rContent)
-{
-    size_t nPos = 0;
-    while ((nPos = rZip.find("PK\x03\x04", nPos)) != std::string::npos)
-    {
-        const sal_uInt16 nMethod = read16(rZip, nPos + 8);
-        const sal_uInt32 nCompressed = read32(rZip, nPos + 18);
-        const sal_uInt16 nNameLength = read16(rZip, nPos + 26);
-        const sal_uInt16 nExtraLength = read16(rZip, nPos + 28);
-        const std::string_view aName(rZip.data() + nPos + 30, nNameLength);
-        const size_t nData = nPos + 30 + nNameLength + nExtraLength;
-        if (aName == rName)
-        {
-            const std::string_view aStored(rZip.data() + nData, nCompressed);
-            rContent = nMethod == 0 ? std::string(aStored) : inflateRaw(aStored);
-            return !rContent.empty();
-        }
-        nPos = nData + nCompressed;
-    }
-    return false;
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+    OUString aError;
+    CPPUNIT_ASSERT_MESSAGE(OUStringToOString(aError, RTL_TEXTENCODING_UTF8).getStr(),
+                           rPackage.store(aTarget.GetURL(), aError));
+    std::string aZip;
+    CPPUNIT_ASSERT(ofdtest::readAll(aTarget.GetURL(), aZip));
+    std::string aXml;
+    CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "OFD.xml", aXml));
+    return aXml;
 }
 }
 
@@ -117,11 +76,19 @@ public:
     void testPageGeometryAndResources();
     void testFailedStoreKeepsTarget();
     void testNamelessFontGetsFamily();
+    void testDocInfoMetadata();
+    void testDocInfoOmitsEmptyFields();
+    void testDocIdStaysForIdenticalContent();
+    void testDocIdChangesWithContent();
 
     CPPUNIT_TEST_SUITE(OfdPackageTest);
     CPPUNIT_TEST(testPageGeometryAndResources);
     CPPUNIT_TEST(testFailedStoreKeepsTarget);
     CPPUNIT_TEST(testNamelessFontGetsFamily);
+    CPPUNIT_TEST(testDocInfoMetadata);
+    CPPUNIT_TEST(testDocInfoOmitsEmptyFields);
+    CPPUNIT_TEST(testDocIdStaysForIdenticalContent);
+    CPPUNIT_TEST(testDocIdChangesWithContent);
     CPPUNIT_TEST_SUITE_END();
 };
 
@@ -186,7 +153,7 @@ void OfdPackageTest::testPageGeometryAndResources()
     CPPUNIT_ASSERT_EQUAL(sal_Int32(2), aPackage.getPageCount());
 
     std::string aContent;
-    CPPUNIT_ASSERT(readAll(aTarget.GetURL(), aContent));
+    CPPUNIT_ASSERT(ofdtest::readAll(aTarget.GetURL(), aContent));
     // The container holds the mandatory parts of an OFD package.
     CPPUNIT_ASSERT(contains(aContent, "OFD.xml"));
     CPPUNIT_ASSERT(contains(aContent, "Doc_0/Document.xml"));
@@ -196,7 +163,7 @@ void OfdPackageTest::testPageGeometryAndResources()
     CPPUNIT_ASSERT(contains(aContent, "Doc_0/Pages/Page_1/Content.xml"));
 
     std::string aDocument;
-    CPPUNIT_ASSERT(readEntry(aContent, "Doc_0/Document.xml", aDocument));
+    CPPUNIT_ASSERT(ofdtest::readEntry(aContent, "Doc_0/Document.xml", aDocument));
     // Page locations are relative to the document part.
     CPPUNIT_ASSERT(contains(aDocument, "BaseLoc=\"Pages/Page_0/Content.xml\""));
     CPPUNIT_ASSERT(contains(aDocument, "BaseLoc=\"Pages/Page_1/Content.xml\""));
@@ -205,7 +172,7 @@ void OfdPackageTest::testPageGeometryAndResources()
 
     // Every page keeps its own physical size, in millimetres.
     std::string aPage;
-    CPPUNIT_ASSERT(readEntry(aContent, "Doc_0/Pages/Page_0/Content.xml", aPage));
+    CPPUNIT_ASSERT(ofdtest::readEntry(aContent, "Doc_0/Pages/Page_0/Content.xml", aPage));
     CPPUNIT_ASSERT(contains(aPage, "<ofd:PhysicalBox>0 0 210 297</ofd:PhysicalBox>"));
     // Text is written as a text object with per character advances and colours.
     CPPUNIT_ASSERT(contains(aPage, "<ofd:TextObject"));
@@ -213,12 +180,12 @@ void OfdPackageTest::testPageGeometryAndResources()
     CPPUNIT_ASSERT(contains(aPage, "<ofd:FillColor ColorSpace=\"1\" Value=\"0 0 0\"/>"));
     CPPUNIT_ASSERT(contains(aPage, "<ofd:PathObject"));
     CPPUNIT_ASSERT(contains(aPage, "<ofd:ImageObject"));
-    CPPUNIT_ASSERT(readEntry(aContent, "Doc_0/Pages/Page_1/Content.xml", aPage));
+    CPPUNIT_ASSERT(ofdtest::readEntry(aContent, "Doc_0/Pages/Page_1/Content.xml", aPage));
     CPPUNIT_ASSERT(contains(aPage, "<ofd:PhysicalBox>0 0 148 210</ofd:PhysicalBox>"));
 
     // Images are written once and referenced from both pages.
     std::string aResources;
-    CPPUNIT_ASSERT(readEntry(aContent, "Doc_0/DocumentRes.xml", aResources));
+    CPPUNIT_ASSERT(ofdtest::readEntry(aContent, "Doc_0/DocumentRes.xml", aResources));
     CPPUNIT_ASSERT(contains(aResources, "Res/image_0.png"));
     CPPUNIT_ASSERT(!contains(aResources, "Res/image_1.png"));
 }
@@ -235,7 +202,7 @@ void OfdPackageTest::testFailedStoreKeepsTarget()
     CPPUNIT_ASSERT(aPackage.store(aTarget.GetURL(), aError));
 
     std::string aBefore;
-    CPPUNIT_ASSERT(readAll(aTarget.GetURL(), aBefore));
+    CPPUNIT_ASSERT(ofdtest::readAll(aTarget.GetURL(), aBefore));
     CPPUNIT_ASSERT(!aBefore.empty());
 
     // A failing export must not replace the existing file.
@@ -247,7 +214,7 @@ void OfdPackageTest::testFailedStoreKeepsTarget()
     CPPUNIT_ASSERT(!aError.isEmpty());
 
     std::string aAfter;
-    CPPUNIT_ASSERT(readAll(aTarget.GetURL(), aAfter));
+    CPPUNIT_ASSERT(ofdtest::readAll(aTarget.GetURL(), aAfter));
     CPPUNIT_ASSERT_EQUAL(aBefore, aAfter);
 }
 
@@ -279,9 +246,9 @@ void OfdPackageTest::testNamelessFontGetsFamily()
     CPPUNIT_ASSERT(aPackage.store(aTarget.GetURL(), aError));
 
     std::string aContent;
-    CPPUNIT_ASSERT(readAll(aTarget.GetURL(), aContent));
+    CPPUNIT_ASSERT(ofdtest::readAll(aTarget.GetURL(), aContent));
     std::string aResources;
-    CPPUNIT_ASSERT(readEntry(aContent, "Doc_0/PublicRes.xml", aResources));
+    CPPUNIT_ASSERT(ofdtest::readEntry(aContent, "Doc_0/PublicRes.xml", aResources));
     const OString aFallback
         = OUStringToOString(filter::ofd::fallbackFontFamily, RTL_TEXTENCODING_UTF8);
     CPPUNIT_ASSERT(contains(aResources, std::string("FontName=\"") + aFallback.getStr() + "\""));
@@ -295,6 +262,97 @@ void OfdPackageTest::testNamelessFontGetsFamily()
          nPos = aResources.find("<ofd:Font ", nPos + 1))
         ++nFonts;
     CPPUNIT_ASSERT_EQUAL(size_t(1), nFonts);
+}
+
+void OfdPackageTest::testDocInfoMetadata()
+{
+    // Title, author, subject and keywords reach the DocInfo of OFD.xml; the
+    // creator stays the product name and an XML hostile title is escaped.
+    filter::ofd::Package aPackage;
+    aPackage.setTitle(u"OFD \u5143\u6570\u636e & \u6807\u8bc6"_ustr);
+    aPackage.setAuthor(u"\u5f20\u4e09 <qa@example.org>"_ustr);
+    aPackage.setSubject(u"\u5143\u6570\u636e\u6d4b\u8bd5"_ustr);
+    aPackage.setKeywords(u"ofd, metadata"_ustr);
+    addTextPage(aPackage, u"OFD"_ustr);
+
+    const std::string aXml = storeAndReadOfdXml(aPackage);
+    CPPUNIT_ASSERT_EQUAL(std::string("OFD \u5143\u6570\u636e &amp; \u6807\u8bc6"),
+                         ofdtest::elementText(aXml, "Title"));
+    CPPUNIT_ASSERT_EQUAL(std::string("\u5f20\u4e09 &lt;qa@example.org&gt;"),
+                         ofdtest::elementText(aXml, "Author"));
+    CPPUNIT_ASSERT_EQUAL(std::string("\u5143\u6570\u636e\u6d4b\u8bd5"),
+                         ofdtest::elementText(aXml, "Subject"));
+    CPPUNIT_ASSERT_EQUAL(std::string("ofd, metadata"), ofdtest::elementText(aXml, "Keywords"));
+    // The creator is the product, not the author of the document.
+    CPPUNIT_ASSERT_EQUAL(std::string("LoongOffice"), ofdtest::elementText(aXml, "Creator"));
+    CPPUNIT_ASSERT_EQUAL(std::string("26.2"), ofdtest::elementText(aXml, "CreatorVersion"));
+
+    // The document carries a real identity: 32 hexadecimal digits, not zero.
+    const std::string aDocId = ofdtest::elementText(aXml, "DocID");
+    CPPUNIT_ASSERT_MESSAGE(aDocId, ofdtest::isDocId(aDocId));
+}
+
+void OfdPackageTest::testDocInfoOmitsEmptyFields()
+{
+    // A document without metadata writes no empty DocInfo elements: an empty
+    // element would make readers show an empty title instead of none.
+    filter::ofd::Package aPackage;
+    aPackage.setTitle(u"   "_ustr);
+    aPackage.setCreator(u""_ustr);
+    addTextPage(aPackage, u"OFD"_ustr);
+
+    const std::string aXml = storeAndReadOfdXml(aPackage);
+    CPPUNIT_ASSERT(!contains(aXml, "<ofd:Title>"));
+    CPPUNIT_ASSERT(!contains(aXml, "<ofd:Author>"));
+    CPPUNIT_ASSERT(!contains(aXml, "<ofd:Subject>"));
+    CPPUNIT_ASSERT(!contains(aXml, "<ofd:Keywords>"));
+    // An empty creator falls back to the product name.
+    CPPUNIT_ASSERT_EQUAL(std::string("LoongOffice"), ofdtest::elementText(aXml, "Creator"));
+    CPPUNIT_ASSERT(ofdtest::isDocId(ofdtest::elementText(aXml, "DocID")));
+}
+
+void OfdPackageTest::testDocIdStaysForIdenticalContent()
+{
+    // The DocID is derived from the content, so two exports of the same
+    // document carry the same identifier: a re-export stays comparable.
+    auto build = [](filter::ofd::Package& rPackage) {
+        rPackage.setTitle(u"OFD"_ustr);
+        rPackage.setAuthor(u"QA"_ustr);
+        addTextPage(rPackage, u"identical"_ustr);
+    };
+
+    filter::ofd::Package aFirst;
+    build(aFirst);
+    filter::ofd::Package aSecond;
+    build(aSecond);
+    const std::string aFirstXml = storeAndReadOfdXml(aFirst);
+    const std::string aSecondXml = storeAndReadOfdXml(aSecond);
+    const std::string aDocId = ofdtest::elementText(aFirstXml, "DocID");
+    CPPUNIT_ASSERT(ofdtest::isDocId(aDocId));
+    CPPUNIT_ASSERT_EQUAL(aDocId, ofdtest::elementText(aSecondXml, "DocID"));
+
+    // Storing the same package twice keeps the identifier as well.
+    const std::string aAgainXml = storeAndReadOfdXml(aFirst);
+    CPPUNIT_ASSERT_EQUAL(aDocId, ofdtest::elementText(aAgainXml, "DocID"));
+}
+
+void OfdPackageTest::testDocIdChangesWithContent()
+{
+    // A changed document must not keep the identifier of the previous version.
+    auto docIdOf = [](const OUString& rTitle, const OUString& rText) {
+        filter::ofd::Package aPackage;
+        aPackage.setTitle(rTitle);
+        addTextPage(aPackage, rText);
+        const std::string aDocId = ofdtest::elementText(storeAndReadOfdXml(aPackage), "DocID");
+        CPPUNIT_ASSERT(ofdtest::isDocId(aDocId));
+        return aDocId;
+    };
+
+    const std::string aOriginal = docIdOf(u"OFD"_ustr, u"content"_ustr);
+    // Only the metadata changes.
+    CPPUNIT_ASSERT(aOriginal != docIdOf(u"OFD 2"_ustr, u"content"_ustr));
+    // Only the page content changes.
+    CPPUNIT_ASSERT(aOriginal != docIdOf(u"OFD"_ustr, u"changed"_ustr));
 }
 
 CPPUNIT_TEST_SUITE_REGISTRATION(OfdPackageTest);

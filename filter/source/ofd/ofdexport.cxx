@@ -12,12 +12,15 @@
 #include <com/sun/star/awt/Size.hpp>
 #include <com/sun/star/awt/XDevice.hpp>
 #include <com/sun/star/beans/PropertyValue.hpp>
+#include <com/sun/star/document/XDocumentProperties.hpp>
+#include <com/sun/star/document/XDocumentPropertiesSupplier.hpp>
 #include <com/sun/star/io/XOutputStream.hpp>
 #include <com/sun/star/view/XRenderable.hpp>
 
 #include <comphelper/propertyvalue.hxx>
 #include <comphelper/scopeguard.hxx>
 #include <comphelper/sequence.hxx>
+#include <comphelper/string.hxx>
 #include <cppuhelper/supportsservice.hxx>
 #include <osl/file.hxx>
 #include <sal/log.hxx>
@@ -91,6 +94,52 @@ void setOptionValue(uno::Sequence<beans::PropertyValue>& rOptions, const OUStrin
             pOptions[i].Value = rValue;
             return;
         }
+    }
+}
+
+/// Product name of the export; it is not the author of the document.
+constexpr std::u16string_view constCreator = u"LoongOffice";
+
+/** Copies the metadata of the document into the package.
+
+    OFD.xml carries a DocInfo, so the title, the author, the subject and the
+    keywords of the document are exported the way the PDF export fills its
+    document information.  A property without a value is not written at all, and
+    a document that does not expose its properties still exports: metadata never
+    decides whether an export succeeds. */
+void applyDocumentProperties(const uno::Reference<lang::XComponent>& rDocument,
+                             Package& rPackage)
+{
+    rPackage.setCreator(OUString(constCreator));
+    try
+    {
+        uno::Reference<document::XDocumentPropertiesSupplier> xSupplier(rDocument, uno::UNO_QUERY);
+        if (!xSupplier.is())
+            return;
+        uno::Reference<document::XDocumentProperties> xProperties
+            = xSupplier->getDocumentProperties();
+        if (!xProperties.is())
+            return;
+        const OUString aTitle = xProperties->getTitle();
+        const OUString aAuthor = xProperties->getAuthor();
+        rPackage.setTitle(aTitle);
+        rPackage.setAuthor(aAuthor);
+        rPackage.setSubject(xProperties->getSubject());
+        // OFD.xml keeps the keywords in one text node, like the PDF export keeps
+        // its keyword list.
+        rPackage.setKeywords(comphelper::string::convertCommaSeparated(xProperties->getKeywords()));
+        debugLog(u"ofd-export: title=\""_ustr + aTitle + u"\", author=\""_ustr + aAuthor
+                 + u"\""_ustr);
+    }
+    catch (const uno::Exception& rError)
+    {
+        // A document without usable property access must still export.
+        SAL_WARN("filter.ofd", "Unable to read the document properties: " << errorText(rError));
+        debugLog(u"ofd-export: exporting without document metadata: "_ustr + errorText(rError));
+    }
+    catch (...)
+    {
+        debugLog(u"ofd-export: exporting without document metadata: unknown error"_ustr);
     }
 }
 
@@ -504,7 +553,7 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
         return fail(u"page-count"_ustr, 0,
                     u"Every page of the document was skipped, there is nothing to export"_ustr);
 
-    aPackage.setCreator(u"LoongOffice"_ustr);
+    applyDocumentProperties(mxDocument, aPackage);
 
     // Test hook: the acceptance suite checks that a failed export leaves the
     // previous target content untouched.
