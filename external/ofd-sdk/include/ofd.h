@@ -231,9 +231,17 @@ typedef struct ofd_draw_object {
      * rotation_degrees for horizontal text. ReadDirection 90/270 advances the
      * run across the glyph's own x axis, so rotation_degrees (the glyph angle)
      * and this value differ by 90 degrees; a consumer that lays text out along
-     * its own x axis rotates the shape by this angle. Zero when the library
-     * still reports ABI 1. */
+     * its own x axis rotates the shape by this angle, and ReadDirection 180/270
+     * advance against the axis, so this value follows that sense too. A run of
+     * one glyph has no run axis of its own: its shape takes rotation_degrees.
+     * Zero when the library still reports ABI 1. */
     double text_direction_degrees;
+    /* Extra rotation of every glyph about its own origin, in degrees (the OFD
+     * CharDirection attribute). The renderer turns each glyph by this angle on
+     * top of the object matrix, so a consumer that lays text out itself adds it
+     * to rotation_degrees; the run direction is unaffected because the glyph
+     * turns in place. */
+    int32_t char_direction_degrees;
 } ofd_draw_object;
 
 /* Emits the objects of a page in paint order, in page millimetres. Every

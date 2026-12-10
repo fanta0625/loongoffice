@@ -164,6 +164,7 @@ OfdDrawRecord::OfdDrawRecord(const OfdDrawObject& source)
     Item.baseline_mm = source.baseline_mm;
     Item.rotation_degrees = source.rotation_degrees;
     Item.text_direction_degrees = source.text_direction_degrees;
+    Item.char_direction_degrees = source.char_direction_degrees;
     Item.dash_mm = source.dash_mm;
     Item.gap_mm = source.gap_mm;
     Item.fill_angle_tenths = source.fill_angle_tenths;
@@ -942,6 +943,9 @@ std::vector<rtl::Reference<SdrObject>> importOfdSplitText(SdrModel& model, const
     constexpr double pi = 3.14159265358979323846;
     const double radians = item.text_direction_degrees * pi / 180;
     const double stepX = std::cos(radians), stepY = std::sin(radians);
+    // Each glyph of the run turns by its own CharDirection on top of the matrix
+    // angle, exactly like the reader rotates every glyph about its own origin.
+    const double glyphAngle = item.rotation_degrees + item.char_direction_degrees;
     double penX = item.bounds.x;
     double penY = item.baseline_mm;
     std::vector<rtl::Reference<SdrObject>> objects;
@@ -975,9 +979,9 @@ std::vector<rtl::Reference<SdrObject>> importOfdSplitText(SdrModel& model, const
         object->SetSnapRect(box);
         // Draw measures a positive shape rotation counter-clockwise on screen,
         // the OFD matrix angle clockwise (y axis down), so the angle is negated.
-        if (item.rotation_degrees)
+        if (glyphAngle)
             object->SdrAttrObj::NbcRotate(Point(drawUnit(penX), drawUnit(penY)),
-                                          Degree100(std::lround(-item.rotation_degrees * 100)));
+                                          Degree100(std::lround(-glyphAngle * 100)));
         objects.push_back(std::move(object));
         penX += advance / 100 * stepX;
         penY += advance / 100 * stepY;
@@ -999,8 +1003,23 @@ std::vector<rtl::Reference<SdrObject>> importOfdText(SdrModel& model, const OfdD
     const auto charScale = static_cast<sal_uInt16>(std::lround(item.char_scale * 100));
     const double widthScale = charScale / 100.0;
     const double runAngle = item.text_direction_degrees;
-    if (std::abs(item.rotation_degrees - runAngle) > 0.5 && text.getLength() > 1)
+    // The angle a single shape takes: the matrix angle plus the glyph's own
+    // CharDirection turn, which the reader applies about each glyph origin.
+    const double glyphAngle = item.rotation_degrees + item.char_direction_degrees;
+    // Only a run of several glyphs needs one shape per character: a single
+    // glyph is turned by rotating its shape. The run direction of a lone glyph
+    // is just the matrix' local y axis and says nothing about how the glyph
+    // faces, so the two angles always differ by 90 degrees for punctuation and
+    // the lone CJK characters Foxit writes as separate objects of a rotated
+    // line (see the circled characters of 10页.ofd); rotating such a shape by
+    // the run direction left that glyph upright.
+    const bool glyphOffRunAxis = std::abs(glyphAngle - runAngle) > 0.5;
+    if (glyphOffRunAxis && text.getLength() > 1)
         return importOfdSplitText(model, item, text, font, metric, charScale);
+    // A run that fits in one shape faces one direction, so its shape follows
+    // the glyph angle; that equals the run direction unless the run is a single
+    // glyph.
+    const double shapeAngle = glyphOffRunAxis ? glyphAngle : runAngle;
 
     auto width = std::lround(device->GetTextWidth(text) * widthScale);
     KernArray advances;
@@ -1061,9 +1080,9 @@ std::vector<rtl::Reference<SdrObject>> importOfdText(SdrModel& model, const OfdD
     }
     object->SetSnapRect(bounds);
     // See importOfdSplitText(): the OFD angle counts clockwise on screen.
-    if (runAngle)
+    if (shapeAngle)
         object->SdrAttrObj::NbcRotate(Point(drawUnit(item.bounds.x), drawUnit(item.baseline_mm)),
-                                     Degree100(std::lround(-runAngle * 100)));
+                                     Degree100(std::lround(-shapeAngle * 100)));
     return {std::move(object)};
 }
 
@@ -1212,11 +1231,12 @@ void OfdPageImport::appendText(const OfdDrawObject& item)
     const auto text = OUString::fromUtf8(utf8);
     if (text.isEmpty())
         return;
-    if (item.rotation_degrees || std::any_of(text.getStr(), text.getStr() + text.getLength(),
-                                    [](sal_Unicode ch) {
-                                        return (ch >= 0xd800 && ch <= 0xdfff)
-                                            || (ch >= 0x0590 && ch <= 0x097f);
-                                    }))
+    if (item.rotation_degrees || item.char_direction_degrees
+        || std::any_of(text.getStr(), text.getStr() + text.getLength(),
+                       [](sal_Unicode ch) {
+                           return (ch >= 0xd800 && ch <= 0xdfff)
+                                  || (ch >= 0x0590 && ch <= 0x097f);
+                       }))
     {
         flushText();
         for (auto& object : importOfdText(Page.getSdrModelFromSdrPage(), item))

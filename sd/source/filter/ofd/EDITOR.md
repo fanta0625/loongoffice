@@ -69,6 +69,20 @@
 旋转，无法只转字符，因此这是唯一能同时保持可编辑和外观一致的表示；代价是这类行文在
 “导航”里会看到较多小文本框。
 
+只有一个字的文本对象不拆：单字没有“行文方向”可言（它的行文轴就是矩阵的 local y），
+上述两个角度必然相差 90°，直接按字形角度旋转整个文本框即可。Foxit 把旋转行的标点、
+以及 `10页.ofd` 带圈字符里的每个字、作者行的“唐”、`0 行` 的“行”都写成这样的独立单字
+对象；早先只对多字行文拆分，这些单字因此按行文方向（页面横向）摆放而正面朝上，与阅读
+模式里“平躺、字头朝左”的字形不符。
+
+字形角度是**矩阵角度加 `CharDirection`**：阅读器把每个字绕自己的原点再转
+`char_direction_degrees`（ABI 1 里新增的字段，见 `SDK_MIGRATION.md`），行文方向不受影响
+（字在原地转）。因此拆字时每个对象按 `rotation_degrees + char_direction_degrees` 旋转，
+单字同理；带 `CharDirection` 的文本对象也不参与相邻行文合并（`appendText()` 立即输出），
+否则一个 Draw 文本框无法表达逐字旋转。
+
+文本框的原点是**第一个字的字原点**（`bounds.x`/`baseline_mm`），逐字排布时笔从这里出发：引擎保证这一点，包括 Foxit 那种“字形挂在原点之前”的竖直行文——此时 `bounds.x` 仍是第一个字的原点，而不是 `Boundary` 前缘再往前一个字的位置。按前缘摆放会让整行沿行文方向差一个字，表现为文字压不上自己那排虚线下划线、拼音指南里的小字与所属汉字错位（第七页那类内容）。
+
 注意 OFD 的角度按屏幕顺时针计，Draw 的 `NbcRotate` 正角为逆时针，所以传参取负。
 
 ## 阅读瓦片与超采样
@@ -111,4 +125,5 @@
 
 - `make CppunitTest_sd_ofd_edit_test`：功能覆盖（当前页优先、重复请求合并、切页保留编辑、保存屏障、重开校验、转换中销毁文档、提交失败回滚与重试、裁剪形状保持阅读器可见区域、全部转换后增删页与重排保存、部分转换时重排并删除预览页、复制预览页后的转换与导航身份、复制带锚点的目标页并验证重开后的跳转（`testDuplicatedTargetPageKeepsTheOriginalLinkTarget`）、删除目标页后清除失效跳转且保留用户书签（`testDeletedTargetPageDropsTheLinkAction`）、删除原页只留副本时同样清除（`testDeletedTargetPageWithACopyDropsTheLinkAction`）、用户在导入链接上重设跳转不被清理（`testRetargetedImportedLinkKeepsTheUserJump`）、带目录样本的首次另存与再次保存、页结构变化后的 OFD 导出）。裁剪回归样本 `sd/qa/unit/data/ofd/clip-shapes.ofd` 由 `validation/make-ofd-clip-sample.py` 生成（固定时间戳，可重复生成）。目录样本 `sd/qa/unit/data/ofd/deferred-edit-nav.ofd` 由 `validation/make-ofd-nav-sample.py` 从 `deferred-edit.ofd` 注入 `<ofd:Outlines>` 生成：四个条目（Cover/Chapter 1/Section 1.1/Appendix，深度 0/0/1/0，目标页 1/2/3/4），ABI 1 的 `ofd_visit_navigation` 能读出这四项，因此首次另存会写入导航属性，第二次保存会命中「属性已存在」的路径。
 - `LO_OFD_PERF_FILE=/path/x.ofd LO_OFD_PERF_PAGE=9 SAL_LOG="+INFO.sd.ofd" make CppunitTest_sd_ofd_edit_test CPPUNIT_TEST_NAME=testConversionTiming`：打印 `ofd timing:` 并输出 `ofd-edit-parse`/`ofd-edit-batch`/`ofd-edit-ready` 计时。
-- `validation/` 下的脚本：同步/异步 ODG 等价比较、整文件耗时对比、驱动原生 UI 的 UNO 验收脚本，以及 `make-ofd-link-sample.py`（在四页样本上注入 `Goto/Dest` 链接，`links` 为跨页、`self` 为自引用；`attachment` 变体尚未跑通，见下）和 `make-ofd-clip-sample.py`（生成 `clip-shapes.ofd`：只有 `<Clips>` 的路径、矩形/非矩形裁剪、带 CTM 的矩形与非矩形裁剪、完全裁掉的对象）。
+- `testRotatedTextKeepsTheGlyphAngle`：转换 `sd/qa/unit/data/ofd/rotated-text.ofd`（由 `validation/make-ofd-rotated-sample.py` 生成，固定时间戳可重复生成）后检查页面里每个文字对象的旋转角（归一化到 0…180°）：`AB` 为 0，旋转行的单字“，”/“行”、`CharDirection="90"` 的单字“唐”和两字的“带圈”都是 90°（9000）。单字对象按行文方向摆放（0°）会让这个用例失败。
+- `validation/` 下的脚本：同步/异步 ODG 等价比较、整文件耗时对比、驱动原生 UI 的 UNO 验收脚本，以及 `make-ofd-rotated-sample.py`、`make-ofd-link-sample.py`（在四页样本上注入 `Goto/Dest` 链接，`links` 为跨页、`self` 为自引用；`attachment` 变体尚未跑通，见下）和 `make-ofd-clip-sample.py`（生成 `clip-shapes.ofd`：只有 `<Clips>` 的路径、矩形/非矩形裁剪、带 CTM 的矩形与非矩形裁剪、完全裁掉的对象）。

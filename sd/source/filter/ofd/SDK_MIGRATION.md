@@ -7,6 +7,13 @@
 例如 Foxit 用 `CTM = rotate(-90)` + `ReadDirection="90"` 表示“行文向右、字形各转
 −90°”的标签和标题。可编辑导入据此按字拆成多个文本对象：每个字按 `rotation_degrees`
 旋转、沿 `text_direction_degrees` 排布，因此与阅读模式外观一致（见 `EDITOR.md`）。
+只有一个字的对象不拆，直接按 `rotation_degrees` 旋转整个文本框。
+
+同一处新增 `int32_t char_direction_degrees`（同样追加在结构体末尾）：OFD 的
+`CharDirection`，阅读器把每个字绕自己的原点再转这个角度，行文方向不变。可编辑导入把它
+加到字形角度上（`rotation_degrees + char_direction_degrees`），带该属性的文本对象不参与
+相邻行文合并。开发阶段 ABI 仍为 1：`ofd_abi_version()` 与 `sd/inc/ofdsdk.hxx` 的
+`ABI_VERSION` 都不变，SDK 与 LoongOffice 必须用同一次构建。
 
 开发阶段 ABI 仍为 1，字段直接加在结构体末尾；`ofd_abi_version()` 与
 `sd/inc/ofdsdk.hxx` 的 `ABI_VERSION` 都不变。SDK 与 LoongOffice 必须使用同一次构建，

@@ -10,11 +10,13 @@
 #include <test/unoapi_test.hxx>
 #include <unotest/macros_test.hxx>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <thread>
+#include <vector>
 
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
@@ -30,12 +32,14 @@
 #include <sfx2/viewfrm.hxx>
 #include <svl/stritem.hxx>
 #include <svl/intitem.hxx>
+#include <tools/degree.hxx>
 #include <tools/urlobj.hxx>
 
 #include <svx/svdorect.hxx>
 #include <svx/svdograf.hxx>
 #include <svx/svdogrp.hxx>
 #include <svx/svdopath.hxx>
+#include <svx/svdotext.hxx>
 #include <svx/sdgcpitm.hxx>
 #include <svx/xfillit0.hxx>
 #include <svx/svdview.hxx>
@@ -1771,6 +1775,59 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testExportAfterPageStructureChanges)
     CPPUNIT_ASSERT(objectCount(*doc.GetSdPage(3, PageKind::Standard)) > 1);
     view.HideSdrPage();
     controller->ForgetView(view);
+}
+
+// A run whose glyphs are turned away from the run axis cannot be one Draw text
+// object: a Draw text object turns all of its characters at once. The editable
+// import therefore uses one shape per character, and a lone glyph - the
+// punctuation and the CJK characters Foxit writes as separate objects of a
+// rotated line - must be turned by rotating its single shape. Its shape used to
+// follow the run direction, which is page horizontal for these runs, so the
+// glyph stayed upright.
+CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testRotatedTextKeepsTheGlyphAngle)
+{
+    SdDrawDocument& doc = loadOfd(u"ofd/rotated-text.ofd"_ustr);
+    auto* shell = doc.GetDocSh();
+    CPPUNIT_ASSERT(shell);
+    auto* controller = doc.GetOfdFastDocument();
+    CPPUNIT_ASSERT(controller);
+    SdrPage* page = doc.GetSdPage(0, PageKind::Standard);
+    CPPUNIT_ASSERT(page);
+    SdrView view(doc);
+    comphelper::ScopeGuard forget([&] { controller->ForgetView(view); });
+    view.ShowSdrPage(page);
+    // Reading mode is only UI read-only; the edit command clears it and the
+    // current page is converted on demand.
+    shell->SetReadOnlyUI(true);
+    controller->SetEditMode(false);
+    controller->RequestCurrentPage(view);
+    shell->SetReadOnlyUI(false);
+    controller->SetEditMode(true);
+    controller->RequestCurrentPage(view);
+    waitForReady(*controller, view, *page, std::chrono::seconds(120));
+
+    std::vector<sal_Int32> angles;
+    for (sal_uInt32 index = 0; index < page->GetObjCount(); ++index)
+    {
+        auto* text = dynamic_cast<SdrTextObj*>(page->GetObj(index));
+        if (!text)
+            continue;
+        // Only the magnitude is checked: the sign just says which way Draw
+        // counts a positive shape rotation, and the stored angle is normalized
+        // to [0, 360) so a turn in the other direction shows up as 270 degrees.
+        sal_Int32 angle = text->GetRotateAngle().get() % 36000;
+        if (angle < 0)
+            angle += 36000;
+        angles.push_back(std::min(angle, 36000 - angle));
+    }
+    std::sort(angles.begin(), angles.end());
+    // "AB" stays upright. The single "，" and "行" of a rotated line, the single
+    // "唐" turned by CharDirection="90", and both glyphs of "带圈" are turned 90
+    // degrees, which is the glyph angle of the sample (CTM = rotate(-90)).
+    const std::vector<sal_Int32> expected{ 0, 9000, 9000, 9000, 9000, 9000 };
+    CPPUNIT_ASSERT_EQUAL(expected.size(), angles.size());
+    for (size_t index = 0; index < expected.size(); ++index)
+        CPPUNIT_ASSERT_EQUAL(expected[index], angles[index]);
 }
 
 CPPUNIT_PLUGIN_IMPLEMENT();
