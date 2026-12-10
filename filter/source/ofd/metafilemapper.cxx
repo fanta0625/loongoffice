@@ -73,6 +73,38 @@ double toMM(tools::Long nValue, const MapMode& rMapMode, bool bVertical)
     return (bVertical ? aSize.Height() : aSize.Width()) * constMMPerLogical;
 }
 
+/** Font with its height expressed in 1/100 mm.
+
+    VCL interprets a font height as a logical coordinate of the output device
+    (see OutputDevice::ImplLogicToDevicePixel), so the metafile records the
+    point size in the unit of its map mode.  Writer records the page in twips,
+    which is why a 14 pt font is stored as 280; using the number directly as
+    1/100 mm would make the text about 43 % of its real size. */
+vcl::Font fontToMM(const vcl::Font& rFont, const MapMode& rMapMode)
+{
+    vcl::Font aFont(rFont);
+    aFont.SetFontSize(OutputDevice::LogicToLogic(
+        rFont.GetFontSize(), rMapMode, MapMode(MapUnit::Map100thMM)));
+    return aFont;
+}
+
+/** Converts a VCL DX array (cumulative character positions) into the per
+    character advances of OFD's DeltaX.  The last entry of a DX array is the
+    right edge of the last character, so the differences cover every character
+    including the last one. */
+std::vector<double> toAdvances(const std::vector<double>& rPositions, double nUnitMM)
+{
+    std::vector<double> aAdvances(rPositions.size());
+    double nPrevious = 0.0;
+    for (size_t i = 0; i < rPositions.size(); ++i)
+    {
+        const double nPosition = rPositions[i] * nUnitMM;
+        aAdvances[i] = nPosition - nPrevious;
+        nPrevious = nPosition;
+    }
+    return aAdvances;
+}
+
 basegfx::B2DRange toMM(const tools::Rectangle& rRect, const MapMode& rMapMode)
 {
     const basegfx::B2DPoint aFirst = toMM(rRect.TopLeft(), rMapMode);
@@ -782,7 +814,7 @@ void MetaFileMapper::Impl::addGlyphOutlines(const OUString& rText,
 {
     ScopedVclPtrInstance<VirtualDevice> aDevice;
     aDevice->SetMapMode(MapMode(MapUnit::Map100thMM));
-    vcl::Font aFont(rState.font);
+    vcl::Font aFont(fontToMM(rState.font, rState.mapMode));
     aFont.SetAlignment(ALIGN_BASELINE);
     aDevice->SetFont(aFont);
     basegfx::B2DPolyPolygonVector aGlyphs;
@@ -832,23 +864,22 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
     const vcl::Font& rFont = rState.font;
     ScopedVclPtrInstance<VirtualDevice> aDevice;
     aDevice->SetMapMode(MapMode(MapUnit::Map100thMM));
-    aDevice->SetFont(rFont);
+    const vcl::Font aMMFont = fontToMM(rFont, rState.mapMode);
+    aDevice->SetFont(aMMFont);
     const FontMetric aMetric = aDevice->GetFontMetric();
     const double nAscent = std::abs(aMetric.GetAscent()) * constMMPerLogical;
     const double nDescent = std::abs(aMetric.GetDescent()) * constMMPerLogical;
-    const double nSize = std::abs(rFont.GetFontSize().Height()) * constMMPerLogical;
+    const double nSize = std::abs(aMMFont.GetFontSize().Height()) * constMMPerLogical;
     if (nSize <= 0.0)
         return;
 
     std::vector<double> aAdvances = rAdvances;
     if (aAdvances.size() != static_cast<size_t>(rText.getLength()))
     {
-        KernArray aWidths;
-        aDevice->GetTextArray(rText, &aWidths);
-        aAdvances.assign(static_cast<size_t>(rText.getLength()), 0.0);
-        for (sal_Int32 i = 0; i < rText.getLength(); ++i)
-            if (i < static_cast<sal_Int32>(aWidths.size()))
-                aAdvances[size_t(i)] = aWidths[i] * constMMPerLogical;
+        KernArray aPositions;
+        aDevice->GetTextArray(rText, &aPositions);
+        aAdvances = toAdvances(aPositions, constMMPerLogical);
+        aAdvances.resize(static_cast<size_t>(rText.getLength()), 0.0);
     }
 
     // OFD advances are per character, so surrogate pairs are merged.
@@ -1160,9 +1191,10 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
             const KernArray& rDXArray = rArray.GetDXArray();
             if (static_cast<sal_Int32>(rDXArray.size()) == aText.getLength())
             {
-                aAdvances.resize(size_t(aText.getLength()));
+                std::vector<double> aPositions(size_t(aText.getLength()));
                 for (sal_Int32 i = 0; i < aText.getLength(); ++i)
-                    aAdvances[size_t(i)] = toMM(rDXArray[i], rState.mapMode, false);
+                    aPositions[size_t(i)] = toMM(rDXArray[i], rState.mapMode, false);
+                aAdvances = toAdvances(aPositions, 1.0);
             }
             addTextObject(aText, toMM(rArray.GetPoint(), rState.mapMode), aAdvances, rState);
             return;

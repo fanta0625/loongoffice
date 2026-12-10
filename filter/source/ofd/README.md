@@ -118,7 +118,9 @@ Calc 的原生打印语义因此原样保留（与 PDF 导出走同一条路径�
 
 | 绘制操作（VCL metafile） | OFD 元素 | 说明 |
 |---|---|---|
-| `TEXTARRAY` / `TEXT` / `STRETCHTEXT` | `TextObject` | `Size` 为字体高度（mm），`DeltaX` 写逐字宽度（由记录的 dx 数组得到，缺少时用同字体度量），`Weight`/`Italic`、`FillColor`/`StrokeColor` | 
+| `TEXTARRAY` / `TEXT` / `STRETCHTEXT` | `TextObject` | `Size` 为字体高度（mm），`DeltaX` 写逐字宽度（由记录的 dx 数组得到，缺少时用同字体度量），`Weight`/`Italic`、`FillColor`/`StrokeColor` |
+
+字体高度和 dx 数组都是录制时的 map mode 逻辑单位（Writer 为 twip，Draw/Calc/Impress 通常为 1/100 mm），映射时统一换算为毫米。VCL 的 dx 数组是字符的**累积位置**，不是逐字宽度，`DeltaX` 必须写相邻位置之差；最后一个字符的宽度由最后一个位置减前一个位置得到。
 | 字体为轮廓（`Font::IsOutline`，Draw 的「空心字」） | `PathObject` | 用 `OutputDevice::GetTextOutlines()` 取字形轮廓，只描边不填充，字腔保留为轮廓内环 |
 | `POLYLINE` / `POLYGON` / `POLYPOLYGON` / `RECT` / `ROUNDRECT` / `ELLIPSE` / `LINE` | `PathObject` | 贝塞尔段写 `B`，闭合写 `C`；线宽 0 视为 hairline |
 | `BMPSCALE` / `BMPEXSCALE` / `BMPSCALEPART` / `BMPEXSCALEPART` / `BMP` / `BMPEX` | `ImageObject` | 图片按 PNG 写入资源；`CTM` 为单位方块到目标框的缩放；交集裁剪先按裁剪区裁切位图再定位 |
