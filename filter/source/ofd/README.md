@@ -116,6 +116,8 @@ Calc 的原生打印语义因此原样保留（与 PDF 导出走同一条路径�
 
 单位：页面毫米，原点左上，Y 向下。对象用 `Boundary`（页面坐标的轴对齐外接矩形）+ `CTM` 定位：`page = Boundary.topLeft + CTM * local`。
 
+录制设备是 `MapUnit::Map100thMM` 的 `VirtualDevice`，并和 PDF 导出（`vcl::PDFWriterImpl`）一样设置 720 dpi 的参考设备（`VirtualDevice::RefDevMode::PDF1`）。模块会把要画的边框、单元格矩形和表格线对齐到**绘制设备**的像素：没有参考设备时虚拟设备报告屏幕分辨率，Writer 的 0.02 cm 边框就会被对齐成 96 dpi 的一个像素（0.26 mm），单元格矩形也会偏移半个像素。设置参考设备后，OFD 里的线宽、虚线节距与矩形位置和同一次 PDF 导出一致（`validation/run-writer-table-ofd.sh` 断言 0.01/0.02/0.03/0.04/0.09/0.12 cm 的线宽与两种虚线节距），而分页/行高不受影响（布局用的是文档自己的参考设备）。
+
 | 绘制操作（VCL metafile） | OFD 元素 | 说明 |
 |---|---|---|
 | `TEXTARRAY` / `TEXT` / `STRETCHTEXT` | `TextObject` | `Size` 为字体高度（mm），`DeltaX` 写逐字宽度（由记录的 dx 数组得到，缺少时用同字体度量），`HScale` 写记录字体的字符缩放，`Weight`/`Italic`、`FillColor`/`StrokeColor`；竖排 run 改写成 `ReadDirection`/`CharDirection`/`DeltaY`，RTL run 写 `ReadDirection="180"`，见「竖排与从右到左文本」；字体族名见「字体与符号」 |
@@ -207,6 +209,8 @@ VCL 在 `OutputDevice::ImplDrawTextLines()` 里把下划线、删除线、上划
 - 阴影/浮雕用偏移的字形轮廓填充几何（颜色规则同 `ImplDrawSpecialText()`：黑字用亮灰阴影、浮雕黑字改画白色），正文仍是 `TextObject`，文字保持可选、不重复。
 
 对象顺序即记录顺序，图层顺序因此与页面绘制顺序一致。
+
+表格（Writer 的跨页拆行、重复标题行、合并单元格、单元格文字裁剪，Calc 的重复标题行与合并单元格）全部由模块绘制成普通图元：边框是带 `LineInfo` 的 `POLYLINE`（虚线/点线写 `DashPattern`，双线是两条细线），单元格底色是 `RECT`，文字是 `TEXTARRAY`。导出侧不需要也不应该有表格模型；`Clips` 用来保留 Writer 给单元格文字设置的裁剪区（行高固定、文字超出时）。验收见「测试与验证入口」的 `validation/run-writer-table-ofd.sh`。
 
 降级通过 `Package::addWarning()` 记录（页码、种类、原因），每种降级每页只记一次；`LO_OFD_DEBUG=1` 时同时把每页的动作直方图与降级种类写到 stderr。`ofd-engine` 的 `warnings` 也可以验证读取端是否遇到不支持内容。
 
@@ -325,6 +329,10 @@ Doc_0/Res/image_N.png
   - 旋转图片在记录侧已经是旋转后的位图（VCL 的 `DrawTransformedBitmapEx()` 在写 metafile 时把像素转好），所以 OFD 里是一张轴对齐的 PNG。90/180/270 度的像素无损；任意角度按源像素分辨率旋转，四周是透明像素，放大到 96 dpi 以上渲染时比原生 PDF（原始图片 + 旋转矩阵）略模糊，这是 VCL 记录的精度上限，不是映射引入的。
   - 只有宽高都大于 1 像素的位图才会被裁剪（`addImage()` 的比例换算需要），1 像素高的图片在裁剪+镜像时保持整幅，实际文档不会出现这种资源。
   - 裁剪边界按 `vcl::Region` 换算，矩形 region 的右/下边是闭区间，裁剪边界因此比 VCL 少一个逻辑单位（1/100 mm 坐标下 0.01 mm）；`ImageMappingTest` 的裁剪用例为此用 0.015 mm 的容差，非裁剪用例是 0.005 mm。
+- 表格（Writer 的跨页拆行、重复标题行、合并单元格，Calc 的重复标题行与合并单元格）：版式完全来自模块，导出只写每页的图元，页序、行高、拆行位置与 PDF 一致。剩余差异：
+  - 单元格文字超出**固定行高**时 Writer 只给该行设裁剪区（`SwSaveClip`/`CLIPREGION`），导出写成文字的 `Clips`；不实现 `Clips` 的阅读器（实测 ofdrw）会把这段文字画到单元格之外，`ofd-engine` 与 PDF 一致。
+  - 边框宽度与位置来自模块的像素对齐，录制设备用 720 dpi 参考设备（见「映射规则」）后与 PDF 的差异在 1/720 英寸以内；虚线/点线的节距直接来自记录的 `LineInfo`，与 PDF 相同。
+  - 表格里的超链接、书签、脚注引用等只在 Writer 页面上回制的对象照旧只有静态外观（见下一条与 C11 小节）。
 - 虚线由 VCL 记录为逐段折线，导出后是多个描边段而非 `DashPattern`。
 - 填充规则按非零环绕输出（OFD 默认），显式的 even-odd 空心形状可能表现为实心。
 - 链接、批注、表单域、动画不导出（仅静态页面内容）。
@@ -434,6 +442,16 @@ validation/run-ofd-export-acceptance.sh /path/in.ofd /tmp/accept
 validation/make-writer-mixed.py /tmp/writer-mixed.fodt
 soffice --headless --convert-to odt --outdir /tmp /tmp/writer-mixed.fodt
 validation/run-writer-ofd-export.sh /tmp/writer-mixed.odt /tmp/writer-accept
+
+# Writer 复杂表格（W1）：跨页拆行 + 重复标题行、横向/纵向合并单元格（含 2x2 块）、
+# 0.01/0.02/0.03/0.04/0.09/0.12 cm 的实线/虚线/点线/双线/逐边混合边框、
+# 固定行高下的单元格文字裁剪与超长单词、嵌套表格、12 列大表格、行内跨页拆行
+#   样张 validation/make-writer-table.py → OFD + 原生 PDF，检查页数与纸张、对象是否越界、
+#   行号连续性与重复标题行、合并单元格只画一次、每种线型的线宽与虚线节距（2.82/0.88 mm、
+#   0.18/0.35 mm）、单元格文字的 Clips；再在 96 dpi 下用 ofd-engine 与 poppler 逐页比对
+#   （只允许一像素的取整/抗锯齿差异）
+#   PROGRAM=<build tree>/instdir/program OFD_ENGINE=<ofd-engine build> \
+#       validation/run-writer-table-ofd.sh /tmp/writer-table-accept
 
 # UNO 入口：Writer 的 storeToURL(writer_ofd_export) 与「文件 → 导出」槽，
 # Draw 阅读会话导出与按需编辑会话导出（10 页齐全、编辑内容保留、第 9 页空心字仍为轮廓）

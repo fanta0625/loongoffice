@@ -400,6 +400,16 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     // use it while they prepare the pagination: Writer adapts its layout to the
     // render device and sd materialises deferred OFD reader pages.
     ScopedVclPtrInstance<VirtualDevice> aDevice(DeviceFormat::WITHOUT_ALPHA);
+    // The modules snap painted geometry to whole pixels of the paint device:
+    // Writer quantises table borders and cell rectangles, Calc and Impress do
+    // the same for cell and shape borders.  A virtual device without a
+    // reference device reports the screen resolution, so a 0.02 cm Writer
+    // table border was recorded one 96 dpi pixel (0.26 mm) wide instead of
+    // 0.19 mm and adjacent cell rectangles moved by up to half a pixel.  The
+    // PDF export paints on a 720 dpi reference device
+    // (PDFWriterImpl::PDFWriterImpl()), so the OFD recording uses the same one
+    // and keeps the border widths and positions of the document.
+    aDevice->SetReferenceDevice(VirtualDevice::RefDevMode::PDF1);
     aDevice->SetMapMode(MapMode(MapUnit::Map100thMM));
     aDevice->EnableOutput(false);
     rtl::Reference<VCLXDevice> xDevice(new VCLXDevice);
