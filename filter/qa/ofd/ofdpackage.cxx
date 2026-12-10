@@ -116,10 +116,12 @@ public:
 
     void testPageGeometryAndResources();
     void testFailedStoreKeepsTarget();
+    void testNamelessFontGetsFamily();
 
     CPPUNIT_TEST_SUITE(OfdPackageTest);
     CPPUNIT_TEST(testPageGeometryAndResources);
     CPPUNIT_TEST(testFailedStoreKeepsTarget);
+    CPPUNIT_TEST(testNamelessFontGetsFamily);
     CPPUNIT_TEST_SUITE_END();
 };
 
@@ -247,6 +249,52 @@ void OfdPackageTest::testFailedStoreKeepsTarget()
     std::string aAfter;
     CPPUNIT_ASSERT(readAll(aTarget.GetURL(), aAfter));
     CPPUNIT_ASSERT_EQUAL(aBefore, aAfter);
+}
+
+void OfdPackageTest::testNamelessFontGetsFamily()
+{
+    // The mapper resolves the family of every run, so this is the last resort of
+    // the package writer: an unnamed or blank font name must never reach
+    // PublicRes.xml, and such runs share one font entry.
+    filter::ofd::Package aPackage;
+    aPackage.startPage(210.0, 297.0);
+    for (const OUString& rFamily : { OUString(), u"   "_ustr })
+    {
+        filter::ofd::TextObject aText;
+        aText.placement.set(10.0, 20.0, 60.0, 26.0);
+        aText.run.familyName = rFamily;
+        aText.run.size = 3.5;
+        filter::ofd::TextCode aCode;
+        aCode.text = u"x"_ustr;
+        aCode.advances = { 2.0 };
+        aText.run.codes.push_back(aCode);
+        aText.fill.visible = true;
+        aPackage.addText(aText);
+    }
+    aPackage.endPage();
+
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+    OUString aError;
+    CPPUNIT_ASSERT(aPackage.store(aTarget.GetURL(), aError));
+
+    std::string aContent;
+    CPPUNIT_ASSERT(readAll(aTarget.GetURL(), aContent));
+    std::string aResources;
+    CPPUNIT_ASSERT(readEntry(aContent, "Doc_0/PublicRes.xml", aResources));
+    const OString aFallback
+        = OUStringToOString(filter::ofd::fallbackFontFamily, RTL_TEXTENCODING_UTF8);
+    CPPUNIT_ASSERT(contains(aResources, std::string("FontName=\"") + aFallback.getStr() + "\""));
+    CPPUNIT_ASSERT(contains(aResources, std::string("FamilyName=\"") + aFallback.getStr() + "\""));
+    CPPUNIT_ASSERT(!contains(aResources, "FontName=\"\""));
+    CPPUNIT_ASSERT(!contains(aResources, "FamilyName=\"\""));
+    CPPUNIT_ASSERT(!contains(aResources, "FamilyName=\"   \""));
+    // One entry: the blank name is the same font as the empty one.
+    size_t nFonts = 0;
+    for (size_t nPos = aResources.find("<ofd:Font "); nPos != std::string::npos;
+         nPos = aResources.find("<ofd:Font ", nPos + 1))
+        ++nFonts;
+    CPPUNIT_ASSERT_EQUAL(size_t(1), nFonts);
 }
 
 CPPUNIT_TEST_SUITE_REGISTRATION(OfdPackageTest);

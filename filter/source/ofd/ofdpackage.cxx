@@ -289,7 +289,14 @@ struct Package::Impl
 
     sal_Int32 fontId(const TextRun& rRun)
     {
-        FontKey key{ rRun.familyName, rRun.bold, rRun.italic };
+        // PublicRes.xml with an empty FontName makes readers choose a font of
+        // their own.  The mapper resolves the family of every run, so this only
+        // catches a caller that passes an unnamed font: the same generic family
+        // then stands in, and all such runs share one font entry.
+        const OUString aFamily
+            = rRun.familyName.trim().isEmpty() ? OUString(fallbackFontFamily)
+                                               : rRun.familyName;
+        FontKey key{ aFamily, rRun.bold, rRun.italic };
         if (auto it = fonts.find(key); it != fonts.end())
             return it->second;
         const sal_Int32 id = nextId(maxUnitID);

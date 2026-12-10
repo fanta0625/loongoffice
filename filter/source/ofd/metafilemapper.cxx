@@ -106,6 +106,88 @@ std::vector<double> lineDashPattern(const LineInfo& rLineInfo, const MapMode& rM
     return aDashes;
 }
 
+/** Fonts whose characters live in the private use area of a symbol encoding.
+
+    Writer and Impress use OpenSymbol/StarSymbol for list bullets and for
+    symbol characters, VCL substitutes the legacy Adobe face "Symbol" with the
+    installed OpenSymbol/StarSymbol, and documents imported from the binary
+    formats keep Windows symbol faces such as Wingdings or Webdings.  Those
+    faces carry glyphs at the private use code points of the Adobe Symbol
+    encoding (U+F020..U+F0FF) that no other font has.  The character set a font
+    was recorded with is the most reliable marker; the face names cover the runs
+    that were recorded without one (a PUA run of a text box is recorded with
+    RTL_TEXTENCODING_DONTKNOW). */
+bool isSymbolFace(const vcl::Font& rFont)
+{
+    if (rFont.GetCharSet() == RTL_TEXTENCODING_SYMBOL)
+        return true;
+    static constexpr std::u16string_view aFamilies[] = {
+        u"opensymbol",        u"starsymbol",   u"symbol",        u"symbolmt",
+        u"symbolstd",         u"symbolpsmt",   u"wingdings",     u"wingdings 2",
+        u"wingdings 3",       u"webdings",     u"zapfdingbats",   u"monotype sorts",
+        u"bookshelf symbol 7", u"mt extra",
+    };
+    const OUString aFamily = rFont.GetFamilyName().trim();
+    for (const std::u16string_view aName : aFamilies)
+        if (aFamily.equalsIgnoreAsciiCase(aName))
+            return true;
+    return false;
+}
+
+/** True when the run contains a private use glyph of a symbol encoding. */
+bool hasSymbolGlyph(const OUString& rText)
+{
+    for (sal_Int32 i = 0; i < rText.getLength(); ++i)
+    {
+        const sal_Unicode cChar = rText[i];
+        if (cChar >= 0xf000 && cChar <= 0xf0ff)
+            return true;
+    }
+    return false;
+}
+
+/** True when a run has to be exported as glyph outlines.
+
+    Such a run is drawn with a symbol face and contains at least one private use
+    symbol glyph.  The OFD package does not embed fonts, so a reader has to find
+    the face itself, and without it the code point has no glyph in any common
+    font: a Wingdings bullet (U+F06C) or a checkmark (U+F0FC) of an imported
+    document simply disappears.  The outlines of the recording side keep the
+    symbol visible and in place, and a bullet is decoration rather than
+    searchable text.  Ordinary text of the same face (a Latin run recorded with
+    OpenSymbol, the U+2022/U+25AA bullets of current Writer) keeps its text
+    object. */
+bool isSymbolGlyphRun(const vcl::Font& rFont, const OUString& rText)
+{
+    return isSymbolFace(rFont) && hasSymbolGlyph(rText);
+}
+
+/** True when every glyph of a run has the shape of the font's replacement
+    glyph.  The shapes are compared by size, because the glyphs of a run sit at
+    different positions; a real symbol glyph never has the size of the box a font
+    draws for a code point it does not have. */
+bool onlyReplacementGlyphs(const std::vector<basegfx::B2DPolyPolygon>& rGlyphs,
+                           const basegfx::B2DPolyPolygon& rReplacement)
+{
+    constexpr double constTolerance = 0.5; // device units (1/100 mm)
+    if (rGlyphs.empty() || !rReplacement.count())
+        return false;
+    for (const auto& rGlyph : rGlyphs)
+    {
+        if (rGlyph.count() != rReplacement.count())
+            return false;
+        for (sal_uInt32 i = 0; i < rGlyph.count(); ++i)
+        {
+            const basegfx::B2DRange aGlyph(rGlyph.getB2DPolygon(i).getB2DRange());
+            const basegfx::B2DRange aReplacement(rReplacement.getB2DPolygon(i).getB2DRange());
+            if (std::abs(aGlyph.getWidth() - aReplacement.getWidth()) > constTolerance
+                || std::abs(aGlyph.getHeight() - aReplacement.getHeight()) > constTolerance)
+                return false;
+        }
+    }
+    return true;
+}
+
 /** Font with its height expressed in 1/100 mm.
 
     VCL interprets a font height as a logical coordinate of the output device
@@ -166,6 +248,57 @@ double charScaleOf(const vcl::Font& rFont)
     nScale = std::clamp(nScale, 0.01, 100.0);
     // Normal text keeps the OFD default and writes no attribute.
     return std::abs(nScale - 1.0) < 1e-4 ? 1.0 : nScale;
+}
+
+/** The part of a string that decides whether a reader can draw the run with a
+    font of its own: Chinese, Japanese and Korean characters, full width forms
+    and the CJK compatibility ideographs. */
+bool hasCjkCharacter(const OUString& rText)
+{
+    for (sal_Int32 i = 0; i < rText.getLength(); ++i)
+    {
+        const sal_Unicode cChar = rText[i];
+        if ((cChar >= 0x1100 && cChar <= 0x11ff) // Hangul Jamo
+            || (cChar >= 0x2e80 && cChar <= 0xa4cf) // radicals, kana, CJK, Yi
+            || (cChar >= 0xac00 && cChar <= 0xd7af) // Hangul syllables
+            || (cChar >= 0xf900 && cChar <= 0xfaff) // compatibility ideographs
+            || (cChar >= 0xfe30 && cChar <= 0xfe4f) // compatibility forms
+            || (cChar >= 0xff00 && cChar <= 0xff60)) // full width forms
+            return true;
+    }
+    return false;
+}
+
+/** Family name written to PublicRes.xml.
+
+    A vcl::Font does not have to carry a family name.  drawinglayer builds the
+    fonts of chart, diagram and theme text from a FontAttribute whose family can
+    be empty (getVclFontFromFontAttribute()), metafiles of other producers can
+    record a font without one and an OFD input whose PublicRes has no FontName
+    gives an unnamed font on the reading side.  An empty FontName makes readers
+    pick a font of their own choice, so such a run is exported with a family a
+    reader can be expected to have installed.  A recorded family name is always
+    written unchanged: the fallback only fills in what is missing.
+
+    A style name ("Bold", "Italic") is not a family and cannot stand in for
+    one, so after the family name the generic family of the recording decides
+    between a serif face, a monospaced face and the sans serif default; the
+    characters of the run decide whether a CJK family is the better guess. */
+OUString familyNameOf(const vcl::Font& rFont, const OUString& rText)
+{
+    const OUString aFamily = rFont.GetFamilyName().trim();
+    if (!aFamily.isEmpty())
+        return aFamily;
+    const bool bCjk = hasCjkCharacter(rText);
+    switch (rFont.GetFamilyType())
+    {
+        case FAMILY_MODERN:
+            return bCjk ? u"Noto Sans Mono CJK SC"_ustr : u"DejaVu Sans Mono"_ustr;
+        case FAMILY_ROMAN:
+            return bCjk ? u"Noto Serif CJK SC"_ustr : u"DejaVu Serif"_ustr;
+        default:
+            return bCjk ? u"Noto Sans CJK SC"_ustr : OUString(fallbackFontFamily);
+    }
 }
 
 /** Converts a VCL DX array (cumulative character positions) into the per
@@ -1475,8 +1608,18 @@ struct MetaFileMapper::Impl
     }
 
     /// Glyph outlines of a text run in page millimetres around the baseline.
+    /// rAdvances optionally gives the per character advances of the run; they
+    /// place the glyphs the way the recording laid the run out instead of using
+    /// the natural advances of the font.
     bool glyphOutlines(const OUString& rText, const basegfx::B2DPoint& rBaseline,
-                       const MapperState& rState, basegfx::B2DPolyPolygon& rGeometry) const;
+                       const MapperState& rState, basegfx::B2DPolyPolygon& rGeometry,
+                       const std::vector<double>* pAdvances = nullptr) const;
+    /// One entry per glyph of a run, in device units around the baseline origin.
+    bool glyphOutlineGlyphs(const OUString& rText, const MapperState& rState,
+                            const std::vector<double>* pAdvances,
+                            std::vector<basegfx::B2DPolyPolygon>& rGlyphs) const;
+    /// Shape of the glyph a font draws for a code point it does not have.
+    bool replacementGlyph(const MapperState& rState, basegfx::B2DPolyPolygon& rShape) const;
 
     /** Font metrics of the state font, in millimetres. */
     bool fontMetrics(const MapperState& rState, FontMetric& rMetric, vcl::Font& rFontMM) const
@@ -1493,6 +1636,12 @@ struct MetaFileMapper::Impl
                        const std::vector<double>& rAdvances, const MapperState& rState);
     void addGlyphOutlines(const OUString& rText, const basegfx::B2DPoint& rBaseline,
                           const MapperState& rState);
+    /** Filled glyph outlines of a run of private use symbol characters (the
+        bullets of Writer and Impress, Wingdings/Webdings text).  Returns false
+        when the recorded font has no real glyphs for the code points of the run;
+        the caller then keeps the text object. */
+    bool addSymbolOutlines(const OUString& rText, const std::vector<double>& rCharacterAdvances,
+                           const basegfx::B2DPoint& rBaseline, const MapperState& rState);
     /** Underline, overline and strikeout of one run.  rSegments holds the ranges
         of the run that carry the lines (one range per word in the word line
         mode). */
@@ -1582,18 +1731,53 @@ bool MetaFileMapper::Impl::applyMapMode(const MapMode& rRecorded, MapperState& r
     return true;
 }
 
-bool MetaFileMapper::Impl::glyphOutlines(const OUString& rText,
-                                         const basegfx::B2DPoint& rBaseline,
-                                         const MapperState& rState,
-                                         basegfx::B2DPolyPolygon& rGeometry) const
+bool MetaFileMapper::Impl::glyphOutlineGlyphs(
+    const OUString& rText, const MapperState& rState, const std::vector<double>* pAdvances,
+    std::vector<basegfx::B2DPolyPolygon>& rGlyphs) const
 {
     ScopedVclPtrInstance<VirtualDevice> aDevice;
     aDevice->SetMapMode(MapMode(MapUnit::Map100thMM));
     vcl::Font aFont(fontToMM(rState.font, rState.mapMode));
     aFont.SetAlignment(ALIGN_BASELINE);
     aDevice->SetFont(aFont);
-    basegfx::B2DPolyPolygonVector aGlyphs;
-    if (!aDevice->GetTextOutlines(aGlyphs, rText, 0))
+    // The device works in 1/100 mm, so the advances of the run (millimetres)
+    // become the cumulative DX array the layout expects.
+    KernArray aPositions;
+    if (pAdvances && !pAdvances->empty())
+    {
+        aPositions.resize(pAdvances->size());
+        double nPosition = 0.0;
+        for (size_t i = 0; i < pAdvances->size(); ++i)
+        {
+            nPosition += (*pAdvances)[i];
+            aPositions[i] = std::round(nPosition / constMMPerLogical);
+        }
+    }
+    return aDevice->GetTextOutlines(rGlyphs, rText, 0, 0, -1, 0, aPositions) && !rGlyphs.empty();
+}
+
+bool MetaFileMapper::Impl::replacementGlyph(const MapperState& rState,
+                                            basegfx::B2DPolyPolygon& rShape) const
+{
+    // U+10FFFF is a noncharacter: no font maps it, so its outlines are the
+    // replacement glyph of the face (a box or a blank), which has the same shape
+    // for every missing code point of that face.
+    std::vector<basegfx::B2DPolyPolygon> aGlyphs;
+    if (!glyphOutlineGlyphs(u"\U0010FFFF"_ustr, rState, nullptr, aGlyphs)
+        || aGlyphs.size() != 1)
+        return false;
+    rShape = std::move(aGlyphs.front());
+    return rShape.count() > 0;
+}
+
+bool MetaFileMapper::Impl::glyphOutlines(const OUString& rText,
+                                         const basegfx::B2DPoint& rBaseline,
+                                         const MapperState& rState,
+                                         basegfx::B2DPolyPolygon& rGeometry,
+                                         const std::vector<double>* pAdvances) const
+{
+    std::vector<basegfx::B2DPolyPolygon> aGlyphs;
+    if (!glyphOutlineGlyphs(rText, rState, pAdvances, aGlyphs))
         return false;
     for (const auto& rGlyph : aGlyphs)
         rGeometry.append(rGlyph);
@@ -1630,6 +1814,61 @@ void MetaFileMapper::Impl::addGlyphOutlines(const OUString& rText,
     aOutline.lineColor = rState.textColor;
     const double nSize = std::abs(rState.font.GetFontSize().Height()) * constMMPerLogical;
     addPath(aGeometry, aOutline, false, true, std::max(0.03, nSize * 0.005));
+}
+
+bool MetaFileMapper::Impl::addSymbolOutlines(const OUString& rText,
+                                             const std::vector<double>& rCharacterAdvances,
+                                             const basegfx::B2DPoint& rBaseline,
+                                             const MapperState& rState)
+{
+    std::vector<basegfx::B2DPolyPolygon> aGlyphs;
+    if (!glyphOutlineGlyphs(rText, rState, &rCharacterAdvances, aGlyphs))
+    {
+        degrade(u"text-symbol"_ustr,
+                u"the glyph outlines of a symbol font are not available"_ustr);
+        return false;
+    }
+
+    // Code points of the private use area are only covered by the face that was
+    // used to record them.  The OpenSymbol of current LibreOffice keeps its list
+    // bullets at U+2022/U+25AA/U+25E6 and has no glyph at the private use code
+    // points that older documents still carry, so it answers with its
+    // replacement box.  Writing those boxes as vector geometry would freeze a
+    // rendering error: the text object is kept instead, so a reader that has a
+    // symbol face can still draw the character.
+    basegfx::B2DPolyPolygon aReplacement;
+    if (replacementGlyph(rState, aReplacement)
+        && onlyReplacementGlyphs(aGlyphs, aReplacement))
+    {
+        degrade(u"text-symbol"_ustr,
+                u"the font of the run has no glyph for its private use code points"_ustr);
+        return false;
+    }
+
+    basegfx::B2DPolyPolygon aGeometry;
+    for (const auto& rGlyph : aGlyphs)
+        aGeometry.append(rGlyph);
+    if (!aGeometry.count())
+        return false;
+    // Outlines are in device units (1/100 mm) around the baseline origin.
+    basegfx::B2DHomMatrix aTransform;
+    aTransform.set(0, 0, constMMPerLogical);
+    aTransform.set(1, 1, constMMPerLogical);
+    const double nOrientation = rState.font.GetOrientation().get() * 0.1 * M_PI / 180.0;
+    if (std::abs(nOrientation) > 1e-9)
+        aGeometry.transform(rotationMatrix(nOrientation));
+    aGeometry.transform(aTransform);
+    aGeometry.transform(
+        basegfx::utils::createTranslateB2DHomMatrix(rBaseline.getX(), rBaseline.getY()));
+
+    MapperState aFillState(rState);
+    // A bullet is filled text, not an outline: fill the glyph contours with the
+    // text colour and draw no stroke.  The counters of a glyph are their own
+    // contours, which the non zero winding rule of the reader turns into holes.
+    aFillState.fillColor = rState.textColor;
+    aFillState.lineColor = COL_TRANSPARENT;
+    addPath(aGeometry, aFillState, true, false, 0.0);
+    return true;
 }
 
 void MetaFileMapper::Impl::addTextLines(const std::vector<std::pair<double, double>>& rSegments,
@@ -1923,6 +2162,12 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
         aOutlineState.textColor = aTextColor;
         addGlyphOutlines(rText, rBaseline, aOutlineState);
     }
+    else if (isSymbolGlyphRun(rFont, aText)
+             && addSymbolOutlines(aText, aCharacterAdvances, rBaseline, aTextState))
+    {
+        // The run is a private use symbol glyph (Writer/Impress bullet,
+        // Wingdings text) and is now a filled path; see isSymbolGlyphRun().
+    }
     else
     {
         const double nPad = std::max(0.25, std::max(nSize, 1.0) * 0.05);
@@ -1982,7 +2227,7 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
         aCode.y = aShiftedBaseline.getY();
         aCode.advances = aCharacterAdvances;
         aObject.run.codes.push_back(std::move(aCode));
-        aObject.run.familyName = rFont.GetFamilyName();
+        aObject.run.familyName = familyNameOf(rFont, aText);
         aObject.run.size = nSize;
         aObject.run.charScale = nCharScale;
         aObject.run.bold = rFont.GetWeight() >= WEIGHT_BOLD;

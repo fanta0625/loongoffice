@@ -40,9 +40,9 @@ using namespace css;
 
 namespace
 {
-/** Writes one recorded page through the mapper and returns the page content of
-    the resulting OFD package. */
-std::string exportPage(const GDIMetaFile& rPage)
+/** Writes one recorded page through the mapper and returns the whole OFD
+    package. */
+std::string exportPackage(const GDIMetaFile& rPage)
 {
     utl::TempFileNamed aTarget;
     aTarget.EnableKillingFile();
@@ -60,7 +60,65 @@ std::string exportPage(const GDIMetaFile& rPage)
     std::string aPackageContent;
     if (!ofdtest::readAll(aTarget.GetURL(), aPackageContent))
         return {};
-    return ofdtest::readPage(aPackageContent, 0);
+    return aPackageContent;
+}
+
+/** Writes one recorded page through the mapper and returns the page content of
+    the resulting OFD package. */
+std::string exportPage(const GDIMetaFile& rPage)
+{
+    return ofdtest::readPage(exportPackage(rPage), 0);
+}
+
+/// The PublicRes part of an exported package, with the font entries.
+std::string exportPublicRes(const std::string& rPackage)
+{
+    std::string aContent;
+    ofdtest::readEntry(rPackage, "Doc_0/PublicRes.xml", aContent);
+    return aContent;
+}
+
+sal_Int32 countOccurrences(const std::string& rContent, std::string_view rNeedle)
+{
+    sal_Int32 nCount = 0;
+    for (size_t nPos = rContent.find(rNeedle); nPos != std::string::npos;
+         nPos = rContent.find(rNeedle, nPos + rNeedle.size()))
+        ++nCount;
+    return nCount;
+}
+
+/// One text run of a test page: font and text.
+struct Run
+{
+    vcl::Font font;
+    OUString text;
+};
+
+/// Records one page with the given runs, one line per run, in 1/100 mm.
+GDIMetaFile textRunsPage(const std::vector<Run>& rRuns)
+{
+    ScopedVclPtrInstance<VirtualDevice> aDevice;
+    aDevice->SetOutputSizePixel(Size(1200, 1200));
+
+    GDIMetaFile aPage;
+    aPage.Record(aDevice.get());
+    aDevice->Push();
+    aDevice->SetMapMode(MapMode(MapUnit::Map100thMM));
+    tools::Long nY = 1000;
+    for (const auto& rRun : rRuns)
+    {
+        aDevice->SetFont(rRun.font);
+        aDevice->DrawText(Point(1000, nY), rRun.text);
+        nY += 800;
+    }
+    aDevice->Pop();
+    aPage.Stop();
+    return aPage;
+}
+
+vcl::Font testFont(const OUString& rFamily, tools::Long nHeight = 400)
+{
+    return vcl::Font(rFamily, Size(0, nHeight));
 }
 
 /// Writer records its page in twips.  A font height and a DX array of that
@@ -178,6 +236,11 @@ public:
     void testCombiningMarkAdvances();
     void testCharScale();
     void testNoCharScale();
+    void testEmptyFamilyFallback();
+    void testEmptyFamilyCjkFallback();
+    void testFamilyNamesUnchanged();
+    void testSymbolRunHasOneRepresentation();
+    void testPrivateUseTextOfNormalFontStaysText();
 
     CPPUNIT_TEST_SUITE(TextMappingTest);
     CPPUNIT_TEST(testWriterTwipFontSizeAndAdvances);
@@ -186,6 +249,11 @@ public:
     CPPUNIT_TEST(testCombiningMarkAdvances);
     CPPUNIT_TEST(testCharScale);
     CPPUNIT_TEST(testNoCharScale);
+    CPPUNIT_TEST(testEmptyFamilyFallback);
+    CPPUNIT_TEST(testEmptyFamilyCjkFallback);
+    CPPUNIT_TEST(testFamilyNamesUnchanged);
+    CPPUNIT_TEST(testSymbolRunHasOneRepresentation);
+    CPPUNIT_TEST(testPrivateUseTextOfNormalFontStaysText);
     CPPUNIT_TEST_SUITE_END();
 };
 
@@ -296,8 +364,129 @@ void TextMappingTest::testNoCharScale()
     CPPUNIT_ASSERT(aContent.find("HScale") == std::string::npos);
 }
 
-CPPUNIT_TEST_SUITE_REGISTRATION(TextMappingTest);
+void TextMappingTest::testEmptyFamilyFallback()
+{
+    // A vcl::Font can carry no family name at all (drawinglayer
+    // FontAttribute without a family, metafiles of other producers, an OFD input
+    // without FontName).  An empty FontName in PublicRes.xml would let every
+    // reader pick a font of its own, so the export has to name a family.
+    vcl::Font aFont;
+    aFont.SetFontSize(Size(0, 400));
+    CPPUNIT_ASSERT(aFont.GetFamilyName().isEmpty());
+
+    const std::string aPackage = exportPackage(textRunsPage({ { aFont, u"Plain text"_ustr } }));
+    CPPUNIT_ASSERT(!aPackage.empty());
+    const std::string aResources = exportPublicRes(aPackage);
+    CPPUNIT_ASSERT(!aResources.empty());
+
+    CPPUNIT_ASSERT(aResources.find("FontName=\"\"") == std::string::npos);
+    CPPUNIT_ASSERT(aResources.find("FamilyName=\"\"") == std::string::npos);
+    CPPUNIT_ASSERT(aResources.find("FontName=\"DejaVu Sans\"") != std::string::npos);
+    CPPUNIT_ASSERT(aResources.find("FamilyName=\"DejaVu Sans\"") != std::string::npos);
+    // One font, so the fallback is stable and not registered twice.
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), countOccurrences(aResources, "<ofd:Font "));
+
+    // The run is still a text object that refers to that font.
+    const std::string aPage = ofdtest::readPage(aPackage, 0);
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), countOccurrences(aPage, "<ofd:TextObject"));
+    CPPUNIT_ASSERT(aPage.find("Plain text") != std::string::npos);
 }
 
+void TextMappingTest::testEmptyFamilyCjkFallback()
+{
+    // An unnamed CJK run is named after a CJK family: the generic sans serif
+    // face of a Linux/Windows reader has no CJK glyphs.
+    vcl::Font aFont;
+    aFont.SetFontSize(Size(0, 400));
+
+    const std::string aResources
+        = exportPublicRes(exportPackage(textRunsPage({ { aFont, u"\u4e2d\u6587"_ustr } })));
+    CPPUNIT_ASSERT(!aResources.empty());
+    CPPUNIT_ASSERT(aResources.find("FontName=\"Noto Sans CJK SC\"") != std::string::npos);
+    CPPUNIT_ASSERT(aResources.find("FontName=\"\"") == std::string::npos);
+}
+
+void TextMappingTest::testFamilyNamesUnchanged()
+{
+    // A recorded family name is written as it is: the fallback only fills in a
+    // missing name.  Every family stays one entry, and Bold/Italic are the
+    // attributes of the run.
+    vcl::Font aSerif = testFont(u"Liberation Serif"_ustr);
+    vcl::Font aCjk = testFont(u"\u5b8b\u4f53"_ustr);
+    aCjk.SetWeight(WEIGHT_BOLD);
+    vcl::Font aSerifBold = testFont(u"Liberation Serif"_ustr);
+    aSerifBold.SetWeight(WEIGHT_BOLD);
+    aSerifBold.SetItalic(ITALIC_NORMAL);
+
+    const std::vector<Run> aRuns{ { aSerif, u"first"_ustr },
+                                 { aCjk, u"\u4e2d\u6587"_ustr },
+                                 { aSerifBold, u"third"_ustr } };
+    const std::string aResources = exportPublicRes(exportPackage(textRunsPage(aRuns)));
+    CPPUNIT_ASSERT(!aResources.empty());
+
+    CPPUNIT_ASSERT(aResources.find("FontName=\"Liberation Serif\"") != std::string::npos);
+    CPPUNIT_ASSERT(aResources.find("FontName=\"\u5b8b\u4f53\"") != std::string::npos);
+    // Three entries: (Serif, normal), (\u5b8b\u4f53, bold), (Serif, bold italic).
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(3), countOccurrences(aResources, "<ofd:Font "));
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(2), countOccurrences(aResources, "Bold=\"true\""));
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), countOccurrences(aResources, "Italic=\"true\""));
+    // Nothing was replaced by a generic family.
+    CPPUNIT_ASSERT(aResources.find("DejaVu") == std::string::npos);
+    CPPUNIT_ASSERT(aResources.find("Noto Sans") == std::string::npos);
+    CPPUNIT_ASSERT(aResources.find("FontName=\"\"") == std::string::npos);
+}
+
+void TextMappingTest::testSymbolRunHasOneRepresentation()
+{
+    // Writer's bullets and the Wingdings/Webdings text of imported documents are
+    // private use characters of a symbol face.  The package does not embed fonts,
+    // so the run is either a text object that names the face or filled glyph
+    // outlines - never both, and never the replacement box a font draws for a
+    // code point it does not have (Writer's U+F0B7 is such a legacy bullet).
+    vcl::Font aFont = testFont(u"OpenSymbol"_ustr);
+    aFont.SetCharSet(RTL_TEXTENCODING_SYMBOL);
+
+    const std::string aPackage = exportPackage(textRunsPage({ { aFont, u"\uf0b7"_ustr } }));
+    CPPUNIT_ASSERT(!aPackage.empty());
+    const std::string aPage = ofdtest::readPage(aPackage, 0);
+    const sal_Int32 nText = countOccurrences(aPage, "<ofd:TextObject");
+    const sal_Int32 nPath = countOccurrences(aPage, "<ofd:PathObject");
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), nText + nPath);
+
+    const std::string aResources = exportPublicRes(aPackage);
+    CPPUNIT_ASSERT(aResources.find("FontName=\"\"") == std::string::npos);
+    if (nText)
+    {
+        // The recording font has no glyph for the character: the text stays and a
+        // reader with a symbol face can still draw it.
+        CPPUNIT_ASSERT(aResources.find("FontName=\"OpenSymbol\"") != std::string::npos);
+        CPPUNIT_ASSERT(aPage.find("\xef\x82\xb7") != std::string::npos); // U+F0B7
+    }
+    else
+    {
+        // Glyph outlines, never the rectangular replacement glyph.
+        const size_t nData = aPage.find("<ofd:AbbreviatedData>");
+        CPPUNIT_ASSERT(nData != std::string::npos);
+        CPPUNIT_ASSERT(aPage.find('B', nData) != std::string::npos);
+    }
+}
+
+void TextMappingTest::testPrivateUseTextOfNormalFontStaysText()
+{
+    // Only symbol faces are converted: the text of an ordinary document keeps its
+    // text object and its family name.
+    const std::string aPackage
+        = exportPackage(textRunsPage({ { testFont(u"Liberation Serif"_ustr), u"\uf0b7"_ustr } }));
+    CPPUNIT_ASSERT(!aPackage.empty());
+
+    const std::string aPage = ofdtest::readPage(aPackage, 0);
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), countOccurrences(aPage, "<ofd:TextObject"));
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(0), countOccurrences(aPage, "<ofd:PathObject"));
+    CPPUNIT_ASSERT(exportPublicRes(aPackage).find("FontName=\"Liberation Serif\"")
+                   != std::string::npos);
+}
+
+CPPUNIT_TEST_SUITE_REGISTRATION(TextMappingTest);
+}
 
 /* vim:set shiftwidth=4 softtabstop=4 expandtab: */

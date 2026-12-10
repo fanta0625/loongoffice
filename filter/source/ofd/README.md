@@ -118,7 +118,8 @@ Calc 的原生打印语义因此原样保留（与 PDF 导出走同一条路径�
 
 | 绘制操作（VCL metafile） | OFD 元素 | 说明 |
 |---|---|---|
-| `TEXTARRAY` / `TEXT` / `STRETCHTEXT` | `TextObject` | `Size` 为字体高度（mm），`DeltaX` 写逐字宽度（由记录的 dx 数组得到，缺少时用同字体度量），`HScale` 写记录字体的字符缩放，`Weight`/`Italic`、`FillColor`/`StrokeColor` |
+| `TEXTARRAY` / `TEXT` / `STRETCHTEXT` | `TextObject` | `Size` 为字体高度（mm），`DeltaX` 写逐字宽度（由记录的 dx 数组得到，缺少时用同字体度量），`HScale` 写记录字体的字符缩放，`Weight`/`Italic`、`FillColor`/`StrokeColor`；字体族名见「字体与符号」 |
+| 符号字体的私用区文字（OpenSymbol/Symbol/Wingdings 的 U+F000..U+F0FF） | 有字形时 `PathObject`（填充字形轮廓），否则仍是 `TextObject` | 见「字体与符号」 |
 | 字体为轮廓（`Font::IsOutline`，Draw 的「空心字」） | `PathObject` | 用 `OutputDevice::GetTextOutlines()` 取字形轮廓，只描边不填充，字腔保留为轮廓内环；VCL 对空心字同样画装饰线与着重号（`ImplDrawTextDirect()`），所以装饰照常输出 |
 | 字体装饰：下划线 / 删除线 / 上划线（`Font::GetUnderline`、`GetStrikeout`、`GetOverline`） | `PathObject` | 见「文本装饰」一节。实线/双线/粗线写直线，点线/虚线/长虚线/点划线写 `DashPattern`，波浪线写三角波折线；线宽、偏移、颜色均来自字体度量和 `TEXTLINECOLOR`/`OVERLINECOLOR` |
 | 着重号（`Font::GetEmphasisMark`） | `PathObject` | 每个非空白字符一个圆点/圆环/重音符号，按 `style` 与 `PosAbove`/`PosBelow` 定位；文字仍是可选中的 `TextObject` |
@@ -143,6 +144,22 @@ Calc 的原生打印语义因此原样保留（与 PDF 导出走同一条路径�
 HarfBuzz 会把 `fi`、`ffi` 等连字排版成一个字形，VCL 因此只在连字簇的第一个字符上给出整簇宽度，后续字符的 advance 为 0。OFD 阅读器按 `TextCode` 的 `DeltaX` 逐字符定位，0 会让字符重叠或消失，所以映射器把连字簇的宽度按单字符测量的比例分摊到簇内各字符，整段文字的总宽度保持不变。组合标记、零宽空格/连接符、双向控制符等真正的零宽字符（Unicode 类别 `Mn`/`Me`/`Cf`/`Cc`）保留 0 advance；代理对在分摊前已合并为一个字符。含负 advance 的 RTL run 不做分摊，保持 VCL 记录的原始顺序。
 
 字符缩放（Writer 的「字符缩放」「缩小字体填充」、EditEngine 的比例宽度）也是字体状态：VCL 把请求的平均字宽写进字号宽度（`Font::GetAverageFontWidth()` 就是 `Font::GetFontSize().Width()`），Writer 的 `SwFntObj::CreatePrtFont()` 和 `ImpEditEngine::SeekAndSetFonte()` 在记录字体时写入缩放后的字宽。非 Windows 平台上字宽就是水平字号，VCL 按 `字宽 / 字高` 拉伸字形（`LogicalFontInstance::GetScale()`，`m_nAveWidthFactor` 为 1），drawinglayer 的 `getVclFontFromFontAttribute()` 也把同一比值叫 `FontScaleX`；映射器因此用毫米字号的 `字宽 / 字高` 作为 `TextObject` 的 `HScale`。字号的两个分量都经过 map mode 换算，所以各向异性 map mode 的 `ScaleX / ScaleY` 也一并包含在内。Windows 的字宽以字体的平均字符宽度为单位，那里按同字体在平均字宽为 0 时的度量取自然字宽再求比值（与 PDF 导出同一算法）。`HScale` 只作用于字形轮廓：`DeltaX` 已经是缩放后字体的逐字宽度，不能再乘一次；`Size` 仍是垂直字号。比例与 1 的差小于 1e-4 时视为普通文本，不写 `HScale`。实测 Writer/Impress 的 50 % 缩放记录为字宽 247、字高 494，`HScale` 为 0.5，与 PDF 导出的文本矩阵 `0.5 0 0 1` 和 `DeltaX` 总宽度（7.39 mm）一致。
+
+### 字体与符号
+
+`PublicRes.xml` 只写字体族名（`FontName`/`FamilyName`，`Bold`/`Italic` 是 run 的属性），字体不嵌入。族名来自 `vcl::Font::GetFamilyName()`，为空时按下面的顺序补齐，**不会写出空的 `FontName`/`FamilyName`**：
+
+1. 记录下来的族名（去掉首尾空白）原样写出：`Liberation Serif`、`宋体` 这类名字不会被替换；
+2. 没有族名时看字体的通用族（`Font::GetFamilyType()`）：`FAMILY_MODERN` → `DejaVu Sans Mono`，`FAMILY_ROMAN` → `DejaVu Serif`，其余（`SWISS`/`SCRIPT`/`DECORATIVE`/`SYSTEM`/未知）→ `DejaVu Sans`；
+3. run 里有 CJK 字符时改用 CJK 族：`Noto Sans Mono CJK SC`（等宽）、`Noto Serif CJK SC`（衬线）、`Noto Sans CJK SC`（其余）。
+
+`vcl::Font` 没有独立于族名的“字体名”，样式名（`Bold`、`Italic`）不是族名，所以回退链跳过它，直接选通用族。字体表按 `(族名, Bold, Italic)` 去重，回退结果是确定的，因此同一个无名字体只会登记一次。字体族名真的为空时（drawinglayer 的 `FontAttribute` 没有族名、别的程序录制的 metafile、`PublicRes` 没有 `FontName` 的 OFD 输入），包写入层还有一个保底：`Package` 用 `filter::ofd::fallbackFontFamily`（`DejaVu Sans`）代替空串，保证 `PublicRes` 里不会出现空名字。
+
+符号字体的处理（Writer/Impress 的项目符号、导入的 Wingdings/Webdings 文字）：
+
+- 现在 Writer/Impress 的默认项目符号是普通 Unicode 字符（`U+2022`、`U+25E6`、`U+25AA`，字体 OpenSymbol/StarSymbol），所以它们仍是 `TextObject`；阅读端没有 OpenSymbol 时按 Unicode 字符找到替代字形，项目符号不会消失。
+- 旧文档里的项目符号是 OpenSymbol 的私用区码位（`U+F0B7`、`U+F0A7`），导入的二进制文档是 Wingdings/Symbol 的私用区码位（`U+F06C`、`U+F0FC`）。这些码位只有记录时用的那个字体才有，包不嵌入字体，所以读取端没有该字体时画不出来。映射器因此把**记录侧真有字形的**这类 run 写成填充的字形轮廓（`PathObject`，复用装饰用的 `GetTextOutlines()` 路径，按记录的字距定位，`Fill` 有、`Stroke` 无，反锯齿轮廓的内环由非零环绕规则成为字腔），项目符号因此在任何阅读端都可见、位置不变；文字不再是可选中的文本对象，而这正好是项目符号的语义。
+- 「真有字形」用返回的轮廓判断：把一个非字符（`U+10FFFF`）的轮廓当作该字体的替代字形，run 的每个字形都与之同形时说明字体没有该码位（例如当前 LibreOffice 的 OpenSymbol 把项目符号放在 `U+2022`，没有 `U+F0B7` 的字形），此时保留 `TextObject` 并记录一次 `text-symbol` 降级，交给有符号字体的阅读端去画。LibreOffice 自己的 PDF 导出对这种 run 画的是替代框，保留文字至少不会比它差。
 
 ### 文本装饰
 
@@ -214,6 +231,7 @@ Doc_0/Res/image_N.png
 ## 已知限制
 
 - **字体不嵌入。** `PublicRes` 只写字体族名，读取端用自己的字体渲染，字形与原文档内嵌字体不同（渲染比较中文字页约 1–5% 像素差异，无文字页 0.0–0.5%）。`FontFile` 需要 VCL 暴露字体文件路径（`PrintFontManager` 目前是 `vcl/inc/unx/` 私有头），留待后续阶段。
+- **符号字体里的私用区文字依赖阅读端字体，只有记录侧有字形时才转轮廓。** Writer/Impress 的项目符号是 Unicode 字符，任何阅读端都能显示（`validation/run-ofd-symbol-fallback.sh` 在没有 OpenSymbol 的字体集下渲染也仍然可见）；旧文档的 OpenSymbol 私用区项目符号（`U+F0B7` 等）在当前 OpenSymbol 里没有字形，LibreOffice 自己也画成替代框，导出因此保留 `TextObject`（`text-symbol` 降级），有该字符的符号字体（如 Windows 的 `Symbol`）的阅读端仍能显示，没有的则显示缺字。Wingdings/Symbol 这类记录侧有字形的 run 导出为字形轮廓，不再依赖阅读端字体，代价是这些字符不可选中、也不参与文本搜索。
 - 组透明度：对象不重叠时按对象 `Alpha` 写出（与组合成等价）；对象重叠时整组栅格化为一张带 alpha 的图，保证组级合成语义；两种情况都不再产生“按对象近似”的偏差。渐变透明遮罩必须栅格化，会记录 `transparency-gradient` 降级。
 - 透明组的坐标映射用组内 `MAPMODE` 表达，原点是整数逻辑单位（1/100 mm 坐标下误差 ≤0.01 mm）。组内**另录制**的 `MAPMODE` 动作按 VCL 重放语义叠加（`GDIMetaFile::Play()` 先建立组映射，之后每条 `MetaMapModeAction::Execute()` 就是一次 `OutputDevice::SetMapMode()`）：
   - `MapUnit::MapRelative`：缩放乘到当前缩放上，当前原点除以该缩放后再加上记录原点，单位不变；组映射仍是基准，记录坐标的单位按该缩放变细/变粗。PUSH/POP 恢复切换前的映射。
@@ -245,10 +263,21 @@ Doc_0/Res/image_N.png
 ## 测试与验证入口
 
 ```sh
-# 文本映射（字号/DeltaX/连字/字符缩放）
+# 文本映射（字号/DeltaX/连字/字符缩放/字体名/符号字体）
 #   TextMappingTest         Writer twip 字号与 advance、连字簇、组合标记、
-#                           字符缩放 HScale（50 % 与 100 %）、普通文本不写 HScale
+#                           字符缩放 HScale（50 % 与 100 %）、普通文本不写 HScale、
+#                           无族名字体的回退（拉丁 / CJK）、正常族名不被替换且不重复登记、
+#                           符号字体私用区 run 只有一种表示（文本或轮廓）、普通字体的私用区文字不转轮廓
+#   OfdPackageTest          ...、无名/空名字体写成通用族、只登记一次
 make CppunitTest_filter_ofd
+
+# 字体与符号项目符号端到端：Writer/Impress 样张（validation/make-symbol-samples.py）
+# → OFD + 原生 PDF，检查 PublicRes 无空 FontName、普通族名未被替换、符号 run 的表示方式、
+# 页数与 PDF 一致（validation/check-ofd-fonts.py），并在 96 dpi 下用 ofd-engine 与 poppler
+# 比较；READER_FONTCONFIG 指定一套没有 OpenSymbol/Symbol/Wingdings 的字体配置时，
+# 再渲染一次，确认项目符号仍在
+#   PROGRAM=<build tree>/instdir/program READER_FONTCONFIG=/tmp/no-symbol.conf \
+#       validation/run-ofd-symbol-fallback.sh /tmp/symbol-accept
 
 # 文本装饰（下划线/删除线/上划线/着重号/阴影/浮雕）
 #   DecorationTest          Writer twip 页面下的单/双/点线/虚线/波浪线、颜色、

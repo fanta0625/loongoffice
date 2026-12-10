@@ -72,6 +72,12 @@ struct ClipPath
     bool evenOdd = false;
 };
 
+/** Family name that stands in for a run whose font carries no family name.
+    The mapper resolves an unnamed font to a family that fits the text and the
+    generic family of the recording; the package writer uses this name so that
+    PublicRes.xml can never contain an empty FontName/FamilyName. */
+inline constexpr const char16_t* const fallbackFontFamily = u"DejaVu Sans";
+
 /** Object placement: Boundary in page millimetres plus the local to page CTM. */
 struct Placement
 {
