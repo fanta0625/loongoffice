@@ -121,6 +121,53 @@ vcl::Font fontToMM(const vcl::Font& rFont, const MapMode& rMapMode)
     return aFont;
 }
 
+/** The horizontal character scaling recorded in a font.
+
+    VCL keeps the requested average width of a font in the width of its size
+    (Font::GetAverageFontWidth() is Font::GetFontSize().Width()); Writer's
+    character scaling (RES_CHRATR_SCALEW), EditEngine's proportional width and
+    Writer's "shrink to fit" record the scaled width there.  Outside Windows the
+    width is the horizontal font size, and VCL stretches the glyphs by
+    width / height (LogicalFontInstance::GetScale(), m_nAveWidthFactor is 1);
+    drawinglayer computes the same relation in getVclFontFromFontAttribute()
+    and calls it FontScaleX.  Both the recorded font size and the OFD Size are
+    converted through the map mode, so width / height also carries an
+    anisotropic map mode.
+
+    On Windows the average width is expressed in units of the average character
+    width of the face, so the natural width has to be measured like the PDF
+    export does.  OFD draws the glyphs from the font itself, so the ratio is
+    written as HScale; the advances of the run already carry the scaled widths
+    and stay untouched. */
+double charScaleOf(const vcl::Font& rFont)
+{
+    if (rFont.GetAverageFontWidth() == 0)
+        return 1.0;
+    double nScale = 1.0;
+#ifdef _WIN32
+    ScopedVclPtrInstance<VirtualDevice> aDevice;
+    aDevice->SetMapMode(MapMode(MapUnit::Map100thMM));
+    vcl::Font aUnscaled(rFont);
+    aUnscaled.SetAverageFontWidth(0);
+    const tools::Long nNaturalWidth = aDevice->GetFontMetric(aUnscaled).GetAverageFontWidth();
+    if (nNaturalWidth == 0)
+        return 1.0;
+    nScale = static_cast<double>(rFont.GetAverageFontWidth()) / static_cast<double>(nNaturalWidth);
+#else
+    const double nHeight = std::abs(static_cast<double>(rFont.GetFontSize().Height()));
+    if (nHeight <= 0.0)
+        return 1.0;
+    nScale = static_cast<double>(rFont.GetAverageFontWidth()) / nHeight;
+#endif
+    if (!std::isfinite(nScale) || nScale <= 0.0)
+        return 1.0;
+    // A damaged font size can report an unusable width; no document uses such
+    // an extreme scale, and HScale must stay positive.
+    nScale = std::clamp(nScale, 0.01, 100.0);
+    // Normal text keeps the OFD default and writes no attribute.
+    return std::abs(nScale - 1.0) < 1e-4 ? 1.0 : nScale;
+}
+
 /** Converts a VCL DX array (cumulative character positions) into the per
     character advances of OFD's DeltaX.  The last entry of a DX array is the
     right edge of the last character, so the differences cover every character
@@ -1741,6 +1788,12 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
     if (nSize <= 0.0)
         return;
 
+    // The glyphs of the run are drawn by the reader, so the horizontal scaling
+    // of the recorded font has to be passed on as HScale.  The advances below
+    // are the widths VCL recorded for the scaled font and must not be scaled
+    // again.
+    const double nCharScale = charScaleOf(aMMFont);
+
     std::vector<double> aAdvances = rAdvances;
     if (aAdvances.size() != static_cast<size_t>(rText.getLength()))
     {
@@ -1911,6 +1964,7 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
     aObject.run.codes.push_back(std::move(aCode));
     aObject.run.familyName = rFont.GetFamilyName();
     aObject.run.size = nSize;
+    aObject.run.charScale = nCharScale;
     aObject.run.bold = rFont.GetWeight() >= WEIGHT_BOLD;
     aObject.run.italic = rFont.GetItalic() != ITALIC_NONE;
     aObject.fill = toColor(aTextColor);

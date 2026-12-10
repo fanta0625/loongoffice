@@ -21,6 +21,7 @@
 #include <vcl/font.hxx>
 #include <vcl/gdimtf.hxx>
 #include <vcl/kernarray.hxx>
+#include <vcl/metric.hxx>
 #include <vcl/outdev.hxx>
 #include <vcl/vclptr.hxx>
 #include <vcl/virdev.hxx>
@@ -116,6 +117,35 @@ GDIMetaFile ligaturePage(const OUString& rText, const KernArray& rDXArray)
     return aPage;
 }
 
+/// A page whose font carries a character scaling the way Writer and EditEngine
+/// record it.  Outside Windows the width of the font size is the horizontal
+/// font size, so the scale is width / height; Windows records it relative to
+/// the average character width of the face.
+GDIMetaFile charScalePage(sal_Int16 nPercent)
+{
+    constexpr tools::Long nHeight = 280; // 14 pt in twips
+    tools::Long nWidth = nHeight * nPercent / 100;
+#ifdef _WIN32
+    ScopedVclPtrInstance<VirtualDevice> aMeasure;
+    aMeasure->SetMapMode(MapMode(MapUnit::MapTwip));
+    aMeasure->SetFont(vcl::Font(u"宋体"_ustr, Size(0, nHeight)));
+    nWidth = aMeasure->GetFontMetric().GetAverageFontWidth() * nPercent / 100;
+#endif
+
+    ScopedVclPtrInstance<VirtualDevice> aDevice;
+    aDevice->SetOutputSizePixel(Size(1200, 1200));
+
+    GDIMetaFile aPage;
+    aPage.Record(aDevice.get());
+    aDevice->Push();
+    aDevice->SetMapMode(MapMode(MapUnit::MapTwip));
+    aDevice->SetFont(vcl::Font(u"宋体"_ustr, Size(nWidth, nHeight)));
+    aDevice->DrawText(Point(1000, 1000), u"WXYZ"_ustr);
+    aDevice->Pop();
+    aPage.Stop();
+    return aPage;
+}
+
 std::vector<double> numbersAfter(const std::string& rContent, std::string_view rName)
 {
     std::vector<double> aValues;
@@ -146,12 +176,16 @@ public:
     void testWriterTwipFallbackAdvances();
     void testLigatureAdvances();
     void testCombiningMarkAdvances();
+    void testCharScale();
+    void testNoCharScale();
 
     CPPUNIT_TEST_SUITE(TextMappingTest);
     CPPUNIT_TEST(testWriterTwipFontSizeAndAdvances);
     CPPUNIT_TEST(testWriterTwipFallbackAdvances);
     CPPUNIT_TEST(testLigatureAdvances);
     CPPUNIT_TEST(testCombiningMarkAdvances);
+    CPPUNIT_TEST(testCharScale);
+    CPPUNIT_TEST(testNoCharScale);
     CPPUNIT_TEST_SUITE_END();
 };
 
@@ -224,6 +258,42 @@ void TextMappingTest::testCombiningMarkAdvances()
     CPPUNIT_ASSERT_EQUAL(size_t(2), aAdvances.size());
     CPPUNIT_ASSERT_DOUBLES_EQUAL(4.94, aAdvances[0], 0.01);
     CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aAdvances[1], 0.0001);
+}
+
+void TextMappingTest::testCharScale()
+{
+    // A font whose width is half of its height is what Writer's 50 % character
+    // scaling records; OFD has to draw the glyphs compressed.
+    const std::string aContent = exportPage(charScalePage(50));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<double> aScales = numbersAfter(aContent, "HScale");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aScales.size());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.5, aScales[0], 0.01);
+
+    // HScale only changes the glyphs; the advances are the widths VCL recorded
+    // for the already compressed font and must stay as they are.
+    const std::string aNormalContent = exportPage(charScalePage(100));
+    const std::vector<double> aNormalAdvances = numbersAfter(aNormalContent, "DeltaX");
+    const std::vector<double> aScaledAdvances = numbersAfter(aContent, "DeltaX");
+    CPPUNIT_ASSERT_EQUAL(aNormalAdvances.size(), aScaledAdvances.size());
+    double nNormalWidth = 0.0;
+    double nScaledWidth = 0.0;
+    for (size_t i = 0; i < aNormalAdvances.size(); ++i)
+    {
+        nNormalWidth += aNormalAdvances[i];
+        nScaledWidth += aScaledAdvances[i];
+    }
+    CPPUNIT_ASSERT(nNormalWidth > 0.0);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.5, nScaledWidth / nNormalWidth, 0.1);
+}
+
+void TextMappingTest::testNoCharScale()
+{
+    // Unscaled text keeps the OFD default and writes no attribute at all.
+    const std::string aContent = exportPage(charScalePage(100));
+    CPPUNIT_ASSERT(!aContent.empty());
+    CPPUNIT_ASSERT(aContent.find("HScale") == std::string::npos);
 }
 
 CPPUNIT_TEST_SUITE_REGISTRATION(TextMappingTest);

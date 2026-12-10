@@ -118,7 +118,7 @@ Calc 的原生打印语义因此原样保留（与 PDF 导出走同一条路径�
 
 | 绘制操作（VCL metafile） | OFD 元素 | 说明 |
 |---|---|---|
-| `TEXTARRAY` / `TEXT` / `STRETCHTEXT` | `TextObject` | `Size` 为字体高度（mm），`DeltaX` 写逐字宽度（由记录的 dx 数组得到，缺少时用同字体度量），`Weight`/`Italic`、`FillColor`/`StrokeColor` |
+| `TEXTARRAY` / `TEXT` / `STRETCHTEXT` | `TextObject` | `Size` 为字体高度（mm），`DeltaX` 写逐字宽度（由记录的 dx 数组得到，缺少时用同字体度量），`HScale` 写记录字体的字符缩放，`Weight`/`Italic`、`FillColor`/`StrokeColor` |
 | 字体为轮廓（`Font::IsOutline`，Draw 的「空心字」） | `PathObject` | 用 `OutputDevice::GetTextOutlines()` 取字形轮廓，只描边不填充，字腔保留为轮廓内环 |
 | 字体装饰：下划线 / 删除线 / 上划线（`Font::GetUnderline`、`GetStrikeout`、`GetOverline`） | `PathObject` | 见「文本装饰」一节。实线/双线/粗线写直线，点线/虚线/长虚线/点划线写 `DashPattern`，波浪线写三角波折线；线宽、偏移、颜色均来自字体度量和 `TEXTLINECOLOR`/`OVERLINECOLOR` |
 | 着重号（`Font::GetEmphasisMark`） | `PathObject` | 每个非空白字符一个圆点/圆环/重音符号，按 `style` 与 `PosAbove`/`PosBelow` 定位；文字仍是可选中的 `TextObject` |
@@ -141,6 +141,8 @@ Calc 的原生打印语义因此原样保留（与 PDF 导出走同一条路径�
 字体高度和 dx 数组都是录制时的 map mode 逻辑单位（Writer 为 twip，Draw/Calc/Impress 通常为 1/100 mm），映射时统一换算为毫米。VCL 的 dx 数组是字符的**累积位置**，不是逐字宽度，`DeltaX` 必须写相邻位置之差；最后一个字符的宽度由最后一个位置减前一个位置得到。
 
 HarfBuzz 会把 `fi`、`ffi` 等连字排版成一个字形，VCL 因此只在连字簇的第一个字符上给出整簇宽度，后续字符的 advance 为 0。OFD 阅读器按 `TextCode` 的 `DeltaX` 逐字符定位，0 会让字符重叠或消失，所以映射器把连字簇的宽度按单字符测量的比例分摊到簇内各字符，整段文字的总宽度保持不变。组合标记、零宽空格/连接符、双向控制符等真正的零宽字符（Unicode 类别 `Mn`/`Me`/`Cf`/`Cc`）保留 0 advance；代理对在分摊前已合并为一个字符。含负 advance 的 RTL run 不做分摊，保持 VCL 记录的原始顺序。
+
+字符缩放（Writer 的「字符缩放」「缩小字体填充」、EditEngine 的比例宽度）也是字体状态：VCL 把请求的平均字宽写进字号宽度（`Font::GetAverageFontWidth()` 就是 `Font::GetFontSize().Width()`），Writer 的 `SwFntObj::CreatePrtFont()` 和 `ImpEditEngine::SeekAndSetFonte()` 在记录字体时写入缩放后的字宽。非 Windows 平台上字宽就是水平字号，VCL 按 `字宽 / 字高` 拉伸字形（`LogicalFontInstance::GetScale()`，`m_nAveWidthFactor` 为 1），drawinglayer 的 `getVclFontFromFontAttribute()` 也把同一比值叫 `FontScaleX`；映射器因此用毫米字号的 `字宽 / 字高` 作为 `TextObject` 的 `HScale`。字号的两个分量都经过 map mode 换算，所以各向异性 map mode 的 `ScaleX / ScaleY` 也一并包含在内。Windows 的字宽以字体的平均字符宽度为单位，那里按同字体在平均字宽为 0 时的度量取自然字宽再求比值（与 PDF 导出同一算法）。`HScale` 只作用于字形轮廓：`DeltaX` 已经是缩放后字体的逐字宽度，不能再乘一次；`Size` 仍是垂直字号。比例与 1 的差小于 1e-4 时视为普通文本，不写 `HScale`。实测 Writer/Impress 的 50 % 缩放记录为字宽 247、字高 494，`HScale` 为 0.5，与 PDF 导出的文本矩阵 `0.5 0 0 1` 和 `DeltaX` 总宽度（7.39 mm）一致。
 
 ### 文本装饰
 
@@ -239,6 +241,11 @@ Doc_0/Res/image_N.png
 ## 测试与验证入口
 
 ```sh
+# 文本映射（字号/DeltaX/连字/字符缩放）
+#   TextMappingTest         Writer twip 字号与 advance、连字簇、组合标记、
+#                           字符缩放 HScale（50 % 与 100 %）、普通文本不写 HScale
+make CppunitTest_filter_ofd
+
 # 文本装饰（下划线/删除线/上划线/着重号/阴影/浮雕）
 #   DecorationTest          Writer twip 页面下的单/双/点线/虚线/波浪线、颜色、
 #                           TEXTLINE 动作、逐词模式、着重号、阴影、浮雕、文字背景、旋转
