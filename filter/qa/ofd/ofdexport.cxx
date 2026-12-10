@@ -240,6 +240,34 @@ public:
     uno::Any maSelection;
     /// Document properties of this document; empty when it has none.
     uno::Reference<document::XDocumentProperties> mxProperties;
+    /// Paper size of every page (1/100 mm); when empty every page is A4 portrait.
+    std::vector<awt::Size> maPageSizes;
+    /// Value of the PerPageSize option of the last pagination request.
+    bool mbPerPageSize = false;
+    /// Value of the IsSkipEmptyPages option of the last pagination request.
+    bool mbSkipEmptyPages = true;
+    /// IsFirstPage/IsLastPage of every getRenderer and render call, in order.
+    std::vector<std::pair<bool, bool>> maPageBoundary;
+
+    awt::Size pageSizeOf(sal_Int32 nIndex) const
+    {
+        if (size_t(nIndex) < maPageSizes.size())
+            return maPageSizes[nIndex];
+        return awt::Size(21000, 29700);
+    }
+
+    static std::pair<bool, bool> pageBoundaryOf(const uno::Sequence<beans::PropertyValue>& rOptions)
+    {
+        std::pair<bool, bool> aBoundary(false, false);
+        for (const auto& rOption : rOptions)
+        {
+            if (rOption.Name == "IsFirstPage")
+                rOption.Value >>= aBoundary.first;
+            else if (rOption.Name == "IsLastPage")
+                rOption.Value >>= aBoundary.second;
+        }
+        return aBoundary;
+    }
 
     uno::Reference<document::XDocumentProperties> SAL_CALL getDocumentProperties() override
     {
@@ -247,21 +275,29 @@ public:
     }
 
     sal_Int32 SAL_CALL getRendererCount(const uno::Any& rSelection,
-                                        const uno::Sequence<beans::PropertyValue>&) override
+                                        const uno::Sequence<beans::PropertyValue>& rOptions) override
     {
         maSelection = rSelection;
+        for (const auto& rOption : rOptions)
+        {
+            if (rOption.Name == "PerPageSize")
+                rOption.Value >>= mbPerPageSize;
+            else if (rOption.Name == "IsSkipEmptyPages")
+                rOption.Value >>= mbSkipEmptyPages;
+        }
         return mnPages;
     }
 
     uno::Sequence<beans::PropertyValue> SAL_CALL
     getRenderer(sal_Int32 nIndex, const uno::Any&,
-                const uno::Sequence<beans::PropertyValue>&) override
+                const uno::Sequence<beans::PropertyValue>& rOptions) override
     {
+        maPageBoundary.push_back(pageBoundaryOf(rOptions));
         // Reporting the property for every page keeps the shape of the answer
         // the same as in sd, which always knows whether a page is hidden.
         const bool bExcluded = std::find(maExcludedPages.begin(), maExcludedPages.end(), nIndex)
                                != maExcludedPages.end();
-        return { comphelper::makePropertyValue(u"PageSize"_ustr, awt::Size(21000, 29700)),
+        return { comphelper::makePropertyValue(u"PageSize"_ustr, pageSizeOf(nIndex)),
                  comphelper::makePropertyValue(u"IsExcluded"_ustr, bExcluded) };
     }
 
@@ -347,6 +383,7 @@ public:
     void testDocumentMetadataIsExported();
     void testEmptyMetadataWritesNoNodes();
     void testRepeatedExportKeepsDocId();
+    void testPerPageSizeAndPageBoundaryOptions();
 
     CPPUNIT_TEST_SUITE(ExportFilterTest);
     CPPUNIT_TEST(testRenderFailureKeepsExistingTarget);
@@ -370,6 +407,7 @@ public:
     CPPUNIT_TEST(testDocumentMetadataIsExported);
     CPPUNIT_TEST(testEmptyMetadataWritesNoNodes);
     CPPUNIT_TEST(testRepeatedExportKeepsDocId);
+    CPPUNIT_TEST(testPerPageSizeAndPageBoundaryOptions);
     CPPUNIT_TEST_SUITE_END();
 
 private:
@@ -886,6 +924,50 @@ void ExportFilterTest::testRepeatedExportKeepsDocId()
     // A changed document gets a new identifier.
     xProperties->maTitle = u"OFD 2"_ustr;
     CPPUNIT_ASSERT(aFirst != docIdOf(aFirstTarget.GetURL()));
+}
+
+void ExportFilterTest::testPerPageSizeAndPageBoundaryOptions()
+{
+    // Writer reports the paper of each page as PageSize (SwViewShell::GetPageSize()),
+    // so a document with mixed paper sizes and orientations is only exported
+    // correctly when the filter asks for the page size of every renderer, keeps
+    // the empty pages (a page style can insert them for left/right pages) and
+    // marks the first and the last page of the export the way the PDF export
+    // does.  The OFD page then carries that paper as its PhysicalBox.
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(3, -1, -1));
+    xDocument->maPageSizes = { awt::Size(21000, 29700),   // A4 portrait
+                               awt::Size(29700, 21000),   // A4 landscape
+                               awt::Size(14800, 21000) }; // A5 portrait
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+    CPPUNIT_ASSERT(xFilter->filter(descriptor(aTarget.GetURL())));
+
+    CPPUNIT_ASSERT(xDocument->mbPerPageSize);
+    CPPUNIT_ASSERT(!xDocument->mbSkipEmptyPages);
+    CPPUNIT_ASSERT_EQUAL(size_t(3), xDocument->maPageBoundary.size());
+    for (size_t i = 0; i < xDocument->maPageBoundary.size(); ++i)
+    {
+        CPPUNIT_ASSERT_EQUAL(i == 0, xDocument->maPageBoundary[i].first);
+        CPPUNIT_ASSERT_EQUAL(i + 1 == xDocument->maPageBoundary.size(),
+                             xDocument->maPageBoundary[i].second);
+    }
+
+    std::string aZip;
+    CPPUNIT_ASSERT(ofdtest::readAll(aTarget.GetURL(), aZip));
+    static const std::vector<std::string> aExpected{ "0 0 210 297", "0 0 297 210",
+                                                     "0 0 148 210" };
+    for (size_t i = 0; i < aExpected.size(); ++i)
+    {
+        std::string aContent;
+        CPPUNIT_ASSERT(ofdtest::readEntry(aZip,
+                                          "Doc_0/Pages/Page_" + std::to_string(i)
+                                              + "/Content.xml",
+                                          aContent));
+        CPPUNIT_ASSERT_EQUAL(aExpected[i], ofdtest::elementText(aContent, "PhysicalBox"));
+    }
 }
 
 CPPUNIT_TEST_SUITE_REGISTRATION(ExportFilterTest);

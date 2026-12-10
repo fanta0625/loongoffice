@@ -309,7 +309,12 @@ Doc_0/Res/image_N.png
   - 无法换算时整组改为重放完整透明动作的局部栅格化，并记录 `transparency-group` 降级。
   - `PUSH`/`POP` 按记录顺序整体恢复映射状态；记录的 `PushFlags` 只决定 VCL 恢复哪些项，这里一律全部恢复。
 - 没有首选尺寸或首选单位是像素/相对的组走栅格化，并记录 `transparency-group` 降级。
-- Writer 的页眉页脚、分页、空白页与横竖混排来自 `getRenderer()` 的 `PageSize` 和 `IsFirstPage`/`IsLastPage`/`IsSkipEmptyPages` 选项，与 PDF 导出一致；Writer 专有的对象（表单域、批注、链接）仍只输出静态外观。
+- Writer 的页眉页脚、分页、空白页与横竖混排来自 `getRenderer()` 的 `PageSize` 和 `IsFirstPage`/`IsLastPage`/`IsSkipEmptyPages` 选项，与 PDF 导出一致；Writer 专有的对象（表单域、批注、链接）仍只输出静态外观。逐页核对（`validation/run-writer-pages-ofd.sh`）：
+  - `PhysicalBox` 逐页来自 `SwViewShell::GetPageSize()`，A4 纵向、A4 横向、A5 纵向与 A3 横向混排时每页都是自己的纸张，与 PDF 的 `MediaBox` 差 ≤0.01 mm（`MediaBox` 以 point 存储，本身只有 0.004 mm 精度）；
+  - 页眉页脚的首页（`style:header-first`，页面样式每次新起一段时的第一页）、左页（`style:header-left`）与右页变体逐页正确，页脚里的页码字段按**物理页号**计数；位置与 PDF 的差异 ≤0.25 mm；
+  - 左右页样式（`style:page-usage="mirrored"`）的镜像页边距生效（右页正文左边距 2.5 cm、左页 2.0 cm）；
+  - **空白页的尺寸是下一页的尺寸**，不是它自己页面样式的纸张：`SwViewShell::GetPageSize()` 在 `IsSkipEmptyPages=false` 时对空页取下一页（`pPage->IsEmptyPage()` 分支）。同一份文档用 `IsSkipEmptyPages=false` 导出 PDF 时得到完全相同的页序与纸张（逐页一致），所以这是 Writer 的分页语义而不是导出层差异，不要为它单独改 `filter/source/ofd`；
+  - 多栏的栏距/栏间线与分栏符来自 Writer 的绘制（节的栏按节内容高度画栏间线、页面样式的栏按整栏高度画），导出只写图元。
 - Impress 的母版与页面背景由 `render()` 的页面重绘给出（与 PDF 导出同一路径），因此效果与本地打印/PDF 一致；演示文稿专有的对象（动画、切换效果、交互、链接、演讲者备注）只输出静态外观或完全不输出。
 - **备注页不进入 OFD 输出。** 过滤器始终以 `ExportNotesPages = false` 调用渲染器，页序是普通幻灯片序列（隐藏页按上一节的规则处理）；需要备注页时应另外接入。
 - Calc 的打印选项（`IsSuppressEmptyPages`、`PrintContent`、`PageRange`、`EvenOdd` 等）没有接入 FilterData，输出固定使用 Calc 原生 PDF 导出的缺省值，保证两种格式的页数与页序一致；要改变空白页或页面范围应修改文档的打印区域/页面样式，或用 `Selection` 导出指定范围。
@@ -421,7 +426,9 @@ make CppunitTest_filter_ofd
 # 包写入、渲染失败/取消的回归、透明组映射、渐变/图案/遮罩降级范围
 #   OfdPackageTest          页尺寸、资源复用、原子写入、失败保留目标
 #   ExportFilterTest        渲染失败终止导出、取消的三个时机、取消后重试、流交付
-#                           （flush/writeBytes 抛异常的流、失败后重试、交付失败保留目标）
+#                           （flush/writeBytes 抛异常的流、失败后重试、交付失败保留目标）、
+#                           逐页纸张尺寸（PerPageSize）与 IsSkipEmptyPages=false、
+#                           每页的 IsFirstPage/IsLastPage、逐页 PhysicalBox
 #   RasterFallbackTest      GRADIENT/GRADIENTEX/HATCH/MASK* 的 ImageObject Boundary
 #                           等于动作几何（不是整页/整个 clip）、与 clip 求交、
 #                           重放使用记录 map mode 的 origin（图表内部坐标）
@@ -452,6 +459,17 @@ validation/run-writer-ofd-export.sh /tmp/writer-mixed.odt /tmp/writer-accept
 #   （只允许一像素的取整/抗锯齿差异）
 #   PROGRAM=<build tree>/instdir/program OFD_ENGINE=<ofd-engine build> \
 #       validation/run-writer-table-ofd.sh /tmp/writer-table-accept
+
+# Writer 页面结构（W2）：页眉页脚的首页/左页/右页变体、左右页样式（镜像页边距）、
+# 多栏（节的栏 + 页面样式的栏，含分栏符与栏间线）、分节（A4 纵向/A4 横向/A5/A3 横向的
+# 纸张、方向与页边距切换）、混合纸张尺寸与横竖混排、右页起的页面样式让 Writer 插入的
+# 空白页（`IsSkipEmptyPages=false` 保留，默认 PDF 导出会跳过）
+#   样张 validation/make-writer-pages.py → OFD + 原生 PDF，逐页比较页数/页序/PhysicalBox/
+#   页眉页脚文字与位置/页脚页码/正文左边距/两栏的栏距、分栏符与栏间线，并检查空白页没有
+#   任何对象（validation/check-writer-pages-ofd.py）；再在 96 dpi 下用 ofd-engine 与
+#   poppler 逐页比对（空页只在 OFD 里，比对时跳过）
+#   PROGRAM=<build tree>/instdir/program OFD_ENGINE=<ofd-engine build> \
+#       validation/run-writer-pages-ofd.sh /tmp/writer-pages-accept
 
 # UNO 入口：Writer 的 storeToURL(writer_ofd_export) 与「文件 → 导出」槽，
 # Draw 阅读会话导出与按需编辑会话导出（10 页齐全、编辑内容保留、第 9 页空心字仍为轮廓）
