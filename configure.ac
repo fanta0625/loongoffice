@@ -1655,11 +1655,6 @@ AC_ARG_ENABLE(loongoffice-pdf-fast,
         [Build the independent LoongOffice PDF reader with on-demand editing (default: no).])
 )
 
-AC_ARG_ENABLE(ofd-native,
-    AS_HELP_STRING([--disable-ofd-native],
-        [Open .ofd documents with the native OFD reader by default (default: yes when --enable-loongoffice-pdf-fast is used).])
-)
-
 libo_FUZZ_ARG_ENABLE(skia,
     AS_HELP_STRING([--disable-skia],
         [Disable building Skia. Use --enable-skia=debug to build without optimizations.])
@@ -13101,35 +13096,6 @@ else
     AC_MSG_ERROR([--enable-loongoffice-pdf-fast accepts only yes or no.])
 fi
 AC_SUBST(ENABLE_LOONGOFFICE_PDF_FAST)
-
-AC_MSG_CHECKING([whether to open OFD documents with the native OFD reader by default])
-ENABLE_OFD_NATIVE=
-case "$enable_ofd_native" in
-"")
-    if test "$ENABLE_LOONGOFFICE_PDF_FAST" = TRUE; then
-        ENABLE_OFD_NATIVE=TRUE
-        AC_DEFINE(HAVE_FEATURE_OFD_NATIVE)
-        AC_MSG_RESULT([yes])
-    else
-        AC_MSG_RESULT([no])
-    fi
-    ;;
-yes)
-    if test "$ENABLE_LOONGOFFICE_PDF_FAST" != TRUE; then
-        AC_MSG_ERROR([--enable-ofd-native requires --enable-loongoffice-pdf-fast.])
-    fi
-    ENABLE_OFD_NATIVE=TRUE
-    AC_DEFINE(HAVE_FEATURE_OFD_NATIVE)
-    AC_MSG_RESULT([yes])
-    ;;
-no)
-    AC_MSG_RESULT([no])
-    ;;
-*)
-    AC_MSG_ERROR([--enable-ofd-native accepts only yes or no.])
-    ;;
-esac
-AC_SUBST(ENABLE_OFD_NATIVE)
 
 # Skia?
 ENABLE_SKIA=

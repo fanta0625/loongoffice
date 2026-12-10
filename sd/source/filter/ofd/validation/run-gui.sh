@@ -18,7 +18,6 @@ export DISPLAY="$DISPLAY_NUMBER"
 export SAL_USE_VCLPLUGIN=${SAL_USE_VCLPLUGIN:-gen}
 export SAL_LOG=${SAL_LOG:-+INFO.sd.ofd}
 export LD_LIBRARY_PATH=/tmp/ofd-engine-deps/sysroot/usr/lib/x86_64-linux-gnu
-export LOONGOFFICE_NATIVE_OFD=1
 
 listening() {
     ss -lnt 2>/dev/null | grep -q ":$PORT "

@@ -18,7 +18,6 @@ OUT=${OUT:-/tmp/ofd-measure}
 RUNS=${RUNS:-5}
 
 export SAL_USE_VCLPLUGIN=${SAL_USE_VCLPLUGIN:-svp}
-export LOONGOFFICE_NATIVE_OFD=1
 
 run() {
     filter=$1

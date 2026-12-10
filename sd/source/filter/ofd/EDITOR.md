@@ -13,6 +13,8 @@
 
 阅读模式只把文档设为 **UI 只读**（`SetReadOnlyUI`），与 PDF Fast 一致，因此原生「编辑」命令可用；不再写 `SID_LOCK_EDITDOC/LOCK_SAVE/LOCK_EXPORT` 或 `SetReadOnly()`。
 
+`.ofd` 文件总是由原生 OFD 阅读/编辑过滤器处理：类型检测对 `.ofd` 固定选择 `ofd_NativeReading`，不依赖环境变量，也没有 `--enable/--disable-ofd-native` 开关（`filter/source/config/cache/typedetection.cxx`）。命令行转换因此不需要任何额外设置，无头运行时也不需要 `LOONGOFFICE_NATIVE_OFD`（该变量已删除）。
+
 当前页取自 `SdrView::GetSdrPageView()->GetPage()`，与显示一致；`SwitchPage` 与 `ModeChanged` 都会重新请求。
 
 ## 单页转换的四段

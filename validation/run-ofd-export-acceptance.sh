@@ -23,7 +23,7 @@ REPORT="$WORK/report.txt"
 {
     echo "== source"
     echo "file: $SOURCE"
-    LOONGOFFICE_NATIVE_OFD=1 "$PROGRAM/soffice" --headless --norestore \
+    "$PROGRAM/soffice" --headless --norestore \
         --convert-to odg --outdir "$WORK" "$SOURCE" 2>&1 | tail -1
 } >> "$REPORT"
 

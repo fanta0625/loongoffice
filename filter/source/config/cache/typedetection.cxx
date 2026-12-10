@@ -43,8 +43,6 @@
 #include <comphelper/lok.hxx>
 #include <comphelper/sequence.hxx>
 #include <comphelper/scopeguard.hxx>
-#include <config_features.h>
-#include <cstdlib>
 #include <string_view>
 #include <utility>
 
@@ -418,26 +416,16 @@ OUString SAL_CALL TypeDetection::queryTypeByDescriptor(css::uno::Sequence< css::
                 return stlDescriptor[utl::MediaDescriptor::PROP_TYPENAME].get<OUString>();
         }
 
-        // --enable-ofd-native selects the default; LOONGOFFICE_NATIVE_OFD
-        // overrides it per run ("0" disables the reader, "1" forces it on a
-        // build whose default is off).
-        static const bool bNativeOfd = [] {
-            const char* value = std::getenv("LOONGOFFICE_NATIVE_OFD");
-            if (value)
-                return std::string_view(value) == "1";
-#if HAVE_FEATURE_OFD_NATIVE
-            return true;
-#else
-            return false;
-#endif
-        }();
+        // .ofd always opens through the native OFD reader/editor: this build has
+        // exactly one OFD importer, so there is no legacy detection path to
+        // choose between and no run-time switch to turn it on.
         FlatDetection lFlatTypes;
         impl_getAllFormatTypes(aLock, aURL, stlDescriptor, lFlatTypes);
-        const bool bUseNativeOfd = bNativeOfd
-            && INetURLObject(aURL.Main).getExtension().equalsIgnoreAsciiCase(u"ofd")
-            && std::ranges::any_of(lFlatTypes, [](const auto& rType) {
-                   return rType.sType == u"ofd_NativeReading";
-               });
+        const bool bUseNativeOfd
+            = INetURLObject(aURL.Main).getExtension().equalsIgnoreAsciiCase(u"ofd")
+              && std::ranges::any_of(lFlatTypes, [](const auto& rType) {
+                     return rType.sType == u"ofd_NativeReading";
+                 });
         std::erase_if(lFlatTypes, [bUseNativeOfd](const auto& rType) {
             return (rType.sType == u"ofd_NativeReading") != bUseNativeOfd;
         });

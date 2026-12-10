@@ -31,7 +31,6 @@ rm -f "$WORK"/.~lock.*# || true
 export DISPLAY=${DISPLAY:-:0}
 export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-0}
 export SAL_USE_VCLPLUGIN=${SAL_USE_VCLPLUGIN:-gen}
-export LOONGOFFICE_NATIVE_OFD=1
 
 HEADLESS=
 if [ "$MODE" = "--headless" ] || [ -z "${DISPLAY:-}" ]; then
@@ -105,7 +104,7 @@ run_phase writer "$WRITER_COPY" || STATUS=1
 run_phase draw "$DRAW_COPY" || STATUS=1
 # The same document as a fully materialised Draw document, edited by the run.
 if [ ! -f "$WORK/draw-full.odg" ]; then
-    LOONGOFFICE_NATIVE_OFD=1 "$PROGRAM/soffice" --headless --norestore \
+    "$PROGRAM/soffice" --headless --norestore \
         --convert-to odg --outdir "$WORK" "$DRAW_COPY" >/dev/null 2>&1 || true
 fi
 DRAW_ODG=$(ls "$WORK"/*.odg 2>/dev/null | head -1 || true)

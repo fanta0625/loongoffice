@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Exports an OFD reading session that still holds reader preview pages.
 
-Opens an OFD with the native reader (environment LOONGOFFICE_NATIVE_OFD=1), edits
-one text on page 5 and exports OFD again through the export filter.  The other
+Opens an OFD with the native reader, edits one text on page 5 and exports OFD
+again through the export filter.  The other
 pages must come out complete even though they still show the reader preview when
 the export starts.
 
