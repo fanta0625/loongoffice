@@ -351,6 +351,7 @@ Doc_0/Res/image_N.png
   - 旋转图片在记录侧已经是旋转后的位图（VCL 的 `DrawTransformedBitmapEx()` 在写 metafile 时把像素转好），所以 OFD 里是一张轴对齐的 PNG。90/180/270 度的像素无损；任意角度按源像素分辨率旋转，四周是透明像素，放大到 96 dpi 以上渲染时比原生 PDF（原始图片 + 旋转矩阵）略模糊，这是 VCL 记录的精度上限，不是映射引入的。
   - 只有宽高都大于 1 像素的位图才会被裁剪（`addImage()` 的比例换算需要），1 像素高的图片在裁剪+镜像时保持整幅，实际文档不会出现这种资源。
   - 裁剪边界按 `vcl::Region` 换算，矩形 region 的右/下边是闭区间，裁剪边界因此比 VCL 少一个逻辑单位（1/100 mm 坐标下 0.01 mm）；`ImageMappingTest` 的裁剪用例为此用 0.015 mm 的容差，非裁剪用例是 0.005 mm。
+  - **旋转 + 裁剪的图片在录制侧就丢掉了裁剪。** Draw/Impress 把「非 90° 倍数旋转**且**被裁剪」的图形画成一条目标框比可见区更大的位图图元，再用一个**轴对齐**的裁剪区限制可见范围（metafile 的 `MetaClipRegionAction` 只保存矩形），旋转后的裁剪四边形因此退化成它的外接矩形，四角本该被裁掉的内容重新露出来。重放（也就是 OFD 导出，和打印一样）只能忠实执行这条记录：`validation/run-impress-elements-ofd.sh` 里 60 × 45 mm 的同一张图，未裁剪 0.90 %、水平镜像 0.76 %、垂直镜像 0.16 %、90° 旋转 2.05 %、30° 旋转 0.51 %、裁剪 0.12 %、裁剪+镜像 0.22 %，而 15° 旋转 + 四边裁剪的那张是 24.85 %。把录制下来的位图按裁剪区手工重放（居中裁 54.9 % × 63.5 % 再拉伸到可见框）与 OFD 渲染的平均差 3.4/255、与 PDF 渲染差 43.7/255，所以导出层是忠实重放，缺陷在录制侧（`OutputDevice::DrawTransformedBitmapEx()` 与旋转裁剪区的降级），Draw 与 Impress 相同（同一组 60 × 45 mm 图在 Draw 下同样是 2.8 % / 26.3 % / 2.3 %），需要单独在 vcl/drawinglayer 修，**不要在 `filter/source/ofd` 里猜裁剪**（记录里没有这个信息）。
 - 表格（Writer 的跨页拆行、重复标题行、合并单元格，Calc 的重复标题行与合并单元格）：版式完全来自模块，导出只写每页的图元，页序、行高、拆行位置与 PDF 一致。剩余差异：
   - 单元格文字超出**固定行高**时 Writer 只给该行设裁剪区（`SwSaveClip`/`CLIPREGION`），导出写成文字的 `Clips`；不实现 `Clips` 的阅读器（实测 ofdrw）会把这段文字画到单元格之外，`ofd-engine` 与 PDF 一致。
   - 边框宽度与位置来自模块的像素对齐，录制设备用 720 dpi 参考设备（见「映射规则」）后与 PDF 的差异在 1/720 英寸以内；虚线/点线的节距直接来自记录的 `LineInfo`，与 PDF 相同。
@@ -505,6 +506,17 @@ validation/make-impress-sample.py <uno-port> /tmp/sample.odp
 validation/impress-ofd-acceptance.py <uno-port> /tmp /tmp/sample.odp
 validation/check-impress-ofd.py /tmp/sample.ofd /tmp/sample.pdf /tmp/check \
     --manifest /tmp/sample.odp.json
+
+# Impress 元素验收（I1）：母版与页面级背景（含母版背景对象）、竖排文本框（CJK、中英混排、
+# 竖排项目符号）、四种项目符号来源（大纲编号的 OpenSymbol 私用区、旧式 Symbol U+F0xx、
+# Wingdings、没有字形的 OpenSymbol 私用区）、普通/镜像/90°/任意角旋转/裁剪/裁剪+镜像图片、
+# 表格（合并表头）与内嵌柱状图
+#   样张 validation/make-impress-elements.py（手写 ODP 包，含 Object 1 图表，不需要 office 实例）
+#   → OFD 两次 + 原生 PDF，检查对象结构（check-impress-ofd.py --elements：背景填色与母版背景对象、
+#   竖排的 ReadDirection/CharDirection/DeltaY 与字符顺序、项目符号的文本/轮廓归属、每张图片的
+#   Boundary/CTM、表格单元格与边框、图表文字），再逐页 96 dpi 比较渲染差异并单独比较每张图片区域
+#   PROGRAM=<build tree>/instdir/program OFD_ENGINE=<ofd-engine build> \
+#       validation/run-impress-elements-ofd.sh /tmp/impress-elements-accept
 
 # Impress 真实菜单验收：本轮构建 + 独立用户配置 + Xvfb 交互会话（VCL 后端 gen），
 # 用 xdotool 点击「文件 → 导出」，在对话框的文件类型里输入 ofd 选中
