@@ -658,13 +658,15 @@ struct MetaFileMapper::Impl
         ++mapped;
     }
 
-    void addImage(Bitmap aBitmap, const basegfx::B2DRange& rTarget, const MapperState& rState)
+    void addImage(Bitmap aBitmap, const basegfx::B2DRange& rTarget, const MapperState& rState,
+                  bool bFlipX = false, bool bFlipY = false)
     {
         if (aBitmap.IsEmpty() || !isUsable(rTarget) || rTarget.isEmpty())
             return;
         basegfx::B2DRange aTarget = rTarget;
         const basegfx::B2DRange aClip = clipRange(rState);
-        if (isUsable(aClip) && !aClip.isEmpty() && !aClip.isInside(aTarget))
+        const bool bClipped = isUsable(aClip) && !aClip.isEmpty() && !aClip.isInside(aTarget);
+        if (bClipped)
         {
             basegfx::B2DRange aVisible(rTarget);
             aVisible.intersect(aClip);
@@ -673,15 +675,45 @@ struct MetaFileMapper::Impl
                 ++skipped;
                 return;
             }
+            aTarget = aVisible;
+        }
+        if (aTarget.getWidth() < 0.02 || aTarget.getHeight() < 0.02)
+        {
+            ++skipped;
+            return;
+        }
+
+        // VCL records a mirrored bitmap as a negative destination size (see
+        // AdjustTwoRect()).  OFD has no negative CTM here, so crop the source
+        // to the part that stays visible and mirror the pixels instead.  A
+        // clipped image must crop the source range through the same flip,
+        // otherwise a mirrored image shows the wrong half of its content.
+        if (bClipped || bFlipX || bFlipY)
+        {
             const Size aSize = aBitmap.GetSizePixel();
             if (aSize.Width() > 1 && aSize.Height() > 1 && rTarget.getWidth() > 0.0
                 && rTarget.getHeight() > 0.0)
             {
-                const double nLeft = (aVisible.getMinX() - rTarget.getMinX()) / rTarget.getWidth();
-                const double nTop = (aVisible.getMinY() - rTarget.getMinY()) / rTarget.getHeight();
-                const double nRight = (aVisible.getMaxX() - rTarget.getMinX()) / rTarget.getWidth();
-                const double nBottom
-                    = (aVisible.getMaxY() - rTarget.getMinY()) / rTarget.getHeight();
+                double nLeft = (aTarget.getMinX() - rTarget.getMinX()) / rTarget.getWidth();
+                double nRight = (aTarget.getMaxX() - rTarget.getMinX()) / rTarget.getWidth();
+                double nTop = (aTarget.getMinY() - rTarget.getMinY()) / rTarget.getHeight();
+                double nBottom = (aTarget.getMaxY() - rTarget.getMinY()) / rTarget.getHeight();
+                if (bFlipX)
+                {
+                    const double nOldLeft = nLeft;
+                    nLeft = 1.0 - nRight;
+                    nRight = 1.0 - nOldLeft;
+                }
+                if (bFlipY)
+                {
+                    const double nOldTop = nTop;
+                    nTop = 1.0 - nBottom;
+                    nBottom = 1.0 - nOldTop;
+                }
+                nLeft = std::clamp(nLeft, 0.0, 1.0);
+                nRight = std::clamp(nRight, 0.0, 1.0);
+                nTop = std::clamp(nTop, 0.0, 1.0);
+                nBottom = std::clamp(nBottom, 0.0, 1.0);
                 tools::Rectangle aSource(
                     Point(tools::Long(std::floor(nLeft * aSize.Width())),
                           tools::Long(std::floor(nTop * aSize.Height()))),
@@ -689,17 +721,19 @@ struct MetaFileMapper::Impl
                          tools::Long(std::ceil((nBottom - nTop) * aSize.Height()))));
                 aSource.Intersection(tools::Rectangle(Point(0, 0), aSize));
                 if (!aSource.IsEmpty())
-                {
                     aBitmap.Crop(aSource);
-                    aTarget = aVisible;
+                else
+                {
+                    ++skipped;
+                    return;
                 }
             }
         }
-        if (aTarget.getWidth() < 0.02 || aTarget.getHeight() < 0.02)
-        {
-            ++skipped;
-            return;
-        }
+        if (bFlipX)
+            aBitmap.Mirror(BmpMirrorFlags::Horizontal);
+        if (bFlipY)
+            aBitmap.Mirror(BmpMirrorFlags::Vertical);
+
         if (collectOnly(aTarget))
             return;
         ImageObject aObject;
@@ -1225,17 +1259,19 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
         case MetaActionType::BMPSCALE:
         {
             const auto& rBmp = static_cast<const MetaBmpScaleAction&>(rAction);
+            const Size aSize = rBmp.GetSize();
             addImage(Bitmap(rBmp.GetBitmap()),
-                     toMM(tools::Rectangle(rBmp.GetPoint(), rBmp.GetSize()), rState.mapMode),
-                     rState);
+                     toMM(tools::Rectangle(rBmp.GetPoint(), aSize), rState.mapMode), rState,
+                     aSize.Width() < 0, aSize.Height() < 0);
             return;
         }
         case MetaActionType::BMPEXSCALE:
         {
             const auto& rBmp = static_cast<const MetaBmpExScaleAction&>(rAction);
+            const Size aSize = rBmp.GetSize();
             addImage(Bitmap(rBmp.GetBitmap()),
-                     toMM(tools::Rectangle(rBmp.GetPoint(), rBmp.GetSize()), rState.mapMode),
-                     rState);
+                     toMM(tools::Rectangle(rBmp.GetPoint(), aSize), rState.mapMode), rState,
+                     aSize.Width() < 0, aSize.Height() < 0);
             return;
         }
         case MetaActionType::BMPSCALEPART:
@@ -1246,10 +1282,10 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
             aSource.Intersection(tools::Rectangle(Point(0, 0), aBitmap.GetSizePixel()));
             if (!aSource.IsEmpty())
                 aBitmap.Crop(aSource);
+            const Size aDestSize = rBmp.GetDestSize();
             addImage(Bitmap(aBitmap),
-                     toMM(tools::Rectangle(rBmp.GetDestPoint(), rBmp.GetDestSize()),
-                          rState.mapMode),
-                     rState);
+                     toMM(tools::Rectangle(rBmp.GetDestPoint(), aDestSize), rState.mapMode),
+                     rState, aDestSize.Width() < 0, aDestSize.Height() < 0);
             return;
         }
         case MetaActionType::BMPEXSCALEPART:
@@ -1260,10 +1296,10 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
             aSource.Intersection(tools::Rectangle(Point(0, 0), aBitmap.GetSizePixel()));
             if (!aSource.IsEmpty())
                 aBitmap.Crop(aSource);
+            const Size aDestSize = rBmp.GetDestSize();
             addImage(aBitmap,
-                     toMM(tools::Rectangle(rBmp.GetDestPoint(), rBmp.GetDestSize()),
-                          rState.mapMode),
-                     rState);
+                     toMM(tools::Rectangle(rBmp.GetDestPoint(), aDestSize), rState.mapMode),
+                     rState, aDestSize.Width() < 0, aDestSize.Height() < 0);
             return;
         }
         case MetaActionType::WALLPAPER:
