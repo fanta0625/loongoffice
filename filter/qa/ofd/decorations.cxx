@@ -22,6 +22,7 @@
 #include <vcl/font.hxx>
 #include <vcl/gdimtf.hxx>
 #include <vcl/kernarray.hxx>
+#include <vcl/metric.hxx>
 #include <vcl/outdev.hxx>
 #include <vcl/vclptr.hxx>
 #include <vcl/virdev.hxx>
@@ -217,6 +218,55 @@ std::vector<double> lineBoundary(const std::string& rContent)
     return boundary(aPaths.front());
 }
 
+/// [x, y, width, height] of the only filled rectangle of the page content.
+std::vector<double> filledRectBoundary(const std::string& rContent)
+{
+    for (const auto& rPath : objectsOfKind(rContent, "PathObject"))
+    {
+        if (attribute(rPath, "Fill") != "true" || attribute(rPath, "Stroke") != "false")
+            continue;
+        if (countCommands(rPath, 'M') != 1)
+            continue;
+        return boundary(rPath);
+    }
+    return {};
+}
+
+/** Ascent, descent and advance width of a run recorded in twips, in
+    millimetres.  The mapper measures the same values from a 1/100 mm device
+    (see MetaFileMapper::Impl::addTextObject()). */
+struct MappedTextMetrics
+{
+    double ascent = 0.0;
+    double descent = 0.0;
+    double width = 0.0;
+};
+
+MappedTextMetrics mappedTextMetrics(const vcl::Font& rFont, const OUString& rText)
+{
+    constexpr double nMMPerLogical = 0.01;
+    ScopedVclPtrInstance<VirtualDevice> aDevice;
+    aDevice->SetMapMode(MapMode(MapUnit::Map100thMM));
+    vcl::Font aMMFont(rFont);
+    aMMFont.SetFontSize(OutputDevice::LogicToLogic(rFont.GetFontSize(), MapMode(MapUnit::MapTwip),
+                                                   MapMode(MapUnit::Map100thMM)));
+    aDevice->SetFont(aMMFont);
+    const FontMetric aMetric = aDevice->GetFontMetric();
+    return { std::abs(aMetric.GetAscent()) * nMMPerLogical,
+             std::abs(aMetric.GetDescent()) * nMMPerLogical,
+             aDevice->GetTextWidth(rText) * nMMPerLogical };
+}
+
+/// Fonts whose fill colour is the character background of the run, the way
+/// EditEngine records it for Calc and Impress.
+vcl::Font backgroundFont(const ::Color& rColor)
+{
+    vcl::Font aFont(decorationFont());
+    aFont.SetFillColor(rColor);
+    aFont.SetTransparent(false);
+    return aFont;
+}
+
 class DecorationTest : public test::BootstrapFixture
 {
 public:
@@ -236,6 +286,11 @@ public:
     void testShadow();
     void testRelief();
     void testTextBackground();
+    void testFontFillColorBackground();
+    void testTextBackgroundReset();
+    void testModuleBackgroundIsNotDuplicated();
+    void testTextBackgroundEmphasisArea();
+    void testRotatedTextBackground();
     void testRotatedDecoration();
     void testRotatedTextPlacement();
     void testOutlineTextLines();
@@ -262,6 +317,11 @@ public:
     CPPUNIT_TEST(testShadow);
     CPPUNIT_TEST(testRelief);
     CPPUNIT_TEST(testTextBackground);
+    CPPUNIT_TEST(testFontFillColorBackground);
+    CPPUNIT_TEST(testTextBackgroundReset);
+    CPPUNIT_TEST(testModuleBackgroundIsNotDuplicated);
+    CPPUNIT_TEST(testTextBackgroundEmphasisArea);
+    CPPUNIT_TEST(testRotatedTextBackground);
     CPPUNIT_TEST(testRotatedDecoration);
     CPPUNIT_TEST(testRotatedTextPlacement);
     CPPUNIT_TEST(testOutlineTextLines);
@@ -674,6 +734,139 @@ void DecorationTest::testTextBackground()
     // The box starts above the baseline and covers the whole run.
     CPPUNIT_ASSERT_LESS(double(constBaseline) / 1440.0 * 25.4, aBox[1]);
     CPPUNIT_ASSERT_GREATER(15.0, aBox[2]);
+}
+
+void DecorationTest::testFontFillColorBackground()
+{
+    // Calc and Impress record the character background as the fill colour of
+    // the font (EditEngine keeps EE_CHAR_BKGCOLOR in vcl::Font::GetFillColor()),
+    // so the metafile has no TEXTFILLCOLOR action at all.  VCL fills the box in
+    // ImplDrawTextBackground() without recording it, so the mapper has to
+    // create the background from the FONT action alone.
+    const vcl::Font aFont = backgroundFont(aRed);
+    const OUString aText(u"Background"_ustr);
+    const std::string aContent = exportPage(textPage(aFont, aText, {}));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    CPPUNIT_ASSERT_EQUAL(size_t(1), objectsOfKind(aContent, "TextObject").size());
+    const std::vector<std::string> aPaths = objectsOfKind(aContent, "PathObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aPaths.size());
+    CPPUNIT_ASSERT_EQUAL(std::string("true"), attribute(aPaths.front(), "Fill"));
+    CPPUNIT_ASSERT_EQUAL(std::string("false"), attribute(aPaths.front(), "Stroke"));
+    const std::vector<double> aFill = colorAttribute(aPaths.front(), "FillColor");
+    CPPUNIT_ASSERT_EQUAL(size_t(3), aFill.size());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(255.0, aFill[0], 0.5);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aFill[1], 0.5);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aFill[2], 0.5);
+
+    // VCL fills from the ascent down to the descent, starting at the baseline
+    // of the run and spanning its whole advance width.
+    const MappedTextMetrics aMetrics = mappedTextMetrics(aFont, aText);
+    const double nBaseline = double(constBaseline) / 1440.0 * 25.4;
+    const std::vector<double> aBox = boundary(aPaths.front());
+    CPPUNIT_ASSERT_EQUAL(size_t(4), aBox.size());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(nBaseline, aBox[0], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(nBaseline - aMetrics.ascent, aBox[1], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(aMetrics.width, aBox[2], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(aMetrics.ascent + aMetrics.descent, aBox[3], 0.01);
+
+    // One rectangle, and it is painted before the text.
+    CPPUNIT_ASSERT_EQUAL(size_t(1), countCommands(aPaths.front(), 'M'));
+    CPPUNIT_ASSERT_LESS(aContent.find("<ofd:TextObject"), aContent.find("<ofd:PathObject"));
+}
+
+void DecorationTest::testTextBackgroundReset()
+{
+    // OutputDevice::SetTextFillColor() without an argument records a
+    // TEXTFILLCOLOR action that only clears the background again.
+    const std::string aContent = exportPage(textPage(
+        decorationFont(), u"Reset"_ustr, {}, [](VirtualDevice& rDevice) {
+            rDevice.SetTextFillColor(aGreen);
+            rDevice.SetTextFillColor();
+        }));
+    CPPUNIT_ASSERT(!aContent.empty());
+    CPPUNIT_ASSERT_EQUAL(size_t(1), objectsOfKind(aContent, "TextObject").size());
+    CPPUNIT_ASSERT(objectsOfKind(aContent, "PathObject").empty());
+}
+
+void DecorationTest::testModuleBackgroundIsNotDuplicated()
+{
+    // Writer draws the character highlight and the character shading itself
+    // (SwTextPaintInfo::DrawBackBrush()) and records the font with a
+    // transparent fill colour; the mapper has to keep the rectangle of the
+    // module and must not add a second background from the font state.
+    const tools::Rectangle aRect(Point(constBaseline, constBaseline - 50), Size(2000, 400));
+    const std::string aContent
+        = exportPage(textPage(decorationFont(), u"Highlighted"_ustr, {},
+                              [&aRect](VirtualDevice& rDevice) {
+                                  rDevice.SetFillColor(COL_YELLOW);
+                                  rDevice.SetLineColor();
+                                  rDevice.DrawRect(aRect);
+                              }));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<std::string> aPaths = objectsOfKind(aContent, "PathObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aPaths.size());
+    const std::vector<double> aFill = colorAttribute(aPaths.front(), "FillColor");
+    CPPUNIT_ASSERT_EQUAL(size_t(3), aFill.size());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(255.0, aFill[0], 0.5);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(255.0, aFill[1], 0.5);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aFill[2], 0.5);
+
+    // The open geometry is the rectangle the module recorded, not the
+    // ascent to descent box of the mapper.
+    constexpr double nFromTwip = 25.4 / 1440.0;
+    const std::vector<double> aBox = boundary(aPaths.front());
+    CPPUNIT_ASSERT_EQUAL(size_t(4), aBox.size());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(constBaseline * nFromTwip, aBox[0], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL((constBaseline - 50) * nFromTwip, aBox[1], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(2000 * nFromTwip, aBox[2], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(400 * nFromTwip, aBox[3], 0.01);
+}
+
+void DecorationTest::testTextBackgroundEmphasisArea()
+{
+    // VCL grows the background by the emphasis area: the box starts at
+    // ascent + mnEmphasisAscent and its height is line height +
+    // mnEmphasisAscent + mnEmphasisDescent, where the reserve is 25 % of the
+    // line height (OutputDevice::ImplNewFont()).
+    const vcl::Font aPlain = backgroundFont(aGreen);
+    vcl::Font aMarked(aPlain);
+    aMarked.SetEmphasisMark(FontEmphasisMark::Dot);
+
+    auto backgroundHeight = [](const vcl::Font& rFont) {
+        const std::string aContent = exportPage(textPage(rFont, u"Marked"_ustr, {}));
+        const std::vector<double> aBox = filledRectBoundary(aContent);
+        return aBox.size() == 4 ? aBox[3] : 0.0;
+    };
+
+    const double nPlain = backgroundHeight(aPlain);
+    const double nMarked = backgroundHeight(aMarked);
+    CPPUNIT_ASSERT_GREATER(1.0, nPlain);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(nPlain * 1.25, nMarked, 0.02 * nPlain);
+}
+
+void DecorationTest::testRotatedTextBackground()
+{
+    // The background is rotated with the run, so its box has the ascent to
+    // descent extent across the advance direction.
+    vcl::Font aFont = backgroundFont(aBlue);
+    aFont.SetOrientation(900_deg10);
+    const OUString aText(u"Rotated"_ustr);
+    const std::string aContent = exportPage(textPage(aFont, aText, {}));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<std::string> aPaths = objectsOfKind(aContent, "PathObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aPaths.size());
+    CPPUNIT_ASSERT_EQUAL(std::string("true"), attribute(aPaths.front(), "Fill"));
+
+    const MappedTextMetrics aMetrics = mappedTextMetrics(aFont, aText);
+    const std::vector<double> aBox = boundary(aPaths.front());
+    CPPUNIT_ASSERT_EQUAL(size_t(4), aBox.size());
+    // Rotated by 90 degrees the box is as high as the advance and as wide as
+    // the ascent to descent extent.
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(aMetrics.ascent + aMetrics.descent, aBox[2], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(aMetrics.width, aBox[3], 0.01);
 }
 
 void DecorationTest::testRotatedDecoration()

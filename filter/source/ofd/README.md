@@ -124,7 +124,7 @@ Calc 的原生打印语义因此原样保留（与 PDF 导出走同一条路径�
 | 着重号（`Font::GetEmphasisMark`） | `PathObject` | 每个非空白字符一个圆点/圆环/重音符号，按 `style` 与 `PosAbove`/`PosBelow` 定位；文字仍是可选中的 `TextObject` |
 | 阴影 / 浮雕（`Font::IsShadow`、`GetRelief`） | 偏移的字形轮廓 `PathObject` | 用 `GetTextOutlines()` 画偏移副本并填充，正文仍是可选中的 `TextObject`，不重复选中的文字 |
 | `TEXTLINE`（`OutputDevice::DrawTextLine()`） | `PathObject` | 动作自带位置和宽度，装饰几何与字体属性走同一条路径 |
-| `TEXTFILLCOLOR`（文字背景） | `PathObject`（填充） | `MetaTextFillColorAction` 为设置态时在文字之前画升部到降部的背景矩形；未设置或 `SetTextFillColor()` 无参数时不画（Writer 的高亮另有 `DrawRect`，不会重复） |
+| `TEXTFILLCOLOR`（文字背景） | `PathObject`（填充） | 文字背景有两个来源，VCL 只用其中一个：`MetaTextFillColorAction` 的设置态（`SetTextFillColor()` 带参）和 `FONT` 动作里的字体填充色（`Font::IsTransparent()` 为假时的 `GetFillColor()`，Calc/Impress 的字符背景就走这条）。两者都在文字之前画升部到降部的背景矩形，每个 run 只画一次；未设置或 `SetTextFillColor()` 无参数时不画。Writer 的字符高亮/底纹由 `SwTextPaintInfo::DrawBackBrush()` 自己 `DrawRect`、字体填充色保持透明，因此不会重复 |
 | `POLYLINE` / `POLYGON` / `POLYPOLYGON` / `RECT` / `ROUNDRECT` / `ELLIPSE` / `LINE` | `PathObject` | 贝塞尔段写 `B`，闭合写 `C`；线宽 0 视为 hairline |
 | `BMPSCALE` / `BMPEXSCALE` / `BMPSCALEPART` / `BMPEXSCALEPART` / `BMP` / `BMPEX` | `ImageObject` | 图片按 PNG 写入资源；`CTM` 为单位方块到目标框的缩放；交集裁剪先按裁剪区裁切位图再定位。VCL 用负的目标宽高表示镜像（`AdjustTwoRect`），映射时按同一翻转换算裁剪区并把位图翻转，OFD 侧不使用负 `CTM` |
 | `WALLPAPER`（纯色） | `PathObject` | 页面底色 |
@@ -236,7 +236,7 @@ Doc_0/Res/image_N.png
   - 空心字（`IsOutline`）的 run 以前只有字形轮廓；VCL 在 `ImplDrawTextDirect()` 里对空心字同样调用 `ImplDrawTextLines()` 与 `ImplDrawEmphasisMarks()`，所以现在轮廓路径之外也会输出装饰线与着重号，阴影/浮雕的偏移副本则再画一次轮廓（不是填充）。
   - 旋转的 run（Writer 的 `style:text-rotation-angle`、Draw/Impress 的旋转文字）用 `Boundary` + `CTM` 定位：本地盒先按旋转后的包围盒平移，平移量再从页面坐标反旋回本地坐标，因此本地几何仍在 `[0,width]×[0,height]` 内，装饰（页面坐标）与文字（CTM 坐标）落在同一个区域（`DecorationTest::testRotatedTextPlacement`）。
   - 竖排日文（`Font::IsVertical()` + 日文）的下划线按 VCL 的 `Font::IsUnderlineAbove()` 用“上方”度量画在基线以上；其他竖排 run 仍按横向 advance 映射（见 C10），装饰沿用同一模型，CJK 竖排的“上划线在右侧”语义没有单独实现。
-  - 文字背景（`TEXTFILLCOLOR`）只在显式设置了文字填充色时生成；Writer 的字符高亮/底纹走 `DrawRect`，不会重复。
+  - 文字背景（`TEXTFILLCOLOR`）只在显式设置了文字填充色时生成：`SetTextFillColor()` 的颜色动作，或记录字体自带的填充色（Calc/Impress 的字符背景是 EditEngine 的 `EE_CHAR_BKGCOLOR`，落在 `vcl::Font::GetFillColor()` 上，VCL 的 `ImplDrawTextBackground()` 只画不录，所以由 `FONT` 状态补出）。Writer 的字符高亮/底纹走自己的 `DrawRect`，不会重复。
 - 虚线由 VCL 记录为逐段折线，导出后是多个描边段而非 `DashPattern`。
 - 填充规则按非零环绕输出（OFD 默认），显式的 even-odd 空心形状可能表现为实心。
 - 链接、批注、表单域、动画不导出（仅静态页面内容）。
