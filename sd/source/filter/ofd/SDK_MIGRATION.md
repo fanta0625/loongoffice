@@ -12,24 +12,28 @@
 同一处新增 `int32_t char_direction_degrees`（同样追加在结构体末尾）：OFD 的
 `CharDirection`，阅读器把每个字绕自己的原点再转这个角度，行文方向不变。可编辑导入把它
 加到字形角度上（`rotation_degrees + char_direction_degrees`），带该属性的文本对象不参与
-相邻行文合并。开发阶段 ABI 仍为 1：`ofd_abi_version()` 与 `sd/inc/ofdsdk.hxx` 的
-`ABI_VERSION` 都不变，SDK 与 LoongOffice 必须用同一次构建。
+相邻行文合并。`ReadDirection` 180/270 的行文方向按渲染器推进的方向取反，所以按
+`text_direction_degrees` 排布的消费方拿到的是阅读顺序。
 
-开发阶段 ABI 仍为 1，字段直接加在结构体末尾；`ofd_abi_version()` 与
-`sd/inc/ofdsdk.hxx` 的 `ABI_VERSION` 都不变。SDK 与 LoongOffice 必须使用同一次构建，
-`external/ofd-sdk/include/ofd.h` 已同步；`debian/prebuilt` 里的 ABI 1 包需要重新
-构建后才能带上该字段（在此之前编辑模式的这类文字会退化为“整段一次旋转”）。
+`bounds.x`/`baseline_mm` 是**第一个字自己的原点**，也就是逐字排布时第一笔的笔位：阅读器
+把每个字画在原点“之前”（沿行文轴回退一个字宽），所以按 `Boundary` 前缘再往前一个字摆放
+会让整行差一个字（`10页.ofd` 第 7 页的文字会压不上虚线下划线，拼音指南的小字也会错位）。
+`f2cfd381` 起 visitor 上报该原点，不再上报前缘。
+
+开发阶段 ABI 仍为 1：字段直接加在结构体末尾，`ofd_abi_version()` 与 `sd/inc/ofdsdk.hxx`
+的 `ABI_VERSION` 都不变，但 SDK 与 LoongOffice 必须用同一次构建。
 
 ## 资产与版本
 
 - 目标包：`debian/prebuilt/ofd-engine_0.1.0_loong64.deb`
-- SHA-256：`d81008f934b3639511f56e66402f40475a25bf05f65593d484b1c3ac70a9b659`
+- SHA-256：`62b90cb820fe10e427a0ad6e35e9e590cc5a71ba69c92f77ceab6ad4cba347f7`
 - 包内 `usr/include/ofd.h` 与 `external/ofd-sdk/include/ofd.h` 逐字节一致。
 - `libofd.so.0` 导出本轮需要的 41 个 `ofd_*` 符号，包括
   `ofd_visit_page_objects_v10`、`ofd_visit_navigation`、`ofd_write_pdf_page`。
 - `ofd_abi_version()` 返回 `1`。阅读和编辑都通过 `sd/inc/ofdsdk.hxx` 检查该值。
 
-当前 SDK 由 `ofd-engine` 的 `main` CI（运行 `48180484790`）构建，源码提交为 `319f90a049dfc48a79a3f67df5fe2f0cf846578e`，对应标签 `v0.1.0`。
+当前 SDK 由 `ofd-engine` 的 `loong64-sdk` 工作流（运行 `48439588196`）构建，源码提交为
+`f2cfd3814b3047dd9cceaf400f773da260d83ef2`，对应标签 `v0.1.0`。
 
 ## 共用适配层
 
