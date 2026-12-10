@@ -112,10 +112,11 @@ public:
     std::vector<Size> PageSizes;
 
     // Optional supersampling of the bitmap tiles. The engine rasterizes at
-    // `factor` times the device resolution and the result is box-filtered back
-    // down, which keeps hairline strokes and the smallest glyphs smooth: the
-    // engine's one-pixel minimum line width ends up as a fraction of a device
-    // pixel instead of a full one. Values above 4 are pointless, 1 disables it.
+    // `factor` times the device resolution and the result is filtered back down
+    // with a box filter that preserves the contrast of thin dark features, which
+    // keeps hairline strokes and the smallest glyphs visible: the engine's
+    // one-pixel minimum line width ends up as a fraction of a device pixel
+    // instead of a full one. Values above 4 are pointless, 1 disables it.
     static int supersampleFactor()
     {
         static const int factor = [] {
@@ -382,7 +383,14 @@ private:
     }
 
     // Box filter over `factor` x `factor` blocks. The engine paints an opaque
-    // background, so a plain channel average is exact here.
+    // background, so a plain channel average is exact for photographs. It also
+    // washes out a one-device-pixel stroke that was rendered at `factor` times
+    // the device resolution: a black line covering one of four samples becomes
+    // 25% grey. The reader therefore keeps the contrast of a thin dark feature
+    // on a light background by pushing the average towards the darkest sample.
+    // The correction is limited by the feature's coverage, and mostly dark
+    // blocks keep the plain average, so solid areas and thick stroke interiors
+    // are not changed.
     static std::vector<uint32_t> downsample(const std::vector<uint32_t>& source, int width,
                                             int height, int factor)
     {
@@ -397,20 +405,63 @@ private:
             for (int x = 0; x < width; ++x)
             {
                 uint32_t r = 0, g = 0, b = 0;
+                uint32_t dark = 0;
+                uint32_t maxLum = 0;
+                uint32_t darkestLum = 255;
+                uint32_t darkest = 0;
                 for (int dy = 0; dy < factor; ++dy)
                 {
                     const uint32_t* row
                         = &source[size_t(y * factor + dy) * sourceWidth + size_t(x * factor)];
                     for (int dx = 0; dx < factor; ++dx)
                     {
-                        r += (row[dx] >> 16) & 0xff;
-                        g += (row[dx] >> 8) & 0xff;
-                        b += row[dx] & 0xff;
+                        const uint32_t rgb = row[dx];
+                        const uint32_t cr = (rgb >> 16) & 0xff;
+                        const uint32_t cg = (rgb >> 8) & 0xff;
+                        const uint32_t cb = rgb & 0xff;
+                        r += cr;
+                        g += cg;
+                        b += cb;
+                        const uint32_t lum = (cr * 299 + cg * 587 + cb * 114) / 1000;
+                        if (lum < 128)
+                            ++dark;
+                        if (lum < darkestLum)
+                        {
+                            darkestLum = lum;
+                            darkest = rgb;
+                        }
+                        if (lum > maxLum)
+                            maxLum = lum;
                     }
                 }
+                // A thin dark feature on a light background is the common case
+                // of a stroke or glyph edge. Keep up to three quarters of its
+                // distance to the average; blocks that are mostly dark are left
+                // to the box filter, so solid areas and thick stroke interiors
+                // are not changed. A half-covered block still gets a small push
+                // because that is exactly how a one-pixel stroke looks after a
+                // 2x supersample. Light text on a dark background is left alone:
+                // a mostly covered block is also how a thick dark stroke looks.
+                const bool darkFeature = dark * 2 <= samples;
+                const uint32_t strength = darkFeature
+                    ? std::min(std::max(samples - 2 * dark, samples / 3), samples * 3 / 4)
+                    : 0;
+                const bool keepContrast = strength && maxLum - darkestLum >= 64
+                    && maxLum >= 180;
+                const uint32_t target = darkest;
+                const auto average = [&](uint32_t sum, uint32_t channel) {
+                    const uint32_t value = (sum + half) / samples;
+                    if (!keepContrast)
+                        return value;
+                    const int32_t delta = int32_t(value) - int32_t(channel);
+                    const int32_t corrected
+                        = int32_t(value) - delta * int32_t(strength) / int32_t(samples);
+                    return uint32_t(std::clamp(corrected, int32_t(0), int32_t(255)));
+                };
                 result[size_t(y) * width + x]
-                    = 0xff000000u | (((r + half) / samples) << 16) | (((g + half) / samples) << 8)
-                      | ((b + half) / samples);
+                    = 0xff000000u | (average(r, (target >> 16) & 0xff) << 16)
+                      | (average(g, (target >> 8) & 0xff) << 8)
+                      | average(b, target & 0xff);
             }
         return result;
     }
