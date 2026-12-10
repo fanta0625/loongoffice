@@ -74,6 +74,38 @@ double toMM(tools::Long nValue, const MapMode& rMapMode, bool bVertical)
     return (bVertical ? aSize.Height() : aSize.Width()) * constMMPerLogical;
 }
 
+/** Converts a possibly fractional logical length to millimetres. */
+double toMMLength(double nValue, const MapMode& rMapMode, bool bVertical)
+{
+    return toMM(basegfx::fround<tools::Long>(nValue), rMapMode, bVertical);
+}
+
+/** OFD dash pattern of a VCL line.  The lengths stored in LineInfo are
+    logical coordinates along the path; convert them with the map mode of the
+    action so the pattern keeps the proportions VCL recorded. */
+std::vector<double> lineDashPattern(const LineInfo& rLineInfo, const MapMode& rMapMode)
+{
+    if (rLineInfo.GetStyle() != LineStyle::Dash)
+        return {};
+
+    const std::vector<double> aSource = rLineInfo.GetDotDashArray();
+    std::vector<double> aDashes;
+    aDashes.reserve(aSource.size());
+    double nTotal = 0.0;
+    for (const double nValue : aSource)
+    {
+        const double nMM = std::max(0.0, toMMLength(nValue, rMapMode, false));
+        aDashes.push_back(nMM);
+        nTotal += nMM;
+    }
+
+    // A pattern whose entries are all zero would have no visible gap and OFD
+    // would draw it as a solid line; leave the line solid in that case.
+    if (!(nTotal > 0.0))
+        return {};
+    return aDashes;
+}
+
 /** Font with its height expressed in 1/100 mm.
 
     VCL interprets a font height as a logical coordinate of the output device
@@ -2026,8 +2058,11 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
             const auto& rPolyLine = static_cast<const MetaPolyLineAction&>(rAction);
             basegfx::B2DPolyPolygon aGeometry;
             aGeometry.append(toMM(rPolyLine.GetPolygon(), rState.mapMode));
-            addPath(aGeometry, rState, false, true,
-                    toMM(rPolyLine.GetLineInfo().GetWidth(), rState.mapMode, true));
+            const LineInfo& rLineInfo = rPolyLine.GetLineInfo();
+            const bool bStroke = rLineInfo.GetStyle() != LineStyle::NONE;
+            addPath(aGeometry, rState, false, bStroke,
+                    toMMLength(rLineInfo.GetWidth(), rState.mapMode, true),
+                    lineDashPattern(rLineInfo, rState.mapMode));
             return;
         }
         case MetaActionType::POLYGON:
@@ -2103,9 +2138,11 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
             aPolygon.append(toMM(rLine.GetEndPoint(), rState.mapMode));
             basegfx::B2DPolyPolygon aGeometry;
             aGeometry.append(aPolygon);
-            addPath(aGeometry, rState, false, true,
-                    toMM(std::max<tools::Long>(1, rLine.GetLineInfo().GetWidth()), rState.mapMode,
-                         true));
+            const LineInfo& rLineInfo = rLine.GetLineInfo();
+            const bool bStroke = rLineInfo.GetStyle() != LineStyle::NONE;
+            addPath(aGeometry, rState, false, bStroke,
+                    toMMLength(std::max<double>(1.0, rLineInfo.GetWidth()), rState.mapMode, true),
+                    lineDashPattern(rLineInfo, rState.mapMode));
             return;
         }
         case MetaActionType::TEXT:
