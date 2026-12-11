@@ -25,6 +25,8 @@
 
 #include <vcl/pdfwriter.hxx>
 #include <vcl/extoutdevdata.hxx>
+#include <vcl/mapmod.hxx>
+#include <tools/gen.hxx>
 #include <vector>
 #include <map>
 #include <memory>
@@ -62,6 +64,54 @@ struct PDFExtOutDevBookmarkEntry
         ,nDestId( -1 )
     {
     }
+};
+
+/// One link area of the recording, see PDFExtOutDevData::GetCollectedNavigation().
+struct CollectedLink
+{
+    /// Area of the link, in the MapMode that was current when it was created.
+    tools::Rectangle rect;
+    MapMode mapMode;
+    /// Page the area is on, as it was passed to CreateLink().
+    sal_Int32 page = -1;
+    /// Target of an external link; empty for a link into the document itself.
+    OUString url;
+    /// Id of the destination of a link into the document, or -1.
+    sal_Int32 destId = -1;
+};
+
+/// One destination of the recording, see PDFExtOutDevData::GetCollectedNavigation().
+struct CollectedDest
+{
+    sal_Int32 id = -1;
+    /// Page the destination is on, as it was passed to CreateDest().
+    sal_Int32 page = -1;
+    tools::Rectangle rect;
+    MapMode mapMode;
+};
+
+/// One outline item of the recording, see PDFExtOutDevData::GetCollectedNavigation().
+struct CollectedOutlineItem
+{
+    sal_Int32 id = -1;
+    /// Id of the parent item, or -1 for a top level item.
+    sal_Int32 parent = -1;
+    OUString title;
+    /// Id of the destination the item jumps to, or -1 for an item without one.
+    sal_Int32 destId = -1;
+};
+
+/** The navigation data of the recording, in the order it was created.
+
+    The PDF export plays this data into a PDFWriter; a consumer that does not
+    write a PDF (the OFD export) reads it instead.  Recording ids are the values
+    the Create*() methods returned, so a link refers to its destination by id and
+    an outline item to its parent by id. */
+struct CollectedNavigation
+{
+    std::vector<CollectedLink> links;
+    std::vector<CollectedDest> dests;
+    std::vector<CollectedOutlineItem> outlines;
 };
 
 /*
@@ -158,6 +208,20 @@ public:
 
     std::vector< PDFExtOutDevBookmarkEntry >& GetBookmarks() { return maBookmarks;}
     const std::vector<OUString>& GetChapterNames() const { return maChapterNames; }
+
+    /** Read only view of the links, destinations and outline items of the
+        recording.
+
+        The links carry the URL or the destination that was set on them later
+        on.  A link that the EditEngine created while it painted a URL field is
+        completed from the pending bookmarks, which hold its URL until the module
+        that owns the EditEngine resolves it.  The geometry of a link is a rectangle in the
+        MapMode that was current when the link was recorded, so a consumer that
+        works in another unit converts it with that MapMode.
+
+        The data is not changed by this call, so the recording and its playback
+        into a PDFWriter stay untouched. */
+    CollectedNavigation GetCollectedNavigation() const;
 
     SwEnhancedPDFState * GetSwPDFState() { return m_pSwPDFState; }
     void SetSwPDFState(SwEnhancedPDFState *const pSwPDFState) { m_pSwPDFState = pSwPDFState; }

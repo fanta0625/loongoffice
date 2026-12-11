@@ -328,6 +328,131 @@ void GlobalSyncData::PlayGlobalActions( pdf::PDFWriter& rWriter )
     }
 }
 
+namespace {
+/** Whether an action took one of the ids Create*() hands out.
+
+    Every such action increments GlobalSyncData::mCurId, so a pass over the
+    actions that counts the same set recovers the ids the recording returned.
+ */
+bool lcl_takesRecordedId( GlobalActionData const& rAction )
+{
+    return std::holds_alternative<vcl::CreateNamedDest>(rAction)
+        || std::holds_alternative<vcl::CreateDest>(rAction)
+        || std::holds_alternative<vcl::CreateLink>(rAction)
+        || std::holds_alternative<vcl::CreateScreen>(rAction)
+        || std::holds_alternative<vcl::RegisterDest>(rAction)
+        || std::holds_alternative<vcl::CreateOutlineItem>(rAction)
+        || std::holds_alternative<vcl::CreateNote>(rAction)
+        || std::holds_alternative<vcl::CreateControlLink>(rAction);
+}
+}
+
+CollectedNavigation PDFExtOutDevData::GetCollectedNavigation() const
+{
+    CollectedNavigation aNavigation;
+    if (!mpGlobalSyncData)
+        return aNavigation;
+
+    // The ids of the recorded actions are a single sequence over every action
+    // that takes one (links, destinations, outline items, and with them notes,
+    // screen annotations and form controls).  The id of an entry therefore comes
+    // from its position among those actions, and the SetLinkURL()/SetLinkDest()
+    // actions that follow can be matched to the link they complete.
+    std::map<sal_Int32, size_t> aLinkById;
+    sal_Int32 nId = 0;
+    for (auto const& rAction : mpGlobalSyncData->mActions)
+    {
+        if (auto const* pCreate = std::get_if<vcl::CreateLink>(&rAction))
+        {
+            CollectedLink aLink;
+            aLink.rect = pCreate->maParaRect;
+            aLink.mapMode = pCreate->maParaMapMode;
+            aLink.page = pCreate->mnPage;
+            aLinkById.emplace(nId, aNavigation.links.size());
+            aNavigation.links.push_back(std::move(aLink));
+        }
+        else if (std::holds_alternative<vcl::CreateDest>(rAction)
+                 || std::holds_alternative<vcl::CreateNamedDest>(rAction))
+        {
+            CollectedDest aDest;
+            aDest.id = nId;
+            if (auto const* pCreate = std::get_if<vcl::CreateDest>(&rAction))
+            {
+                aDest.page = pCreate->mnPage;
+                aDest.rect = pCreate->maParaRect;
+                aDest.mapMode = pCreate->maParaMapMode;
+            }
+            else
+            {
+                auto const& rNamed = std::get<vcl::CreateNamedDest>(rAction);
+                aDest.page = rNamed.mnPage;
+                aDest.rect = rNamed.maParaRect;
+                aDest.mapMode = rNamed.maParaMapMode;
+            }
+            aNavigation.dests.push_back(std::move(aDest));
+        }
+        else if (auto const* pRegister = std::get_if<vcl::RegisterDest>(&rAction))
+        {
+            // A destination whose geometry is described later on: a context
+            // that refers to a destination before it knows where it is, so
+            // DescribeRegisteredDest() filled in the data.
+            CollectedDest aDest;
+            aDest.id = pRegister->mnDestId;
+            auto const it = mpGlobalSyncData->mFutureDestinations.find(aDest.id);
+            if (it != mpGlobalSyncData->mFutureDestinations.end())
+            {
+                aDest.page = it->second.mPageNr;
+                aDest.rect = it->second.mRect;
+                aDest.mapMode = it->second.mMapMode;
+            }
+            aNavigation.dests.push_back(std::move(aDest));
+        }
+        else if (auto const* pCreate = std::get_if<vcl::CreateOutlineItem>(&rAction))
+        {
+            CollectedOutlineItem aItem;
+            aItem.id = nId;
+            aItem.parent = pCreate->mnParent;
+            aItem.title = pCreate->maText;
+            aItem.destId = pCreate->mnDestID;
+            aNavigation.outlines.push_back(std::move(aItem));
+        }
+        else if (auto const* pSetURL = std::get_if<vcl::SetLinkURL>(&rAction))
+        {
+            auto const it = aLinkById.find(pSetURL->mnLinkId);
+            if (it != aLinkById.end())
+                aNavigation.links[it->second].url = pSetURL->maLinkURL;
+        }
+        else if (auto const* pSetDest = std::get_if<vcl::SetLinkDest>(&rAction))
+        {
+            auto const it = aLinkById.find(pSetDest->mnLinkId);
+            if (it != aLinkById.end())
+                aNavigation.links[it->second].destId = pSetDest->mnDestId;
+        }
+        if (lcl_takesRecordedId(rAction))
+            ++nId;
+    }
+
+    // A link of an EditEngine text field is created while the text is painted;
+    // its target waits in the bookmark list until the application resolves it
+    // (the PDF export does that on the last page).  A module that does not own
+    // an EditEngine leaves the target there, and it is the URL of the link then.
+    // An internal bookmark ("#name") has no page outside of that resolution, so
+    // the link keeps no target and a consumer drops it instead of inventing one.
+    for (auto const& rBookmark : maBookmarks)
+    {
+        auto const it = aLinkById.find(rBookmark.nLinkId);
+        if (it == aLinkById.end())
+            continue;
+        CollectedLink& rLink = aNavigation.links[it->second];
+        if (!rLink.url.isEmpty() || rLink.destId >= 0)
+            continue;
+        if (rBookmark.nLinkId >= 0 && !rBookmark.aBookmark.startsWith("#"))
+            rLink.url = rBookmark.aBookmark;
+    }
+
+    return aNavigation;
+}
+
 struct PageSyncData
 {
     std::deque< PDFExtOutDevDataSyncPage >          mActions;
