@@ -26,7 +26,7 @@
 ## 资产与版本
 
 - 目标包：`debian/prebuilt/ofd-engine_0.1.0_loong64.deb`
-- SHA-256：`9bdee7327717950131ce892dcc5718ce9c376110d6952891a84d4ab8aa464900`
+- SHA-256：`30ffe0cc6f541ce8245e0a1731d7b4c47890b4da758a640d821bd1ea445ce091`
 - 包内 `usr/include/ofd.h` 与 `external/ofd-sdk/include/ofd.h` 逐字节一致。
 - `libofd.so.0` 导出本轮需要的 41 个 `ofd_*` 符号，包括
   `ofd_visit_page_objects_v10`、`ofd_visit_navigation`、`ofd_write_pdf_page`。
