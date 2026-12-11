@@ -52,6 +52,7 @@
 #include <DrawDocShell.hxx>
 #include <OfdFastDocument.hxx>
 #include <app.hrc>
+#include <com/sun/star/awt/FontSlant.hpp>
 #include <com/sun/star/awt/Point.hpp>
 #include <com/sun/star/awt/Size.hpp>
 #include <com/sun/star/beans/XPropertySet.hpp>
@@ -65,6 +66,7 @@
 #include <com/sun/star/frame/XModel.hpp>
 #include <com/sun/star/lang/XMultiServiceFactory.hpp>
 #include <com/sun/star/presentation/ClickAction.hpp>
+#include <com/sun/star/text/XText.hpp>
 #include <com/sun/star/view/XRenderable.hpp>
 #include <com/sun/star/view/XSelectionSupplier.hpp>
 #include <drawdoc.hxx>
@@ -105,6 +107,21 @@ void assertRect(const tools::Rectangle& rect, tools::Long left, tools::Long top,
 bool isBitmapFill(const SdrObject& object)
 {
     return object.GetMergedItem(XATTR_FILLSTYLE).GetValue() == css::drawing::FillStyle_BITMAP;
+}
+
+// The character weight and posture of a converted OFD text object. The import
+// writes them as character items on the run, so the UNO shape exposes the same
+// values the user sees in the character dialog.
+void assertOfdCharStyle(SdrObject& rObject, float expectedWeight,
+                        awt::FontSlant expectedPosture)
+{
+    uno::Reference<beans::XPropertySet> properties(rObject.getUnoShape(), uno::UNO_QUERY_THROW);
+    float weight = 0;
+    CPPUNIT_ASSERT(properties->getPropertyValue(u"CharWeight"_ustr) >>= weight);
+    CPPUNIT_ASSERT_EQUAL(expectedWeight, weight);
+    awt::FontSlant posture = awt::FontSlant_NONE;
+    CPPUNIT_ASSERT(properties->getPropertyValue(u"CharPosture"_ustr) >>= posture);
+    CPPUNIT_ASSERT_EQUAL(expectedPosture, posture);
 }
 
 // Identifies the Draw content of one OFD page independently of its position in
@@ -1807,11 +1824,30 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testRotatedTextKeepsTheGlyphAngle)
     waitForReady(*controller, view, *page, std::chrono::seconds(120));
 
     std::vector<sal_Int32> angles;
+    bool sawBold = false;
+    bool sawItalic = false;
     for (sal_uInt32 index = 0; index < page->GetObjCount(); ++index)
     {
         auto* text = dynamic_cast<SdrTextObj*>(page->GetObj(index));
         if (!text)
             continue;
+        uno::Reference<text::XText> xText(text->getUnoShape(), uno::UNO_QUERY);
+        const OUString content = xText.is() ? xText->getString() : OUString();
+        // The weight and the oblique matrix of the sample must survive as
+        // character weight and posture; dropping the OFD flags made the bold
+        // run regular and the italic run upright.
+        if (content == u"粗")
+        {
+            assertOfdCharStyle(*text, 150.0f, awt::FontSlant_NONE);
+            sawBold = true;
+            continue;
+        }
+        if (content == u"斜")
+        {
+            assertOfdCharStyle(*text, 100.0f, awt::FontSlant_ITALIC);
+            sawItalic = true;
+            continue;
+        }
         // Only the magnitude is checked: the sign just says which way Draw
         // counts a positive shape rotation, and the stored angle is normalized
         // to [0, 360) so a turn in the other direction shows up as 270 degrees.
@@ -1820,6 +1856,8 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testRotatedTextKeepsTheGlyphAngle)
             angle += 36000;
         angles.push_back(std::min(angle, 36000 - angle));
     }
+    CPPUNIT_ASSERT_MESSAGE("bold OFD text was converted", sawBold);
+    CPPUNIT_ASSERT_MESSAGE("italic OFD text was converted", sawItalic);
     std::sort(angles.begin(), angles.end());
     // "AB" stays upright. The single "，" and "行" of a rotated line, the single
     // "唐" turned by CharDirection="90", and both glyphs of "带圈" are turned 90

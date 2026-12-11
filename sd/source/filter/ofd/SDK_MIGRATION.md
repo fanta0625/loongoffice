@@ -26,14 +26,15 @@
 ## 资产与版本
 
 - 目标包：`debian/prebuilt/ofd-engine_0.1.0_loong64.deb`
-- SHA-256：`62b90cb820fe10e427a0ad6e35e9e590cc5a71ba69c92f77ceab6ad4cba347f7`
+- SHA-256：`9bdee7327717950131ce892dcc5718ce9c376110d6952891a84d4ab8aa464900`
 - 包内 `usr/include/ofd.h` 与 `external/ofd-sdk/include/ofd.h` 逐字节一致。
 - `libofd.so.0` 导出本轮需要的 41 个 `ofd_*` 符号，包括
   `ofd_visit_page_objects_v10`、`ofd_visit_navigation`、`ofd_write_pdf_page`。
 - `ofd_abi_version()` 返回 `1`。阅读和编辑都通过 `sd/inc/ofdsdk.hxx` 检查该值。
 
-当前 SDK 由 `ofd-engine` 的 `loong64-sdk` 工作流（运行 `48439588196`）构建，源码提交为
-`f2cfd3814b3047dd9cceaf400f773da260d83ef2`，对应标签 `v0.1.0`。
+当前 SDK 由 `ofd-engine` 的 `loong64-sdk` 工作流构建，标签 `v0.1.0`；本轮预编译包已包含
+`OFD_DRAW_TEXT` 的 `OFD_DRAW_BOLD`/`OFD_DRAW_ITALIC` 上报、实际字体家族名上报和旧
+Symbol PUA 到 Unicode 的转换修复。
 
 ## 共用适配层
 
@@ -57,7 +58,7 @@
 | 裁剪 | `rectangular_clip`/`clips` | 同左 | 路径按 `ofdApplyClip()` 展开填充与描边；图片走 `ofdImageClip()` |
 | 图片裁剪 | `PICTURE_CLIP` + `PICTURE_FILL` | 完整 PNG + `clips` | 无变换图片：矩形裁剪转 `SdrGrafCropItem`，非矩形裁剪转位图填充路径 |
 | 图片缩放/矩阵 | `transformed_image`/`image_matrix` | 同左 | 见“带 CTM 的图片”一节 |
-| 文字 | `OFD_DRAW_TEXT` + `source_text`，粗体/斜体 flags | `OFD_DRAW_TEXT`，`source_text` 同步文字，flags 只有 `OFD_DRAW_FILL` | 文字分组/字距逻辑保留；粗体/斜体降级为常规字重 |
+| 文字 | `OFD_DRAW_TEXT` + `source_text`，粗体/斜体 flags | `OFD_DRAW_TEXT`，`source_text` 同步文字，flags 为 `OFD_DRAW_FILL` 加 `OFD_DRAW_BOLD`/`OFD_DRAW_ITALIC`；`font_utf8` 为实际选中的家族名；旧 Symbol PUA 转为 Unicode | 文字分组/字距逻辑保留；字重和姿态写入字符属性，错切斜体用合成斜体近似；别名/回退字体与阅读器一致；公式符号不再 tofu |
 | 字体 | `OFD_DRAW_FONT` 携带字体字节 | 不发送 | 嵌入字体不激活，使用系统字体；需 SDK 增加字体访问 |
 | 对象/链接关联 | `BEGIN_OBJECT`/`END_OBJECT` + 链接 flags | 不发送 | 链接按页面区域建立透明热点；批注只保留元数据 |
 | 链接动作 | `action_*` 字段 | 不发送 | 附件/声音/影片动作丢失；需 SDK 扩展链接字段 |
@@ -66,8 +67,8 @@
 | 批注 | `bytes` 为批注文字 | 只发送类型/子类型/作者/时间/几何 | 批注文字为空；外观对象仍作为页面内容导入 |
 | 混合模式 | `blend_source`/`blend_bytes` | 只发送 `blend_mode` | 保留 `ofd-blend-mode` 属性；无背景源时不再合成组 |
 
-需要 SDK 修复的项：字体资源、文字字重/斜体/skew、链接动作、fit 目标、批注文字、
-目录外部 URI/书签。
+需要 SDK 修复的项：字体资源、错切斜体的精确 skew 角度（当前按合成斜体近似）、链接动作、
+fit 目标、批注文字、目录外部 URI/书签。
 在这些字段加入 ABI 前，不应把这些丢失项当作 LoongOffice 回归。
 
 ## 带 CTM 的图片

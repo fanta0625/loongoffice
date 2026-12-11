@@ -12,12 +12,19 @@ per glyph:
                                             -> one object turned by CharDirection
   15  "带圈" with CTM = rotate(-90) and ReadDirection="90"
                                             -> two objects, both rotated
+  16  "粗" with Weight="700"                 -> one bold text object
+  17  "斜" with a sheared CTM                 -> one italic text object
 
 Single glyph objects are the interesting case: a Draw text object rotates all of
 its characters at once, so a lone glyph is turned by rotating its shape, while a
 run of several glyphs needs one shape per character. Before the fix the angle of
 a single glyph followed the run direction, which is page horizontal for these
 runs, so the glyph stayed upright.
+
+Objects 16 and 17 cover the font flags: Weight reaches the reader as
+OFD_DRAW_BOLD, and a sheared text matrix is the oblique face Foxit writes for
+italic text, reported as OFD_DRAW_ITALIC. The editable import has to turn them
+into the Draw character weight and posture instead of dropping them.
 
 The sample is deterministic: fixed timestamps and sorted entries, so
 regenerating it does not produce binary churn.
@@ -38,7 +45,7 @@ ROTATED = "0 -4 4 0 0 0"
 
 
 def text_object(object_id, boundary, value, ctm=None, read=None, char=None, size="1",
-                x="0", y="0", code=""):
+                x="0", y="0", code="", extra=""):
     attributes = ['ID="%s"' % object_id, 'Boundary="%s"' % boundary, 'Font="23"',
                   'Size="%s"' % size]
     if ctm:
@@ -47,6 +54,8 @@ def text_object(object_id, boundary, value, ctm=None, read=None, char=None, size
         attributes.append('ReadDirection="%s"' % read)
     if char is not None:
         attributes.append('CharDirection="%s"' % char)
+    if extra:
+        attributes.append(extra)
     return ('<ofd:TextObject %s><ofd:FillColor ColorSpace="1" Value="0 0 0"/>'
             '<ofd:TextCode X="%s" Y="%s"%s>%s</ofd:TextCode></ofd:TextObject>'
             % (" ".join(attributes), x, y, code, value))
@@ -73,6 +82,11 @@ objects = "".join((
     # A run of several glyphs keeps one shape per character.
     text_object(15, "10 25 8 4", "带圈", ctm=ROTATED, read="90", x="-1", y="1",
                 code=' DeltaY="1"'),
+    # Font weight and an oblique matrix are the two flags the editable import
+    # used to lose: a bold run came back at regular weight, and a sheared run
+    # came back upright.
+    text_object(16, "10 33 4 4", "粗", ctm="4 0 0 4 0 0", y="1", extra='Weight="700"'),
+    text_object(17, "20 33 4 4", "斜", ctm="4 0 1.4 4 0 0", y="1"),
 ))
 
 manifest = ('<?xml version="1.0" encoding="UTF-8"?>\n'

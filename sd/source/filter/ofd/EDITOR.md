@@ -87,6 +87,16 @@
 
 注意 OFD 的角度按屏幕顺时针计，Draw 的 `NbcRotate` 正角为逆时针，所以传参取负。
 
+文字的 `font_utf8` 是渲染器实际选中的 FreeType 字面家族名，而不是 OFD 请求的
+`FamilyName`。因此 `KaiTi_GB2312`、`FangSong_GB2312` 等旧名会变成 `KaiTi` 或 Fontconfig
+选出的替代家族（如 `Noto Sans CJK SC`），`Calibri`/`Arial` 也会变成 `Carlito`/`Liberation
+Sans`；编辑模式与阅读模式因此使用同一张字面。这是旧私有 visitor 的语义，本轮已恢复。
+
+旧 Symbol 字体（`Symbol`/`SymbolMT` 等）的文字用 Microsoft Symbol PUA（`F020`–`F0FF`）
+编码。visitor 现在按渲染器的 `symbol_unicode()` 映射把文字转成 Unicode（`F03D` → `=`、
+`F062` → `β`、`F0B6` → `∂`、`F0CF` → `∉`），因此公式里的 `= + − ∂ β ∈ ∉ [ ]` 等符号
+在编辑模式不会再变成方框/tofu；这覆盖 `10页.ofd` 第 10 页的“公式”示例。
+
 ## 阅读瓦片与超采样
 
 阅读模式的页面由 `OfdSource` 在后台线程按 512×512 设备像素的瓦片调用 `ofd_render_region()` 生成，瓦片以外的那层整页缩略图（512 px 长边）用于首屏，平板/导出等无视口场景只保留缩略图。
@@ -119,7 +129,7 @@
 - ABI 1 不发送链接的 `action_type`/`action_bytes`/`action_extension`/`action_operator`/`action_volume`/`action_repeat`，也不发送 `destination_type` 的 fit 细节和 `destination_zoom`。附件/声音/影片动作、XYZ/FitR/FitH/FitV 目标位置会丢失，只保留内部页目标或外部 URI。需要 SDK 扩展 `ofd_draw_object` 的链接字段。
 - ABI 1 不发送 `OFD_DRAW_PICTURE_CLIP`/`PICTURE_FILL`，新 visitor 改为完整 PNG + `clips`。无变换图片：矩形裁剪转成图片源裁剪，非矩形裁剪转成位图填充路径。带 CTM 的图片以 `image_matrix` 为准（`bounds` 只是 `Boundary` 盒，不是绘制区域）：可见区在图片坐标里是矩形时保留图片对象并做源图裁切；不是矩形时（如旋转图片 + 三角形裁剪）降级为「精确轮廓 + 烘焙位图」，此时该对象不再是图片对象，像素按源图密度重采样（上限 300 dpi / 4096²），详见 `SDK_MIGRATION.md`。
 - 路径的 `<Clips>` 列表与 `rectangular_clip` 走同一个 `ofdApplyClip()`：填充与描边都展开成裁剪后的面积形状，因此带裁剪的虚线描边失去可编辑的虚线样式，只保留外观。ABI 1 总是把对象边界作为 `rectangular_clip` 上报，所以这个分支实际上一直生效；`clip_count` 现在也单独触发它，避免将来 SDK 只发裁剪列表时静默跳过裁剪，`tryOfdShapedText()` 同样拒绝带裁剪的路径。
-- ABI 1 的 `OFD_DRAW_TEXT` 只设置 `OFD_DRAW_FILL`，不发送字体的粗体/斜体标志或合成斜体 skew；导入文字统一为常规字重。需要 SDK 在文字对象中暴露字重、斜体和 skew。
+- ABI 1 的 `OFD_DRAW_TEXT` 现在上报 `OFD_DRAW_BOLD`/`OFD_DRAW_ITALIC`：字体的 `Bold`/`Weight`、`Italic`，以及用 `Fill`+细描边模拟的粗体和用错切 CTM 模拟的斜体都会带上对应标志。导入把这些标志写入字符字重和姿态；错切斜体没有独立的角度字段，由 VCL 的合成斜体绘制（约 1/3，与该样本 CTM 的 0.342 基本一致）。需要逐字精确斜切角度时仍需 SDK 增加 skew 字段。
 - ABI 1 不发送 `source_text` 的图形文字回退，`tryOfdShapedText()` 只对将来带该字段的路径生效。
 - 阅读模式的原生 GUI 打开在本机 WSL 环境会停在错误对话框（关闭 `OfdFastDocument::Attach` 的基线分支同样卡住），因此点「编辑」、保存确认框、真实 `Ctrl+P` 仍需在可用 GUI 或目标平台上验收。
 
