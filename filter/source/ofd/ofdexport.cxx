@@ -210,7 +210,8 @@ std::vector<sal_Int32> renderersToRender(sal_Int32 nRendererCount,
         return aRenderers;
 
     // A page range whose value is not a text has already been dropped from the
-    // render options by forwardOption() and selects nothing here either.
+    // render options by forwardOption(). An absent or empty range means all
+    // renderers, matching the export default.
     OUString aPageRange;
     for (const auto& rValue : rArguments)
     {
@@ -223,7 +224,10 @@ std::vector<sal_Int32> renderersToRender(sal_Int32 nRendererCount,
         return aRenderers;
 
     aRenderers.clear();
-    const StringRangeEnumerator aRange(aPageRange, 0, nRendererCount - 1);
+    // PageRange uses the user-facing, one-based page numbers. Renderer indexes
+    // are zero-based, so pass the logical offset explicitly to avoid selecting
+    // the page after every requested page.
+    const StringRangeEnumerator aRange(aPageRange, 0, nRendererCount - 1, -1);
     for (auto it = aRange.begin(); it != aRange.end(); ++it)
         aRenderers.push_back(*it);
     return aRenderers;
