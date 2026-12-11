@@ -566,6 +566,12 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     // the PDF export records them only when a caller asks for them.
     pPdfData->SetIsExportNotes(false);
     pPdfData->SetIsExportTransitionEffects(false);
+    // A continuous gradient is one path with an AxialShd/RadialShd fill here, so
+    // the recording has to keep the VCL gradient action.  The PDF writer asks
+    // for the opposite (drawinglayer decomposes the gradient into single colour
+    // polygons for a better shading), which would replace every vector gradient
+    // of a Draw/Impress/Calc page by hundreds of filled paths.
+    pPdfData->SetIsDecomposeGradients(false);
     comphelper::ScopeGuard aExtDataGuard([&] { aDevice->SetExtOutDevData(nullptr); });
 
     std::vector<beans::PropertyValue> aRenderOptionsVector{

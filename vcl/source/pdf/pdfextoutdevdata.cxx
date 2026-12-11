@@ -679,6 +679,7 @@ PDFExtOutDevData::PDFExtOutDevData( const OutputDevice& rOutDev ) :
     mbExportFormFields      ( false ),
     mbExportBookmarks       ( false ),
     mbExportHiddenSlides    ( false ),
+    mbDecomposeGradients    ( true ),
     mbSinglePageSheets      ( false ),
     mbExportNDests          ( false ),
     mnPage                  ( -1 ),
@@ -746,6 +747,10 @@ void PDFExtOutDevData::SetIsExportFormFields( const bool bExportFomtFields )
 void PDFExtOutDevData::SetIsExportBookmarks( const bool bExportBookmarks )
 {
     mbExportBookmarks = bExportBookmarks;
+}
+void PDFExtOutDevData::SetIsDecomposeGradients( const bool bDecomposeGradients )
+{
+    mbDecomposeGradients = bDecomposeGradients;
 }
 void PDFExtOutDevData::SetIsExportHiddenSlides( const bool bExportHiddenSlides )
 {

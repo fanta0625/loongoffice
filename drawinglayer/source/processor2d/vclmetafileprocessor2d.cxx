@@ -2198,7 +2198,11 @@ void VclMetafileProcessor2D::processPolyPolygonGradientPrimitive2D(
     }
 
     // tdf#150551 for PDF export, use the decomposition for better gradient visualization
-    if (!useDecompose && nullptr != mpPDFExtOutDevData)
+    // An export that maps the VCL gradient itself (the OFD export) switches that
+    // off, so that the gradient stays one action and becomes one vector object
+    // in the target format.
+    if (!useDecompose && nullptr != mpPDFExtOutDevData
+        && mpPDFExtOutDevData->GetIsDecomposeGradients())
     {
         useDecompose = true;
     }
