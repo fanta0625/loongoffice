@@ -43,6 +43,13 @@ CASES = [
     ('UNDERLINE-DOUBLE',
      'style:text-underline-style="solid" style:text-underline-type="double" '
      'style:text-underline-width="auto"'),
+    # Small font: VCL keeps the two lines of a double underline 1 + DPIY/150 device
+    # pixels apart, which is what keeps a six point double underline from merging.
+    # Writer only, the fixed grid of the Impress and Draw samples has no room for
+    # another frame (the geometry is covered by the unit tests for every module).
+    ('UNDERLINE-DOUBLE-SMALL',
+     'style:text-underline-style="solid" style:text-underline-type="double" '
+     'style:text-underline-width="auto" fo:font-size="6pt"'),
     ('UNDERLINE-DOTTED', 'style:text-underline-style="dotted"'),
     ('UNDERLINE-DASH', 'style:text-underline-style="dash"'),
     ('UNDERLINE-LONGDASH', 'style:text-underline-style="long-dash"'),
@@ -81,7 +88,7 @@ CASES = [
 ]
 
 #: Cases that only the Writer sample carries.
-WRITER_ONLY = {'ROT-CHAR-90'}
+WRITER_ONLY = {'ROT-CHAR-90', 'UNDERLINE-DOUBLE-SMALL'}
 
 #: Cases whose decorated part is outlined: the marker itself stays normal text
 #: so that the acceptance script can still find the run.

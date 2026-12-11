@@ -53,15 +53,16 @@ constexpr tools::Long constFontHeight = 280;
 constexpr tools::Long constBaseline = 1000;
 
 /** Writes one recorded page through the mapper and returns the page content of
-    the resulting OFD package. */
-std::string exportPage(const GDIMetaFile& rPage)
+    the resulting OFD package.  nDPIX/nDPIY are passed on as the resolution of
+    the recording device; 0 keeps the historical 300 dpi approximation. */
+std::string exportPage(const GDIMetaFile& rPage, sal_Int32 nDPIX = 0, sal_Int32 nDPIY = 0)
 {
     utl::TempFileNamed aTarget;
     aTarget.EnableKillingFile();
 
     filter::ofd::Package aPackage;
     aPackage.startPage(210.0, 297.0);
-    filter::ofd::MetaFileMapper aMapper(aPackage, 0, 210.0, 297.0);
+    filter::ofd::MetaFileMapper aMapper(aPackage, 0, 210.0, 297.0, nDPIX, nDPIY);
     aMapper.map(rPage);
     aPackage.endPage();
 
@@ -257,6 +258,85 @@ MappedTextMetrics mappedTextMetrics(const vcl::Font& rFont, const OUString& rTex
              aDevice->GetTextWidth(rText) * nMMPerLogical };
 }
 
+/** Font metrics of one run in whole device pixels of a device with the given
+    resolution, the way the mapper measures them for the decoration metrics. */
+struct DevicePixels
+{
+    tools::Long ascent = 0;
+    tools::Long descent = 0;
+};
+
+DevicePixels devicePixels(const vcl::Font& rFont, sal_Int32 nDPI)
+{
+    ScopedVclPtrInstance<VirtualDevice> aDevice;
+    aDevice->SetReferenceDevice(nDPI, nDPI);
+    aDevice->SetMapMode(MapMode(MapUnit::Map100thMM));
+    vcl::Font aMMFont(rFont);
+    aMMFont.SetFontSize(OutputDevice::LogicToLogic(rFont.GetFontSize(), MapMode(MapUnit::MapTwip),
+                                                  MapMode(MapUnit::Map100thMM)));
+    aDevice->SetFont(aMMFont);
+    vcl::Font aPixelFont(aMMFont);
+    aPixelFont.SetFontSize(aDevice->LogicToPixel(aMMFont.GetFontSize()));
+    aDevice->SetMapMode(MapMode(MapUnit::MapPixel));
+    aDevice->SetFont(aPixelFont);
+    const FontMetric aMetric = aDevice->GetFontMetric();
+    return { std::abs(aMetric.GetAscent()), std::abs(aMetric.GetDescent()) };
+}
+
+/** Thickness and offsets of the straight text decorations of one font, in
+    millimetres, from the integer formulas of
+    FontMetricData::ImplInitTextLineSize() for the given device resolution. */
+struct ExpectedDecorations
+{
+    double lineHeight = 0.0;
+    double boldLineHeight = 0.0;
+    double doubleLineHeight = 0.0;
+    /// Distance between the two lines of a double line, edge to edge.
+    double doubleLineGap = 0.0;
+    /// Distance of the top of the underline from the baseline.
+    double underlinePos = 0.0;
+};
+
+ExpectedDecorations expectedDecorations(const vcl::Font& rFont, sal_Int32 nDPI)
+{
+    const double nPixelMM = 25.4 / double(nDPI);
+    const DevicePixels aPixels = devicePixels(rFont, nDPI);
+    tools::Long nDescent = aPixels.descent;
+    if (nDescent <= 0)
+    {
+        nDescent = aPixels.ascent / 10;
+        if (!nDescent)
+            nDescent = 1;
+    }
+    // #i55341#: fonts whose descent is too large for their ascent use a third
+    // of the ascent.
+    if (3 * nDescent > aPixels.ascent)
+        nDescent = aPixels.ascent / 3;
+    const tools::Long nLineHeight = std::max<tools::Long>(((nDescent * 25) + 50) / 100, 1);
+    tools::Long nBoldLineHeight = ((nDescent * 50) + 50) / 100;
+    if (nBoldLineHeight == nLineHeight)
+        ++nBoldLineHeight;
+    const tools::Long nDoubleLineHeight = std::max<tools::Long>(((nDescent * 16) + 50) / 100, 1);
+    // #117909#: the minimum distance of the two lines grows with the device
+    // resolution.
+    const tools::Long nDoubleLineGap
+        = std::max<tools::Long>(nDoubleLineHeight, 1 + nDPI / 150);
+    ExpectedDecorations aResult;
+    aResult.lineHeight = nLineHeight * nPixelMM;
+    aResult.boldLineHeight = nBoldLineHeight * nPixelMM;
+    aResult.doubleLineHeight = nDoubleLineHeight * nPixelMM;
+    aResult.doubleLineGap = nDoubleLineGap * nPixelMM;
+    aResult.underlinePos = ((aPixels.descent / 2) + 1) * nPixelMM;
+    return aResult;
+}
+
+/// Centre line of one straight decoration path.
+double lineCentre(const std::string& rPath)
+{
+    const std::vector<double> aBox = boundary(rPath);
+    return aBox[1] + aBox[3] / 2.0;
+}
+
 /// Fonts whose fill colour is the character background of the run, the way
 /// EditEngine records it for Calc and Impress.
 vcl::Font backgroundFont(const ::Color& rColor)
@@ -273,6 +353,10 @@ public:
     void testSingleUnderline();
     void testUnderlineFollowsAdvances();
     void testDoubleUnderline();
+    void testDoubleUnderlineGapOfSmallFontsAtRecordingDpi();
+    void testStraightDecorationsAtRecordingDpi();
+    void testDefaultResolutionKeepsLegacyMetrics();
+    void testLowResolutionUsesDevicePixelMetrics();
     void testDottedUnderline();
     void testDashedUnderline();
     void testMoreDashStyles();
@@ -304,6 +388,10 @@ public:
     CPPUNIT_TEST(testSingleUnderline);
     CPPUNIT_TEST(testUnderlineFollowsAdvances);
     CPPUNIT_TEST(testDoubleUnderline);
+    CPPUNIT_TEST(testDoubleUnderlineGapOfSmallFontsAtRecordingDpi);
+    CPPUNIT_TEST(testStraightDecorationsAtRecordingDpi);
+    CPPUNIT_TEST(testDefaultResolutionKeepsLegacyMetrics);
+    CPPUNIT_TEST(testLowResolutionUsesDevicePixelMetrics);
     CPPUNIT_TEST(testDottedUnderline);
     CPPUNIT_TEST(testDashedUnderline);
     CPPUNIT_TEST(testMoreDashStyles);
@@ -403,6 +491,187 @@ void DecorationTest::testDoubleUnderline()
     const std::vector<double> aFirst = boundary(aPaths[0]);
     const std::vector<double> aSecond = boundary(aPaths[1]);
     CPPUNIT_ASSERT_GREATER(0.2, std::abs(aFirst[1] - aSecond[1]));
+}
+
+void DecorationTest::testDoubleUnderlineGapOfSmallFontsAtRecordingDpi()
+{
+    // VCL keeps the two lines of a double underline at least 1 + DPIY/150 pixels
+    // apart (#117909#).  On the 720 dpi reference device of the PDF export - the
+    // device the OFD recording uses since W1 - that is five pixels, so a six
+    // point double underline keeps 5 * 25.4/720 = 0.1764 mm between the lines.
+    // The mapper used to assume one pixel of 1/300 inch for every resolution and
+    // computed two such pixels, 0.169 mm, for the whole double line, which is
+    // what merged the two lines of a small font.
+    vcl::Font aFont(u"Liberation Sans"_ustr, Size(0, 120));
+    aFont.SetUnderline(LINESTYLE_DOUBLE);
+    const std::string aContent = exportPage(textPage(aFont, u"Six point"_ustr, {}), 720, 720);
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<std::string> aPaths = objectsOfKind(aContent, "PathObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aPaths.size());
+
+    const ExpectedDecorations aExpected = expectedDecorations(aFont, 720);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(5.0 * 25.4 / 720.0, aExpected.doubleLineGap, 1e-6);
+    for (const auto& rPath : aPaths)
+    {
+        CPPUNIT_ASSERT_EQUAL(std::string("Butt"), attribute(rPath, "Cap"));
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(aExpected.doubleLineHeight,
+                                     std::stod(attribute(rPath, "LineWidth")), 0.001);
+    }
+
+    std::vector<double> aCentres{ lineCentre(aPaths[0]), lineCentre(aPaths[1]) };
+    std::sort(aCentres.begin(), aCentres.end());
+    // The lines are stroked on their centre, so the distance of the two centres
+    // is the gap between them plus one line thickness.
+    const double nGap = aCentres[1] - aCentres[0] - aExpected.doubleLineHeight;
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(aExpected.doubleLineGap, nGap, 0.005);
+    // 0.1764 mm, the value the legacy 1/300 inch pixel could not produce.
+    CPPUNIT_ASSERT_GREATER(0.176, nGap);
+    // The two strokes stay apart instead of touching each other.
+    CPPUNIT_ASSERT_GREATER(aExpected.doubleLineHeight, nGap);
+}
+
+void DecorationTest::testStraightDecorationsAtRecordingDpi()
+{
+    // A 14 pt run recorded on the 720 dpi device gets the thickness and the
+    // offset of ImplInitTextLineSize() for that resolution: whole device pixels
+    // of the recording device instead of one pixel of 1/300 inch.
+    const vcl::Font aFont(decorationFont());
+    const ExpectedDecorations aExpected = expectedDecorations(aFont, 720);
+    CPPUNIT_ASSERT_GREATER(0.0, aExpected.lineHeight);
+    // The bold line grew by a pixel instead of using the same thickness.
+    CPPUNIT_ASSERT_GREATER(aExpected.lineHeight, aExpected.boldLineHeight);
+    // A double line is thinner than a single one.
+    CPPUNIT_ASSERT_LESS(aExpected.lineHeight, aExpected.doubleLineHeight);
+
+    struct Style
+    {
+        FontLineStyle style;
+        bool bold;
+    };
+    const Style aStyles[] = { { LINESTYLE_SINGLE, false },
+                              { LINESTYLE_BOLD, true },
+                              { LINESTYLE_DOTTED, false } };
+    for (const auto& rStyle : aStyles)
+    {
+        vcl::Font aStyled(aFont);
+        aStyled.SetUnderline(rStyle.style);
+        const std::string aContent = exportPage(textPage(aStyled, u"Single"_ustr, {}), 720, 720);
+        CPPUNIT_ASSERT(!aContent.empty());
+
+        const std::vector<std::string> aPaths = objectsOfKind(aContent, "PathObject");
+        CPPUNIT_ASSERT_EQUAL(size_t(1), aPaths.size());
+        const double nThickness = std::stod(attribute(aPaths.front(), "LineWidth"));
+        const double nExpected = rStyle.bold ? aExpected.boldLineHeight : aExpected.lineHeight;
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(nExpected, nThickness, 0.001);
+        // VCL fills a rectangle below the underline offset, OFD strokes the line
+        // on the centre of that rectangle - the position the PDF export uses.
+        const double nBaselineMM = double(constBaseline) / 1440.0 * 25.4;
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(nBaselineMM + aExpected.underlinePos,
+                                     lineCentre(aPaths.front()), 0.005);
+        // The decoration stays below the baseline of the run.
+        CPPUNIT_ASSERT_GREATER(nBaselineMM, lineCentre(aPaths.front()));
+        if (rStyle.style == LINESTYLE_DOTTED)
+        {
+            // A dot is as long as the line is thick.
+            const std::vector<double> aDashes = numbers(attribute(aPaths.front(), "DashPattern"));
+            CPPUNIT_ASSERT_EQUAL(size_t(2), aDashes.size());
+            CPPUNIT_ASSERT_DOUBLES_EQUAL(nThickness, aDashes[0], 0.001);
+        }
+    }
+
+    // The double line uses the thinner thickness and keeps the distance VCL
+    // leaves free between the two lines.
+    vcl::Font aDouble(aFont);
+    aDouble.SetUnderline(LINESTYLE_DOUBLE);
+    const std::vector<std::string> aDoublePaths
+        = objectsOfKind(exportPage(textPage(aDouble, u"Double"_ustr, {}), 720, 720), "PathObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aDoublePaths.size());
+    for (const auto& rPath : aDoublePaths)
+    {
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(aExpected.doubleLineHeight,
+                                     std::stod(attribute(rPath, "LineWidth")), 0.001);
+        // Both lines stay between the baseline and the descent of the run.
+        CPPUNIT_ASSERT_GREATER(double(constBaseline) / 1440.0 * 25.4, lineCentre(rPath));
+    }
+    std::vector<double> aDoubleCentres{ lineCentre(aDoublePaths[0]), lineCentre(aDoublePaths[1]) };
+    std::sort(aDoubleCentres.begin(), aDoubleCentres.end());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(
+        aExpected.doubleLineGap,
+        aDoubleCentres[1] - aDoubleCentres[0] - aExpected.doubleLineHeight, 0.005);
+}
+
+void DecorationTest::testDefaultResolutionKeepsLegacyMetrics()
+{
+    // Without a known recording resolution the mapper keeps the historical
+    // millimetre formulas with a 1/300 inch pixel, so pages that are only
+    // replayed and the existing expectations do not drift.
+    constexpr double nPixel = 25.4 / 300.0;
+    vcl::Font aFont(decorationFont());
+    aFont.SetUnderline(LINESTYLE_DOUBLE);
+    const std::string aContent = exportPage(textPage(aFont, u"Double"_ustr, {}));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<std::string> aPaths = objectsOfKind(aContent, "PathObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aPaths.size());
+
+    const MappedTextMetrics aMetrics = mappedTextMetrics(aFont, u"Double"_ustr);
+    const double nDoubleLineHeight = std::max(aMetrics.descent * 0.16, nPixel);
+    const double nDoubleLineGap = std::max(nDoubleLineHeight, 2.0 * nPixel);
+    for (const auto& rPath : aPaths)
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(nDoubleLineHeight,
+                                     std::stod(attribute(rPath, "LineWidth")), 0.001);
+
+    std::vector<double> aCentres{ lineCentre(aPaths[0]), lineCentre(aPaths[1]) };
+    std::sort(aCentres.begin(), aCentres.end());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(nDoubleLineGap + nDoubleLineHeight,
+                                 aCentres[1] - aCentres[0], 0.005);
+
+    vcl::Font aSingle(aFont);
+    aSingle.SetUnderline(LINESTYLE_SINGLE);
+    const std::string aSingleContent = exportPage(textPage(aSingle, u"Single"_ustr, {}));
+    const std::vector<std::string> aSinglePaths = objectsOfKind(aSingleContent, "PathObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aSinglePaths.size());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(std::max(aMetrics.descent * 0.25, nPixel),
+                                 std::stod(attribute(aSinglePaths.front(), "LineWidth")),
+                                 0.001);
+
+    // The explicit 300 dpi path - the resolution the historical formulas
+    // assumed - stays within one device pixel of the legacy values.
+    const std::string aContent300 = exportPage(textPage(aFont, u"Double"_ustr, {}), 300, 300);
+    const std::vector<std::string> aPaths300 = objectsOfKind(aContent300, "PathObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aPaths300.size());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(nDoubleLineHeight,
+                                 std::stod(attribute(aPaths300.front(), "LineWidth")), nPixel);
+    std::vector<double> aCentres300{ lineCentre(aPaths300[0]), lineCentre(aPaths300[1]) };
+    std::sort(aCentres300.begin(), aCentres300.end());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(aCentres[1] - aCentres[0], aCentres300[1] - aCentres300[0],
+                                 2.0 * nPixel);
+}
+
+void DecorationTest::testLowResolutionUsesDevicePixelMetrics()
+{
+    // A 96 dpi device has a minimum double line distance of 1 + 96/150 = 1 pixel,
+    // i.e. 0.265 mm: the metrics follow the device instead of the fixed 1/300
+    // inch pixel, which kept 0.169 mm.
+    const vcl::Font aFont(decorationFont());
+    vcl::Font aDouble(aFont);
+    aDouble.SetUnderline(LINESTYLE_DOUBLE);
+    const std::string aContent = exportPage(textPage(aDouble, u"Double"_ustr, {}), 96, 96);
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<std::string> aPaths = objectsOfKind(aContent, "PathObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aPaths.size());
+    const ExpectedDecorations aExpected = expectedDecorations(aDouble, 96);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(25.4 / 96.0, aExpected.doubleLineGap, 1e-6);
+    for (const auto& rPath : aPaths)
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(aExpected.doubleLineHeight,
+                                     std::stod(attribute(rPath, "LineWidth")), 0.001);
+
+    std::vector<double> aCentres{ lineCentre(aPaths[0]), lineCentre(aPaths[1]) };
+    std::sort(aCentres.begin(), aCentres.end());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(aExpected.doubleLineGap,
+                                 aCentres[1] - aCentres[0] - aExpected.doubleLineHeight, 0.005);
 }
 
 void DecorationTest::testDottedUnderline()

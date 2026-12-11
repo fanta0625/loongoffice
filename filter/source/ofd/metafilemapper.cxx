@@ -872,15 +872,42 @@ bool isRtlText(const OUString& rText)
 // ---------------------------------------------------------------------------
 // Text decorations (underline, overline, strikeout, emphasis, shadow, relief)
 
-/** One device pixel of the text decoration metrics, in millimetres.
+/** One pixel of the resolution independent constants of the text decorations,
+    in millimetres.
 
-    VCL derives the thickness, the offsets and the dash lengths of the text
-    decorations from font metrics in device pixels (see
-    FontMetricData::ImplInitTextLineSize()).  OFD is resolution independent, so
-    those pixel based values are converted with 1/300 inch: the minimum line
-    thickness of one pixel then stays a hair line that is still visible at
-    print resolution. */
+    Some decoration geometry is not derived from the font metrics but from hard
+    coded pixel counts: VCL draws a wave line with `DPI/300` pixels, i.e. 1/300
+    inch, and limits the small wave to three pixels, and the dash patterns are
+    computed from the line thickness.  OFD is resolution independent, so those
+    values keep the 1/300 inch pixel; the decoration metrics themselves use the
+    resolution of the recording device (see PixelMetrics). */
 constexpr double constTextLinePixelMM = 25.4 / 300.0;
+
+/** Font metrics of one run in whole device pixels of the recording device.
+
+    FontMetricData::ImplInitTextLineSize() derives the thickness, the offsets
+    and the double line gap of the text decorations from the font metrics in
+    whole device pixels, so the integers depend on the resolution the page was
+    recorded on: a 720 dpi device (the reference device of the PDF export, and
+    of the OFD recording since W1) computes `nMin2LineDY = 1 + 720/150 = 5`
+    pixels for the minimum distance of a double underline where the historical
+    300 dpi approximation assumed two.  The values are measured on a
+    VirtualDevice of the same resolution with MapMode(MapPixel), the same way
+    the recording device selected its font, so that the integers are the ones
+    the recording used.  An invalid instance means the caller does not know the
+    resolution; the millimetre formulas then keep the historical 300 dpi
+    approximation. */
+struct PixelMetrics
+{
+    tools::Long ascent = 0;
+    tools::Long descent = 0;
+    tools::Long dpiX = 0;
+    tools::Long dpiY = 0;
+
+    bool valid() const { return dpiX > 0 && dpiY > 0; }
+    /// One device pixel of the recording device, in millimetres.
+    double pixelMMY() const { return 25.4 / double(dpiY); }
+};
 
 /** Thickness and offsets of the text decorations of one font.
 
@@ -888,7 +915,8 @@ constexpr double constTextLinePixelMM = 25.4 / 300.0;
     page, like the local coordinates of a text object.  FontMetric does not
     expose the decoration metrics, so the formulas of
     FontMetricData::ImplInitTextLineSize() and ImplInitAboveTextLineSize() are
-    applied to the metrics in millimetres. */
+    applied to the metrics: in whole device pixels of the recording device when
+    rPixels is valid, in millimetres of the 1/300 inch pixel otherwise. */
 struct TextLineMetrics
 {
     double ascent = 0.0;
@@ -926,7 +954,8 @@ struct TextLineMetrics
     double doubleStrikeoutOffset2 = 0.0;
 };
 
-TextLineMetrics textLineMetrics(const FontMetric& rMetric, const vcl::Font& rFont)
+TextLineMetrics textLineMetrics(const FontMetric& rMetric, const vcl::Font& rFont,
+                                const PixelMetrics& rPixels = PixelMetrics())
 {
     TextLineMetrics aMetrics;
     double nAscent = std::abs(rMetric.GetAscent()) * constMMPerLogical;
@@ -949,34 +978,138 @@ TextLineMetrics textLineMetrics(const FontMetric& rMetric, const vcl::Font& rFon
     aMetrics.descent = nDescent;
     aMetrics.leading = std::max(0.0, rMetric.GetInternalLeading() * constMMPerLogical);
 
-    // FontMetricData::ImplInitTextLineSize(), expressed in millimetres.
-    const double nPixel = constTextLinePixelMM;
+    // The descent the decoration metrics are derived from: VCL falls back to a
+    // tenth of the ascent for fonts without a descent and clamps fonts whose
+    // descent is too large for their ascent (#i55341#).
     double nDescentLines
         = nDescent > 0.0 ? nDescent : std::max(nAscent / 10.0, constTextLinePixelMM);
     if (3.0 * nDescentLines > nAscent)
         nDescentLines = std::max(nAscent / 3.0, constTextLinePixelMM);
 
-    const double nLineHeight = std::max(nDescentLines * 0.25, nPixel);
-    const double nBoldLineHeight = std::max(nDescentLines * 0.5, nLineHeight + nPixel);
-    const double nDoubleLineHeight = std::max(nDescentLines * 0.16, nPixel);
-    const double nDoubleLineGap = std::max(nDoubleLineHeight, 2.0 * nPixel);
-    const double nUnderlinePos = nDescentLines / 2.0 + nPixel;
+    // Thickness of the straight lines and the offset of their centre from the
+    // baseline.  The whole pixel values of the recording device are halved the
+    // way VCL does it; the legacy branch keeps the millimetre formulas with the
+    // historical 1/300 inch pixel.
+    double nLineHeight = 0.0;
+    double nLineHalf = 0.0;
+    double nBoldLineHeight = 0.0;
+    double nBoldLineHalf = 0.0;
+    double nDoubleLineHeight = 0.0;
+    double nDoubleLineGap = 0.0;
+    double nDoubleLineGapHalf = 0.0;
+    double nUnderlinePos = 0.0;
+    double nMinLine = constTextLinePixelMM;
+    if (rPixels.valid())
+    {
+        // FontMetricData::ImplInitTextLineSize() on the metrics of the
+        // recording device, in whole device pixels.  The emphasis mark area is
+        // part of the measured ascent (or descent) but not of the metrics the
+        // formula works on, so it is taken out first.
+        const double nPixelMM = rPixels.pixelMMY();
+        nMinLine = nPixelMM;
+        double nAscentPx = rPixels.ascent;
+        double nDescentPx = rPixels.descent;
+        if ((eEmphasis & FontEmphasisMark::Style) != FontEmphasisMark::NONE)
+        {
+            if (eEmphasis & FontEmphasisMark::PosBelow)
+                nDescentPx = std::max(0.0, (nDescentPx - 0.25 * nAscentPx) / 1.25);
+            else
+                nAscentPx = std::max(0.0, (nAscentPx - 0.25 * nDescentPx) / 1.25);
+        }
+        const tools::Long nAscentPixels = tools::Long(std::lround(nAscentPx));
+        tools::Long nDescentPixels = tools::Long(std::lround(nDescentPx));
+        if (nDescentPixels <= 0)
+        {
+            nDescentPixels = nAscentPixels / 10;
+            if (!nDescentPixels)
+                nDescentPixels = 1;
+        }
+        if (3 * nDescentPixels > nAscentPixels)
+            nDescentPixels = nAscentPixels / 3;
+
+        const tools::Long nLinePixels
+            = std::max<tools::Long>(((nDescentPixels * 25) + 50) / 100, 1);
+        nLineHeight = nLinePixels * nPixelMM;
+
+        tools::Long nBoldLinePixels = ((nDescentPixels * 50) + 50) / 100;
+        if (nBoldLinePixels == nLinePixels)
+            ++nBoldLinePixels;
+        nBoldLineHeight = nBoldLinePixels * nPixelMM;
+
+        const tools::Long nDoubleLinePixels
+            = std::max<tools::Long>(((nDescentPixels * 16) + 50) / 100, 1);
+        // #117909#: the minimum distance of the two lines grows with the
+        // resolution of the device, which is what made a six point double
+        // underline collapse into one line at the assumed 300 dpi.
+        const tools::Long nDoubleLineGapPixels
+            = std::max<tools::Long>(nDoubleLinePixels, 1 + rPixels.dpiY / 150);
+        nDoubleLineHeight = nDoubleLinePixels * nPixelMM;
+        nDoubleLineGap = nDoubleLineGapPixels * nPixelMM;
+        nDoubleLineGapHalf = std::max<tools::Long>(nDoubleLineGapPixels / 2, 1) * nPixelMM;
+
+        nUnderlinePos = ((rPixels.descent / 2) + 1) * nPixelMM;
+    }
+    else
+    {
+        // FontMetricData::ImplInitTextLineSize(), expressed in millimetres with
+        // the historical 1/300 inch pixel.
+        nLineHeight = std::max(nDescentLines * 0.25, constTextLinePixelMM);
+        nLineHalf = nLineHeight / 2.0;
+        nBoldLineHeight = std::max(nDescentLines * 0.5, nLineHeight + constTextLinePixelMM);
+        nBoldLineHalf = nBoldLineHeight / 2.0;
+        nDoubleLineHeight = std::max(nDescentLines * 0.16, constTextLinePixelMM);
+        nDoubleLineGap = std::max(nDoubleLineHeight, 2.0 * constTextLinePixelMM);
+        nDoubleLineGapHalf = nDoubleLineGap / 2.0;
+        nUnderlinePos = nDescentLines / 2.0 + constTextLinePixelMM;
+    }
     const double nStrikeoutPos = -std::max(0.0, nAscent - aMetrics.leading) / 3.0;
 
     aMetrics.underlineSize = nLineHeight;
-    aMetrics.underlineOffset = nUnderlinePos - nLineHeight / 2.0;
     aMetrics.boldUnderlineSize = nBoldLineHeight;
-    aMetrics.boldUnderlineOffset = nUnderlinePos - nBoldLineHeight / 2.0;
     aMetrics.doubleUnderlineSize = nDoubleLineHeight;
-    aMetrics.doubleUnderlineOffset1 = nUnderlinePos - nDoubleLineGap / 2.0 - nDoubleLineHeight;
+    aMetrics.strikeoutSize = nLineHeight;
+    aMetrics.boldStrikeoutSize = nBoldLineHeight;
+    aMetrics.doubleStrikeoutSize = nDoubleLineHeight;
+    if (rPixels.valid())
+    {
+        // VCL fills a rectangle whose top edge is the offset of the line; the
+        // stroke of the OFD line sits on the centre of that rectangle, the
+        // position the PDF export uses as well
+        // (PDFWriterImpl::drawStraightTextLine() adds half a line thickness).
+        aMetrics.underlineOffset = nUnderlinePos;
+        aMetrics.boldUnderlineOffset = nUnderlinePos;
+        aMetrics.doubleUnderlineOffset1
+            = nUnderlinePos - nDoubleLineGapHalf - nDoubleLineHeight / 2.0;
+        aMetrics.strikeoutOffset = nStrikeoutPos;
+        aMetrics.boldStrikeoutOffset = nStrikeoutPos;
+        aMetrics.doubleStrikeoutOffset1
+            = nStrikeoutPos - nDoubleLineGapHalf - nDoubleLineHeight / 2.0;
+    }
+    else
+    {
+        // The historical millimetre path puts the stroke on the top edge of the
+        // rectangle instead; it is kept unchanged for callers that do not know
+        // the resolution of the recording device.
+        aMetrics.underlineOffset = nUnderlinePos - nLineHalf;
+        aMetrics.boldUnderlineOffset = nUnderlinePos - nBoldLineHalf;
+        aMetrics.doubleUnderlineOffset1 = nUnderlinePos - nDoubleLineGapHalf - nDoubleLineHeight;
+        aMetrics.strikeoutOffset = nStrikeoutPos - nLineHalf;
+        aMetrics.boldStrikeoutOffset = nStrikeoutPos - nBoldLineHalf;
+        aMetrics.doubleStrikeoutOffset1 = nStrikeoutPos - nDoubleLineGapHalf - nDoubleLineHeight;
+    }
     aMetrics.doubleUnderlineOffset2
         = aMetrics.doubleUnderlineOffset1 + nDoubleLineGap + nDoubleLineHeight;
-    aMetrics.waveSize = std::max(nDescentLines * 0.5, 3.0 * nPixel);
-    aMetrics.waveOffset = nUnderlinePos;
+    aMetrics.doubleStrikeoutOffset2
+        = aMetrics.doubleStrikeoutOffset1 + nDoubleLineGap + nDoubleLineHeight;
+    // The wave geometry is not part of the device pixel metrics: it keeps the
+    // historical position below the baseline.
+    aMetrics.waveSize = std::max(nDescentLines * 0.5, 3.0 * constTextLinePixelMM);
+    aMetrics.waveOffset = nDescentLines / 2.0 + constTextLinePixelMM;
 
     // FontMetricData::ImplInitAboveTextLineSize(), expressed in millimetres.
-    const double nAboveLeading
-        = aMetrics.leading > 0.0 ? aMetrics.leading : std::max(nAscent * 0.15, nPixel);
+    const double nAboveLeading = aMetrics.leading > 0.0
+                                     ? aMetrics.leading
+                                     : std::max(nAscent * 0.15, constTextLinePixelMM);
     const double nCeiling = -nAscent;
     aMetrics.aboveUnderlineSize = aMetrics.underlineSize;
     aMetrics.aboveUnderlineOffset = nCeiling + (nAboveLeading - aMetrics.underlineSize) / 2.0;
@@ -991,22 +1124,13 @@ TextLineMetrics textLineMetrics(const FontMetric& rMetric, const vcl::Font& rFon
     aMetrics.aboveWaveSize = aMetrics.waveSize;
     aMetrics.aboveWaveOffset = nCeiling + nAboveLeading / 2.0;
 
-    aMetrics.strikeoutSize = nLineHeight;
-    aMetrics.strikeoutOffset = nStrikeoutPos - nLineHeight / 2.0;
-    aMetrics.boldStrikeoutSize = nBoldLineHeight;
-    aMetrics.boldStrikeoutOffset = nStrikeoutPos - nBoldLineHeight / 2.0;
-    aMetrics.doubleStrikeoutSize = nDoubleLineHeight;
-    aMetrics.doubleStrikeoutOffset1 = nStrikeoutPos - nDoubleLineGap / 2.0 - nDoubleLineHeight;
-    aMetrics.doubleStrikeoutOffset2
-        = aMetrics.doubleStrikeoutOffset1 + nDoubleLineGap + nDoubleLineHeight;
-
     // Guard against degenerate metrics of broken fonts.
-    aMetrics.underlineSize = std::max(aMetrics.underlineSize, nPixel);
-    aMetrics.boldUnderlineSize = std::max(aMetrics.boldUnderlineSize, nPixel);
-    aMetrics.doubleUnderlineSize = std::max(aMetrics.doubleUnderlineSize, nPixel);
-    aMetrics.strikeoutSize = std::max(aMetrics.strikeoutSize, nPixel);
-    aMetrics.boldStrikeoutSize = std::max(aMetrics.boldStrikeoutSize, nPixel);
-    aMetrics.doubleStrikeoutSize = std::max(aMetrics.doubleStrikeoutSize, nPixel);
+    aMetrics.underlineSize = std::max(aMetrics.underlineSize, nMinLine);
+    aMetrics.boldUnderlineSize = std::max(aMetrics.boldUnderlineSize, nMinLine);
+    aMetrics.doubleUnderlineSize = std::max(aMetrics.doubleUnderlineSize, nMinLine);
+    aMetrics.strikeoutSize = std::max(aMetrics.strikeoutSize, nMinLine);
+    aMetrics.boldStrikeoutSize = std::max(aMetrics.boldStrikeoutSize, nMinLine);
+    aMetrics.doubleStrikeoutSize = std::max(aMetrics.doubleStrikeoutSize, nMinLine);
     return aMetrics;
 }
 
@@ -1482,6 +1606,13 @@ struct MetaFileMapper::Impl
     sal_Int32 pageIndex;
     double pageWidth;
     double pageHeight;
+    /// Resolution of the device the page was recorded on, 0 when it is not
+    /// known (a plain metafile replay).
+    tools::Long recordedDPIX = 0;
+    tools::Long recordedDPIY = 0;
+    /// Device with the resolution of the recording device, used for the
+    /// decoration metrics in whole device pixels (see PixelMetrics).
+    ScopedVclPtr<VirtualDevice> metricsDevice;
     sal_Int32 mapped = 0;
     sal_Int32 skipped = 0;
     std::vector<MapperState> stateStack;
@@ -1494,11 +1625,14 @@ struct MetaFileMapper::Impl
     /// group is replayed as a whole instead of mapping its objects.
     bool groupUnmappable = false;
 
-    Impl(Package& rPackage, sal_Int32 nPageIndex, double nWidth, double nHeight)
+    Impl(Package& rPackage, sal_Int32 nPageIndex, double nWidth, double nHeight,
+         sal_Int32 nDPIX, sal_Int32 nDPIY)
         : package(rPackage)
         , pageIndex(nPageIndex)
         , pageWidth(nWidth)
         , pageHeight(nHeight)
+        , recordedDPIX(nDPIX > 0 ? nDPIX : 0)
+        , recordedDPIY(nDPIY > 0 ? nDPIY : 0)
     {
     }
 
@@ -2001,6 +2135,39 @@ struct MetaFileMapper::Impl
         return std::abs(rFontMM.GetFontSize().Height()) > 0;
     }
 
+    /** Font metrics of a run in whole device pixels of the recording device.
+
+        The device has the resolution of the recording device and maps one
+        logical unit to one pixel, so FontMetric reports the integers VCL
+        derives the decoration metrics from.  The font is selected from the
+        same 1/100 mm size the recording device selected it with, so the pixel
+        height - and with it the font instance - is the one of the recording.
+        An invalid result means the caller did not know the resolution. */
+    PixelMetrics decorationPixels(const vcl::Font& rFontMM)
+    {
+        PixelMetrics aPixels;
+        if (recordedDPIX <= 0 || recordedDPIY <= 0)
+            return aPixels;
+        if (!metricsDevice)
+        {
+            metricsDevice = VclPtr<VirtualDevice>::Create(DeviceFormat::WITHOUT_ALPHA);
+            metricsDevice->SetReferenceDevice(recordedDPIX, recordedDPIY);
+        }
+        metricsDevice->SetMapMode(MapMode(MapUnit::Map100thMM));
+        metricsDevice->SetFont(rFontMM);
+        const Size aPixelSize = metricsDevice->LogicToPixel(rFontMM.GetFontSize());
+        vcl::Font aPixelFont(rFontMM);
+        aPixelFont.SetFontSize(aPixelSize);
+        metricsDevice->SetMapMode(MapMode(MapUnit::MapPixel));
+        metricsDevice->SetFont(aPixelFont);
+        const FontMetric aMetric = metricsDevice->GetFontMetric();
+        aPixels.ascent = std::abs(aMetric.GetAscent());
+        aPixels.descent = std::abs(aMetric.GetDescent());
+        aPixels.dpiX = recordedDPIX;
+        aPixels.dpiY = recordedDPIY;
+        return aPixels;
+    }
+
     void addTextObject(const OUString& rText, const basegfx::B2DPoint& rBaseline,
                        const std::vector<double>& rAdvances, const MapperState& rState);
     /** Text object of a vertical run (tb-rl / tb-lr), written with the OFD
@@ -2408,7 +2575,8 @@ void MetaFileMapper::Impl::addTextLineAction(const Point& rStart, double nWidth,
     vcl::Font aFontMM;
     if (!fontMetrics(rState, aMetric, aFontMM))
         return;
-    const TextLineMetrics aLineMetrics = textLineMetrics(aMetric, rState.font);
+    const TextLineMetrics aLineMetrics
+        = textLineMetrics(aMetric, rState.font, decorationPixels(aFontMM));
     const double nOrientation = rState.font.GetOrientation().get() * 0.1 * M_PI / 180.0;
     // OutputDevice::DrawTextLine() always passes bUnderlineAbove = false.
     addTextLines({ { 0.0, nWidth } }, eUnderline, eOverline, eStrikeout, aLineMetrics,
@@ -2538,6 +2706,10 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
     const vcl::Font aMMFont = fontToMM(rFont, rState.mapMode);
     aDevice->SetFont(aMMFont);
     const FontMetric aMetric = aDevice->GetFontMetric();
+    // The decoration metrics are computed from whole device pixels of the
+    // recording device; without a known resolution the mapper keeps the
+    // historical 1/300 inch pixel.
+    const PixelMetrics aPixelMetrics = decorationPixels(aMMFont);
     const double nAscent = std::abs(aMetric.GetAscent()) * constMMPerLogical;
     const double nDescent = std::abs(aMetric.GetDescent()) * constMMPerLogical;
     const double nSize = std::abs(aMMFont.GetFontSize().Height()) * constMMPerLogical;
@@ -2593,7 +2765,7 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
 
     const double nOrientation = rFont.GetOrientation().get() * 0.1 * M_PI / 180.0;
     const basegfx::B2DHomMatrix aRotation(rotationMatrix(nOrientation));
-    const TextLineMetrics aLineMetrics = textLineMetrics(aMetric, rFont);
+    const TextLineMetrics aLineMetrics = textLineMetrics(aMetric, rFont, aPixelMetrics);
 
     // Text colour and the offset copy of the shadow and relief effects.  VCL
     // draws those as extra glyph runs in ImplDrawSpecialText(); the OFD export
@@ -3403,8 +3575,9 @@ sal_Int32 MetaFileMapper::map(const GDIMetaFile& rMetaFile)
 }
 
 MetaFileMapper::MetaFileMapper(Package& rPackage, sal_Int32 nPageIndex, double nPageWidthMM,
-                               double nPageHeightMM)
-    : m_impl(std::make_unique<Impl>(rPackage, nPageIndex, nPageWidthMM, nPageHeightMM))
+                               double nPageHeightMM, sal_Int32 nDPIX, sal_Int32 nDPIY)
+    : m_impl(std::make_unique<Impl>(rPackage, nPageIndex, nPageWidthMM, nPageHeightMM, nDPIX,
+                                   nDPIY))
 {
 }
 

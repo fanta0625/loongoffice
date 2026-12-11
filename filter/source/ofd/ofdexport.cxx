@@ -771,7 +771,11 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
                     bPageOpen = false;
                     aPackage.endPage();
                 });
-                MetaFileMapper aMapper(aPackage, nExportedPages, nWidthMM, nHeightMM);
+                // The recording device knows its own resolution; the text
+                // decoration metrics of VCL are computed from whole device
+                // pixels of it, so the mapper needs the same numbers.
+                MetaFileMapper aMapper(aPackage, nExportedPages, nWidthMM, nHeightMM,
+                                       aDevice->GetDPIX(), aDevice->GetDPIY());
                 nObjects = aMapper.map(aMetaFile);
                 bPageOpen = false;
                 aPackage.endPage();

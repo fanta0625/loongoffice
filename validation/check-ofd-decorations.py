@@ -133,6 +133,10 @@ def assign_paths(runs, paths):
 CASES = {
     'UNDERLINE-SINGLE': dict(kind='underline', paths=1, dashes=0),
     'UNDERLINE-DOUBLE': dict(kind='underline', paths=2, dashes=0),
+    # The two lines of a small double underline keep the gap VCL derives from the
+    # resolution of the recording device (5 pixels at 720 dpi, 0.176 mm); the
+    # historical 1/300 inch pixel produced 0.169 mm for the whole line.
+    'UNDERLINE-DOUBLE-SMALL': dict(kind='underline', paths=2, dashes=0, gap=0.176),
     'UNDERLINE-DOTTED': dict(kind='underline', paths=1, dashes=2),
     'UNDERLINE-DASH': dict(kind='underline', paths=1, dashes=2, dash_style='dash'),
     'UNDERLINE-LONGDASH': dict(kind='underline', paths=1, dashes=2,
@@ -165,7 +169,8 @@ CASES = {
 }
 
 #: Cases of the Writer sample that only exist there.
-OPTIONAL = {'UNDERLINE-DASHDOTDOT', 'UNDERLINE-BOLD', 'STRIKEOUT-DOUBLE', 'ROT-CHAR-90'}
+OPTIONAL = {'UNDERLINE-DASHDOTDOT', 'UNDERLINE-BOLD', 'STRIKEOUT-DOUBLE', 'ROT-CHAR-90',
+            'UNDERLINE-DOUBLE-SMALL'}
 
 
 def check_page(content, required=None):
@@ -253,6 +258,13 @@ def check_page(content, required=None):
             if 'height' in expectation and lines[0].boundary[3] < expectation['height']:
                 problems.append(f'{marker}: line height {lines[0].boundary[3]:.3f} mm, '
                                 f'expected more than {expectation["height"]}')
+            if 'gap' in expectation and len(lines) >= 2:
+                # Distance between the two lines of a double line, edge to edge.
+                gap = (middle(lines[1]) - middle(lines[0])
+                       - float(lines[0].attributes.get('LineWidth', '0')))
+                if gap < expectation['gap'] - 0.005:
+                    problems.append(f'{marker}: double line gap {gap:.3f} mm, '
+                                    f'expected at least {expectation["gap"]}')
             if kind == 'underline':
                 thickness = float(lines[0].attributes.get('LineWidth', '0'))
                 if thickness <= 0:

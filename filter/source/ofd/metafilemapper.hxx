@@ -22,12 +22,19 @@ class Package;
     implementation, which paints into an output device; recording that device
     into a GDIMetaFile yields the vector drawing operations the OFD package
     needs.  Units of the recording are converted to millimetres using the map
-    mode in effect for each action. */
+    mode in effect for each action.
+
+    nDPIX and nDPIY are the resolution of the device the page was recorded on.
+    VCL computes the thickness and the offsets of the text decorations from the
+    font metrics in whole device pixels of that device, so the export needs to
+    know it to place underlines and strikeouts the way the recording did; 0
+    keeps the historical 300 dpi approximation for callers that only replay a
+    metafile. */
 class SAL_DLLPUBLIC MetaFileMapper
 {
 public:
     MetaFileMapper(Package& rPackage, sal_Int32 nPageIndex, double nPageWidthMM,
-                   double nPageHeightMM);
+                   double nPageHeightMM, sal_Int32 nDPIX = 0, sal_Int32 nDPIY = 0);
     ~MetaFileMapper();
     MetaFileMapper(MetaFileMapper const&) = delete;
     MetaFileMapper& operator=(MetaFileMapper const&) = delete;

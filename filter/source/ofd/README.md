@@ -255,7 +255,10 @@ RTL run 的细节：
 
 VCL 在 `OutputDevice::ImplDrawTextLines()` 里把下划线、删除线、上划线直接画到设备，不生成 `MetaTextLineAction`，因此这些装饰只能从 `FONT` 动作里的字体属性还原。映射器不依赖固定偏移，而是按字体度量计算（`TextLineMetrics`）：
 
-- 线厚、偏移、双线间距来自 `FontMetricData::ImplInitTextLineSize()` / `ImplInitAboveTextLineSize()` 的公式，用 `FontMetric`（1/100 mm）的升部、降部和内部行距换算到毫米；公式里“1 个设备像素”的常量取 1/300 英寸（约 0.085 mm），因此结果与分辨率无关。
+- 线厚、偏移、双线间距来自 `FontMetricData::ImplInitTextLineSize()` / `ImplInitAboveTextLineSize()` 的公式。公式里的单位是**录制设备的整数像素**，所以映射器额外用一个与录制设备同分辨率的 `VirtualDevice`（`SetReferenceDevice(GetDPIX(), GetDPIY())`）+ `MapMode(MapPixel)` 取整数字体度量，算出整数 `nLineHeight=((descent*25)+50)/100`、`nBLineHeight=((descent*50)+50)/100`（与单线相等时 +1）、`n2LineHeight=((descent*16)+50)/100`、`nMin2LineDY=1+DPIY/150`、`underlineOffset=descent/2+1`，再乘 `25.4/DPI` 换算成毫米。`ofdexport` 传录制设备的 `GetDPIX()/GetDPIY()`（W1 之后是 720 dpi 参考设备），因此 6 pt 这类小字号的双下划线间距是 VCL 在 720 dpi 下的 5 像素（0.1764 mm），而不是把 1 个像素当成 1/300 英寸得到的 0.169 mm。
+- 没有录制分辨率时（只重放 metafile 的调用方、单元测试的默认构造）保留历史上的毫米公式：`FontMetric`（1/100 mm）的升部、降部、内部行距直接参与运算，“1 个设备像素”取 1/300 英寸，输出与引入本能力之前逐字节相同。
+- OFD 画的是描边线，VCL 画的是一条从 `underlineOffset` 往下的矩形：线画在矩形的**中线**上（与 PDF 导出 `PDFWriterImpl::drawStraightTextLine()` 加半个线厚一致）。只在拿到录制分辨率时这样放置，历史路径仍把线画在矩形上边缘。
+- 波浪线不参与像素度量：它的线厚固定 1/300 英寸（VCL 用 `DPI/300` 像素）、峰谷高度取毫米度量，位置沿用历史值。
 - 线的横向范围来自本次 run 的实际 advance（`TEXTARRAY` 的 dx 数组，缺失时用同字体度量），`IsWordLineMode()` 时按空格切分为每个单词一段。
 - 下划线在 `Font::IsUnderlineAbove()`（竖排日文）时改用“上方”的一组度量，画在基线以上，与 `ImplDrawTextLines()` 传给 `ImplDrawTextLine()` 的 `bUnderlineAbove` 一致；其余情况画在基线以下。
 - 装饰几何先在文字局部坐标（基线为原点、Y 向下）生成，再用字体 `Orientation` 旋转并平移到基线，旋转文字的装饰与文字保持同一方向。
@@ -387,10 +390,10 @@ Doc_0/Res/image_N.png
 - 位图填充（`draw:fill="bitmap"`）是 VCL 逐瓦片重放的：Draw/Impress 的一个 75 × 65 mm 位图填充块记录成约 200 个位图动作，导出就得到同样多的 `ImageObject`（资源按内容去重，对象数不变）。像素与 PDF 一致，只是页面 XML 变大；要减少对象数得在录制侧把填充整理成一张图，导出层不做启发式合并。
 - 文本装饰：
   - Writer 没有删除线颜色（`SvxCrossedOutItem` 只有样式），ODF 也会丢掉 `style:text-line-through-color`；删除线因此始终用文字颜色，与 Writer 自己的 PDF 一致。
-  - 波浪线用三角波折线近似 VCL 的逐像素折线：幅度与 VCL 的度量值一致（HarfBuzz 字体为 2 倍下划线厚，其余为降部一半），水平周期按 1/300 英寸的像素常量取 `2*(峰谷高 + 2 像素)`，与 PDF 的差异在 25% 以内。双线在小字号（如 6 pt）时两条线的间距按同一像素常量变大，渲染时可能连成一条；VCL 用目标设备像素计算，差异不超过一个像素。
+  - 波浪线用三角波折线近似 VCL 的逐像素折线：幅度与 VCL 的度量值一致（HarfBuzz 字体为 2 倍下划线厚，其余为降部一半），水平周期按 1/300 英寸的像素常量取 `2*(峰谷高 + 2 像素)`，与 PDF 的差异在 25% 以内。波浪线不参与录制设备像素的换算，因此与小字号双线不同，它的几何与分辨率无关。
   - 着重号、阴影、浮雕都用矢量几何实现，不触发局部栅格化；只有 `GetTextOutlines()` 失败（位图字体）时记录 `text-decoration` / `text-outline` 降级并省略那一副本。
   - Impress 自己的 PDF 导出对空心字不画着重号（drawinglayer 的轮廓图元不带着重号），OFD 按字体属性照常输出，所以这一种情况比同一次导出的 PDF 多着重号；Writer 的 PDF 两种都有。
-  - 虚线/点线的几何按 VCL `ImplDrawStraightTextLine()` 的常量换算：点线为“线厚实、线厚空”，虚线 1 mm / 0.5 mm，长虚线 2 mm / 1 mm，点划线、双点划线按同一段序；线厚本身来自字体度量（HarfBuzz 的 OpenType underline 度量或 `ImplInitTextLineSize()` 的回退公式）。
+  - 虚线/点线的几何按 VCL `ImplDrawStraightTextLine()` 的常量换算：点线为“线厚实、线厚空”，虚线 1 mm / 0.5 mm，长虚线 2 mm / 1 mm，点划线、双点划线按同一段序；线厚本身来自字体度量（HarfBuzz 的 OpenType underline 度量或 `ImplInitTextLineSize()` 的回退公式）。这些横向常量与设备分辨率无关（VCL 自己也把它们算成毫米），只有线厚随录制设备的像素变化。
   - 空心字（`IsOutline`）的 run 以前只有字形轮廓；VCL 在 `ImplDrawTextDirect()` 里对空心字同样调用 `ImplDrawTextLines()` 与 `ImplDrawEmphasisMarks()`，所以现在轮廓路径之外也会输出装饰线与着重号，阴影/浮雕的偏移副本则再画一次轮廓（不是填充）。
   - 旋转的 run（Writer 的 `style:text-rotation-angle`、Draw/Impress 的旋转文字）用 `Boundary` + `CTM` 定位：本地盒先按旋转后的包围盒平移，平移量再从页面坐标反旋回本地坐标，因此本地几何仍在 `[0,width]×[0,height]` 内，装饰（页面坐标）与文字（CTM 坐标）落在同一个区域（`DecorationTest::testRotatedTextPlacement`）。
   - 竖排日文（`Font::IsVertical()` + 日文）的下划线按 VCL 的 `Font::IsUnderlineAbove()` 用“上方”度量画在基线以上；竖排 run 的文字改用 `ReadDirection`/`DeltaY` 后，装饰几何仍按记录的字体方向绕基线旋转（列的方向），CJK 竖排的“上划线在右侧”语义没有单独实现。
@@ -448,12 +451,16 @@ make CppunitTest_filter_ofd
 #   DecorationTest          Writer twip 页面下的单/双/点线/虚线/波浪线、颜色、
 #                           TEXTLINE 动作、逐词模式、着重号、阴影、浮雕、文字背景、旋转、
 #                           空心字的装饰线/着重号/文字背景、竖排日文的上方下划线、
-#                           旋转 run 的 Boundary/CTM 与装饰位置一致
+#                           旋转 run 的 Boundary/CTM 与装饰位置一致、
+#                           720 dpi 录制设备下的 6 pt 双线间距（≥5 px = 0.176 mm）、
+#                           14 pt 单/粗/点线的线厚与偏移、96 dpi 的每像素最少间距、
+#                           无分辨率时的历史毫米值
 make CppunitTest_filter_ofd
 
 # 三组件端到端：Writer/Calc/Impress 样张（validation/make-decoration-samples.py）
-# → OFD + 原生 PDF，检查每个装饰对应的 PathObject（线型/颜色/位置/条数）与页数，
-# 并在 96/144 dpi 下用 ofd-engine 与 poppler 渲染比较（尺寸差 1 px 时取公共区域）
+# → OFD + 原生 PDF，检查每个装饰对应的 PathObject（线型/颜色/位置/条数、6 pt 双线
+# 的间距）与页数，并在 96/144 dpi 下用 ofd-engine 与 poppler 渲染比较
+# （尺寸差 1 px 时取公共区域）
 #   PROGRAM=<build tree>/instdir/program  使用另一棵构建树的 soffice
 validation/run-ofd-decorations.sh /tmp/decor-accept
 
@@ -482,7 +489,8 @@ make CppunitTest_filter_ofd
 
 # Draw 端到端：三份 Draw 样张 → OFD + 原生 PDF
 #   装饰  validation/make-decoration-samples.py draw（下划线/删除线/上划线/
-#         着重号/阴影/浮雕/空心字，22 个用例，check-ofd-decorations.py）、
+#         着重号/阴影/浮雕/空心字，22 个用例，check-ofd-decorations.py；6 pt 双下划线
+#         是 Writer 专有的用例）、
 #   图元  validation/make-draw-samples.py（字符缩放 100/50/150/58 %、字符背景、
 #         实线/发丝线/点线/虚线/点划线/双点划线/粗线、线性/放射/轴向渐变
 #         （连续矩形渐变是 PathObject + AxialShd/RadialShd）、网纹/位图填充
