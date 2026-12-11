@@ -75,6 +75,49 @@ std::vector<double> numbers(std::string_view rText)
     return aValues;
 }
 
+/// Numbers of the quoted attribute rName, nOccurrence starting at 0.
+std::vector<double> attribute(const std::string& rXml, std::string_view rName,
+                              size_t nOccurrence = 0)
+{
+    const std::string aSearch = std::string(rName) + "=\"";
+    size_t nPosition = 0;
+    for (size_t nFound = 0; nFound <= nOccurrence; ++nFound)
+    {
+        nPosition = rXml.find(aSearch, nPosition);
+        if (nPosition == std::string::npos)
+            return {};
+        nPosition += aSearch.size();
+    }
+    const size_t nEnd = rXml.find('"', nPosition);
+    if (nEnd == std::string::npos)
+        return {};
+    return numbers(std::string_view(rXml).substr(nPosition, nEnd - nPosition));
+}
+
+/// Text of the first <ofd:Name>...</ofd:Name> element of a page.
+std::string elementText(const std::string& rXml, std::string_view rName)
+{
+    const std::string aOpen = "<ofd:" + std::string(rName);
+    const size_t nStart = rXml.find(aOpen);
+    if (nStart == std::string::npos)
+        return {};
+    const std::string aClose = "</ofd:" + std::string(rName) + ">";
+    size_t nEnd = rXml.find(aClose, nStart);
+    if (nEnd == std::string::npos)
+        return {};
+    nEnd += aClose.size();
+    return rXml.substr(nStart, nEnd - nStart);
+}
+
+size_t countOf(const std::string& rText, std::string_view rNeedle)
+{
+    size_t nCount = 0;
+    for (size_t nPosition = rText.find(rNeedle); nPosition != std::string::npos;
+         nPosition = rText.find(rNeedle, nPosition + 1))
+        ++nCount;
+    return nCount;
+}
+
 /// Boundary attributes of every image object in a page.
 std::vector<Boundary> imageBoundaries(const std::string& rPage)
 {
@@ -105,7 +148,72 @@ std::vector<Boundary> imageBoundaries(const std::string& rPage)
     return aBoundaries;
 }
 
-std::string exportPackage(const GDIMetaFile& rPage)
+/// Boundary of the first path object of a page.
+Boundary pathBoundary(const std::string& rPage)
+{
+    Boundary aBoundary;
+    const size_t nStart = rPage.find("<ofd:PathObject");
+    if (nStart == std::string::npos)
+        return aBoundary;
+    const size_t nEnd = rPage.find('>', nStart);
+    if (nEnd == std::string::npos)
+        return aBoundary;
+    const std::vector<double> aValues
+        = attribute(rPage.substr(nStart, nEnd - nStart), "Boundary");
+    if (aValues.size() == 4)
+        aBoundary = { aValues[0], aValues[1], aValues[2], aValues[3] };
+    return aBoundary;
+}
+
+/// One parsed ofd:AxialShd / ofd:RadialShd of a page.
+struct Shading
+{
+    bool found = false;
+    bool radial = false;
+    std::vector<double> start;
+    std::vector<double> end;
+    double startRadius = -1.0;
+    double endRadius = -1.0;
+    /// One entry per stop: the offset and the colour channels.
+    std::vector<double> offsets;
+    std::vector<std::vector<double>> colors;
+};
+
+Shading parseShading(const std::string& rPage)
+{
+    Shading aShading;
+    std::string aText = elementText(rPage, "RadialShd");
+    if (!aText.empty())
+        aShading.radial = true;
+    else
+        aText = elementText(rPage, "AxialShd");
+    if (aText.empty())
+        return aShading;
+    aShading.found = true;
+    aShading.start = attribute(aText, "StartPoint");
+    aShading.end = attribute(aText, "EndPoint");
+    if (aShading.radial)
+    {
+        const std::vector<double> aStartRadius = attribute(aText, "StartRadius");
+        const std::vector<double> aEndRadius = attribute(aText, "EndRadius");
+        if (!aStartRadius.empty())
+            aShading.startRadius = aStartRadius[0];
+        if (!aEndRadius.empty())
+            aShading.endRadius = aEndRadius[0];
+    }
+    for (size_t i = 0;; ++i)
+    {
+        const std::vector<double> aOffset = attribute(aText, "Position", i);
+        if (aOffset.empty())
+            break;
+        aShading.offsets.push_back(aOffset[0]);
+        aShading.colors.push_back(attribute(aText, "Value", i));
+    }
+    return aShading;
+}
+
+std::string exportPackage(const GDIMetaFile& rPage,
+                          std::vector<filter::ofd::Package::Warning>* pWarnings = nullptr)
 {
     utl::TempFileNamed aTarget;
     aTarget.EnableKillingFile();
@@ -115,6 +223,8 @@ std::string exportPackage(const GDIMetaFile& rPage)
     filter::ofd::MetaFileMapper aMapper(aPackage, 0, 210.0, 297.0);
     aMapper.map(rPage);
     aPackage.endPage();
+    if (pWarnings)
+        *pWarnings = aPackage.getWarnings();
 
     OUString aError;
     if (!aPackage.store(aTarget.GetURL(), aError))
@@ -126,34 +236,26 @@ std::string exportPackage(const GDIMetaFile& rPage)
     return aPackageContent;
 }
 
-Gradient linearGradient()
+Gradient linearGradient(Degree10 nAngle = Degree10(0))
 {
     Gradient aGradient(css::awt::GradientStyle::GradientStyle_LINEAR, ::Color(0xff, 0x00, 0x00),
                        ::Color(0x00, 0x00, 0xff));
+    aGradient.SetAngle(nAngle);
+    return aGradient;
+}
+
+Gradient styleGradient(css::awt::GradientStyle eStyle)
+{
+    Gradient aGradient(eStyle, ::Color(0xff, 0x00, 0x00), ::Color(0x00, 0x00, 0xff));
     aGradient.SetAngle(Degree10(0));
     return aGradient;
 }
 
-/** Records a gradient in 1/100 mm behind a rectangular clip. */
-GDIMetaFile clippedGradientPage(const tools::Rectangle& rClip, const tools::Rectangle& rRect)
-{
-    ScopedVclPtrInstance<VirtualDevice> aDevice;
-    aDevice->SetOutputSizePixel(Size(1200, 1200));
-
-    GDIMetaFile aPage;
-    aPage.Record(aDevice.get());
-    aDevice->Push();
-    aDevice->SetMapMode(MapMode(MapUnit::Map100thMM));
-    aDevice->IntersectClipRegion(vcl::Region(rClip));
-    aDevice->DrawGradient(rRect, linearGradient());
-    aDevice->Pop();
-    aPage.Stop();
-    return aPage;
-}
-
-/** Records a gradient in 1/100 mm, optionally with a translated map mode like
-    a chart does for its contents. */
-GDIMetaFile gradientPage(const tools::Rectangle& rRect, const Point& rOrigin = Point())
+/// Records one gradient in 1/100 mm, optionally behind a rectangular clip and
+/// with a translated map mode like a chart does for its contents.
+GDIMetaFile gradientPage(const tools::Rectangle& rRect, const Gradient& rGradient,
+                         const Point& rOrigin = Point(),
+                         const tools::Rectangle* pClip = nullptr)
 {
     ScopedVclPtrInstance<VirtualDevice> aDevice;
     aDevice->SetOutputSizePixel(Size(1200, 1200));
@@ -162,7 +264,9 @@ GDIMetaFile gradientPage(const tools::Rectangle& rRect, const Point& rOrigin = P
     aPage.Record(aDevice.get());
     aDevice->Push();
     aDevice->SetMapMode(MapMode(MapUnit::Map100thMM, rOrigin, Fraction(1), Fraction(1)));
-    aDevice->DrawGradient(rRect, linearGradient());
+    if (pClip)
+        aDevice->IntersectClipRegion(vcl::Region(*pClip));
+    aDevice->DrawGradient(rRect, rGradient);
     aDevice->Pop();
     aPage.Stop();
     return aPage;
@@ -253,100 +357,53 @@ GDIMetaFile scaledMaskPartPage()
     return aPage;
 }
 
+/** A page whose only content is a rectangular gradient inside a float
+    transparent group with a uniform 50 % mask. */
+GDIMetaFile gradientInGroupPage()
+{
+    const tools::Rectangle aGroup(Point(2000, 3000), Size(4000, 5000));
+    GDIMetaFile aContent;
+    aContent.SetPrefMapMode(
+        MapMode(MapUnit::Map100thMM, aGroup.TopLeft(), Fraction(1), Fraction(1)));
+    aContent.SetPrefSize(aGroup.GetSize());
+    aContent.AddAction(
+        new MetaGradientAction(tools::Rectangle(Point(2000, 3000), Size(2000, 1000)),
+                               linearGradient()));
+
+    Gradient aMask(css::awt::GradientStyle::GradientStyle_LINEAR, ::Color(128, 128, 128),
+                   ::Color(128, 128, 128));
+    aMask.SetSteps(2);
+
+    GDIMetaFile aPage;
+    aPage.SetPrefMapMode(MapMode(MapUnit::Map100thMM));
+    aPage.SetPrefSize(Size(21000, 29700));
+    aPage.AddAction(
+        new MetaFloatTransparentAction(aContent, aGroup.TopLeft(), aGroup.GetSize(), aMask));
+    return aPage;
+}
+
+/// Gradients OFD cannot express as a shading keep the raster fallback.
 class RasterFallbackTest : public test::BootstrapFixture
 {
 public:
-    void testGradientUsesActionRectangle();
-    void testGradientUsesMapModeOrigin();
-    void testGradientIntersectsActionRectangleWithClip();
     void testGradientExUsesPolygonBounds();
     void testHatchUsesPolygonBounds();
     void testMaskScaleUsesActionRectangle();
     void testMaskScalePartUsesDestinationRectangle();
+    void testSteppedGradientStaysRaster();
+    void testRectangularStyleGradientStaysRaster();
+    void testEllipticalGradientStaysRaster();
 
     CPPUNIT_TEST_SUITE(RasterFallbackTest);
-    CPPUNIT_TEST(testGradientUsesActionRectangle);
-    CPPUNIT_TEST(testGradientUsesMapModeOrigin);
-    CPPUNIT_TEST(testGradientIntersectsActionRectangleWithClip);
     CPPUNIT_TEST(testGradientExUsesPolygonBounds);
     CPPUNIT_TEST(testHatchUsesPolygonBounds);
     CPPUNIT_TEST(testMaskScaleUsesActionRectangle);
     CPPUNIT_TEST(testMaskScalePartUsesDestinationRectangle);
+    CPPUNIT_TEST(testSteppedGradientStaysRaster);
+    CPPUNIT_TEST(testRectangularStyleGradientStaysRaster);
+    CPPUNIT_TEST(testEllipticalGradientStaysRaster);
     CPPUNIT_TEST_SUITE_END();
 };
-
-void RasterFallbackTest::testGradientUsesActionRectangle()
-{
-    const std::string aPackage
-        = exportPackage(gradientPage(tools::Rectangle(1000, 1000, 3000, 2000)));
-    CPPUNIT_ASSERT(!aPackage.empty());
-    const std::string aPage = ofdtest::readPage(aPackage, 0);
-    CPPUNIT_ASSERT(!aPage.empty());
-
-    const std::vector<Boundary> aBoundaries = imageBoundaries(aPage);
-    CPPUNIT_ASSERT_EQUAL(size_t(1), aBoundaries.size());
-    // The gradient fills (10,10)..(30,20) mm, not the whole page or clip.
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aBoundaries[0].x, 0.02);
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aBoundaries[0].y, 0.02);
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(20.0, aBoundaries[0].width, 0.02);
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aBoundaries[0].height, 0.02);
-}
-
-void RasterFallbackTest::testGradientUsesMapModeOrigin()
-{
-    // A chart records its contents in a map mode translated to the position of
-    // the chart.  The rasterised image has to honour that origin, otherwise the
-    // gradient is moved by the offset of the chart on the page (and can even
-    // miss the image completely).
-    const std::string aPackage
-        = exportPackage(gradientPage(tools::Rectangle(1000, 1000, 3000, 2000), Point(2000, 3000)));
-    CPPUNIT_ASSERT(!aPackage.empty());
-    const std::string aPage = ofdtest::readPage(aPackage, 0);
-    CPPUNIT_ASSERT(!aPage.empty());
-
-    const std::vector<Boundary> aBoundaries = imageBoundaries(aPage);
-    CPPUNIT_ASSERT_EQUAL(size_t(1), aBoundaries.size());
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(30.0, aBoundaries[0].x, 0.02);
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(40.0, aBoundaries[0].y, 0.02);
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(20.0, aBoundaries[0].width, 0.02);
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aBoundaries[0].height, 0.02);
-
-    std::string aPng;
-    CPPUNIT_ASSERT(ofdtest::readEntry(aPackage, "Doc_0/Res/image_0.png", aPng));
-    SvMemoryStream aStream(aPng.data(), aPng.size(), StreamMode::READ);
-    vcl::PngImageReader aReader(aStream);
-    const Bitmap aBitmap = aReader.read();
-    CPPUNIT_ASSERT(!aBitmap.IsEmpty());
-    CPPUNIT_ASSERT(aBitmap.HasAlpha());
-
-    BitmapScopedReadAccess aAccess(aBitmap);
-    const Size aSize = aBitmap.GetSizePixel();
-    const Color aLeft = aAccess->GetPixel(aSize.Height() / 2, 2);
-    const Color aRight = aAccess->GetPixel(aSize.Height() / 2, aSize.Width() - 3);
-    // The origin bug left the target empty; the fixed replay covers it.
-    CPPUNIT_ASSERT(aLeft.GetAlpha() > 10);
-    CPPUNIT_ASSERT(aRight.GetAlpha() > 10);
-}
-
-void RasterFallbackTest::testGradientIntersectsActionRectangleWithClip()
-{
-    // The clip limits the affected area but is not the filled shape: the image
-    // is the intersection of clip (10,10)..(30,20) and gradient
-    // (20,15)..(50,35) mm.
-    const std::string aPackage = exportPackage(
-        clippedGradientPage(tools::Rectangle(1000, 1000, 3000, 2000),
-                            tools::Rectangle(2000, 1500, 5000, 3500)));
-    CPPUNIT_ASSERT(!aPackage.empty());
-    const std::string aPage = ofdtest::readPage(aPackage, 0);
-    CPPUNIT_ASSERT(!aPage.empty());
-
-    const std::vector<Boundary> aBoundaries = imageBoundaries(aPage);
-    CPPUNIT_ASSERT_EQUAL(size_t(1), aBoundaries.size());
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(20.0, aBoundaries[0].x, 0.02);
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(15.0, aBoundaries[0].y, 0.02);
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aBoundaries[0].width, 0.02);
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(5.0, aBoundaries[0].height, 0.02);
-}
 
 void RasterFallbackTest::testGradientExUsesPolygonBounds()
 {
@@ -414,7 +471,369 @@ void RasterFallbackTest::testMaskScalePartUsesDestinationRectangle()
     CPPUNIT_ASSERT_DOUBLES_EQUAL(40.0, aBoundaries[0].height, 0.02);
 }
 
+void RasterFallbackTest::testSteppedGradientStaysRaster()
+{
+    // GetSteps() > 0 records discrete colour bands; a shading would replace
+    // them with a continuous ramp.
+    Gradient aGradient = linearGradient();
+    aGradient.SetSteps(8);
+    const std::string aPackage
+        = exportPackage(gradientPage(tools::Rectangle(1000, 1000, 3000, 2000), aGradient));
+    CPPUNIT_ASSERT(!aPackage.empty());
+    const std::string aPage = ofdtest::readPage(aPackage, 0);
+    CPPUNIT_ASSERT(!aPage.empty());
+
+    const std::vector<Boundary> aBoundaries = imageBoundaries(aPage);
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aBoundaries.size());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aBoundaries[0].x, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aBoundaries[0].y, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(20.0, aBoundaries[0].width, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aBoundaries[0].height, 0.02);
+    CPPUNIT_ASSERT(aPage.find("<ofd:AxialShd") == std::string::npos);
+}
+
+void RasterFallbackTest::testRectangularStyleGradientStaysRaster()
+{
+    // OFD has no rectangular shading.
+    const std::string aPackage = exportPackage(
+        gradientPage(tools::Rectangle(1000, 1000, 3000, 2000),
+                     styleGradient(css::awt::GradientStyle::GradientStyle_RECT)));
+    CPPUNIT_ASSERT(!aPackage.empty());
+    const std::string aPage = ofdtest::readPage(aPackage, 0);
+    CPPUNIT_ASSERT(!aPage.empty());
+
+    CPPUNIT_ASSERT_EQUAL(size_t(1), imageBoundaries(aPage).size());
+    CPPUNIT_ASSERT(aPage.find("<ofd:AxialShd") == std::string::npos);
+    CPPUNIT_ASSERT(aPage.find("<ofd:RadialShd") == std::string::npos);
+}
+
+void RasterFallbackTest::testEllipticalGradientStaysRaster()
+{
+    const std::string aPackage = exportPackage(
+        gradientPage(tools::Rectangle(1000, 1000, 3000, 2000),
+                     styleGradient(css::awt::GradientStyle::GradientStyle_ELLIPTICAL)));
+    CPPUNIT_ASSERT(!aPackage.empty());
+    const std::string aPage = ofdtest::readPage(aPackage, 0);
+    CPPUNIT_ASSERT(!aPage.empty());
+
+    CPPUNIT_ASSERT_EQUAL(size_t(1), imageBoundaries(aPage).size());
+    CPPUNIT_ASSERT(aPage.find("<ofd:RadialShd") == std::string::npos);
+}
+
+/** Continuous rectangular gradients are a path filled with an OFD shading. */
+class VectorGradientTest : public test::BootstrapFixture
+{
+public:
+    void testLinearGradientDirections();
+    void testAxialGradientIsMirrored();
+    void testRadialGradientSpansTheDiagonal();
+    void testRadialGradientFollowsOffset();
+    void testBorderBecomesAStopOffset();
+    void testIntensityScalesTheStopColours();
+    void testMapModeOriginMovesTheShading();
+    void testClipKeepsTheShadedArea();
+    void testGradientOutsideTheClipIsDropped();
+    void testGradientInsideATransparentGroup();
+
+    CPPUNIT_TEST_SUITE(VectorGradientTest);
+    CPPUNIT_TEST(testLinearGradientDirections);
+    CPPUNIT_TEST(testAxialGradientIsMirrored);
+    CPPUNIT_TEST(testRadialGradientSpansTheDiagonal);
+    CPPUNIT_TEST(testRadialGradientFollowsOffset);
+    CPPUNIT_TEST(testBorderBecomesAStopOffset);
+    CPPUNIT_TEST(testIntensityScalesTheStopColours);
+    CPPUNIT_TEST(testMapModeOriginMovesTheShading);
+    CPPUNIT_TEST(testClipKeepsTheShadedArea);
+    CPPUNIT_TEST(testGradientOutsideTheClipIsDropped);
+    CPPUNIT_TEST(testGradientInsideATransparentGroup);
+    CPPUNIT_TEST_SUITE_END();
+
+private:
+    static std::string exportShadedPage(const tools::Rectangle& rRect, const Gradient& rGradient,
+                                        const Point& rOrigin = Point(),
+                                        const tools::Rectangle* pClip = nullptr);
+};
+
+std::string VectorGradientTest::exportShadedPage(const tools::Rectangle& rRect,
+                                                 const Gradient& rGradient, const Point& rOrigin,
+                                                 const tools::Rectangle* pClip)
+{
+    const std::string aPackage = exportPackage(gradientPage(rRect, rGradient, rOrigin, pClip));
+    CPPUNIT_ASSERT(!aPackage.empty());
+    const std::string aPage = ofdtest::readPage(aPackage, 0);
+    CPPUNIT_ASSERT(!aPage.empty());
+    return aPage;
+}
+
+void VectorGradientTest::testLinearGradientDirections()
+{
+    // The gradient fills (10,10)..(30,20) mm; VCL runs a LINEAR gradient from
+    // the top to the bottom of its rectangle and turns that axis by the angle,
+    // counter clockwise in the Y down page coordinate system.
+    const tools::Rectangle aRect(1000, 1000, 3000, 2000);
+    struct
+    {
+        Degree10 angle;
+        double startX;
+        double startY;
+        double endX;
+        double endY;
+    } const aCases[] = {
+        { Degree10(0), 10.0, 0.0, 10.0, 10.0 }, // top to bottom
+        { Degree10(900), 0.0, 5.0, 20.0, 5.0 }, // left to right
+        { Degree10(1800), 10.0, 10.0, 10.0, 0.0 }, // bottom to top
+        { Degree10(2700), 20.0, 5.0, 0.0, 5.0 }, // right to left
+    };
+
+    for (const auto& rCase : aCases)
+    {
+        const std::string aPage = exportShadedPage(aRect, linearGradient(rCase.angle));
+
+        // The gradient is a fill of a path, not an image any more.
+        CPPUNIT_ASSERT_EQUAL(size_t(0), imageBoundaries(aPage).size());
+        CPPUNIT_ASSERT_EQUAL(size_t(1), countOf(aPage, "<ofd:PathObject"));
+        CPPUNIT_ASSERT(aPage.find("Fill=\"true\"") != std::string::npos);
+        CPPUNIT_ASSERT(aPage.find("Stroke=\"false\"") != std::string::npos);
+        // The shading is the fill colour of the path and carries the ofd prefix
+        // once: a doubled element prefix is not valid XML.
+        CPPUNIT_ASSERT(aPage.find("<ofd:FillColor><ofd:AxialShd") != std::string::npos);
+        CPPUNIT_ASSERT(aPage.find("<ofd:<ofd:") == std::string::npos);
+
+        const Boundary aBoundary = pathBoundary(aPage);
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aBoundary.x, 0.02);
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aBoundary.y, 0.02);
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(20.0, aBoundary.width, 0.02);
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aBoundary.height, 0.02);
+
+        const Shading aShading = parseShading(aPage);
+        CPPUNIT_ASSERT(aShading.found);
+        CPPUNIT_ASSERT(!aShading.radial);
+        CPPUNIT_ASSERT_EQUAL(size_t(2), aShading.start.size());
+        CPPUNIT_ASSERT_EQUAL(size_t(2), aShading.end.size());
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(rCase.startX, aShading.start[0], 0.02);
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(rCase.startY, aShading.start[1], 0.02);
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(rCase.endX, aShading.end[0], 0.02);
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(rCase.endY, aShading.end[1], 0.02);
+
+        // Start colour at the start point, end colour at the end point.
+        CPPUNIT_ASSERT_EQUAL(size_t(2), aShading.offsets.size());
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aShading.offsets[0], 0.001);
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(1.0, aShading.offsets[1], 0.001);
+        CPPUNIT_ASSERT_EQUAL(size_t(3), aShading.colors[0].size());
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(255.0, aShading.colors[0][0], 0.01);
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aShading.colors[0][2], 0.01);
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aShading.colors[1][0], 0.01);
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(255.0, aShading.colors[1][2], 0.01);
+    }
+}
+
+void VectorGradientTest::testAxialGradientIsMirrored()
+{
+    // VCL mirrors an AXIAL gradient: the end colour is on both ends and the
+    // start colour in the middle of the same axis.
+    const std::string aPage
+        = exportShadedPage(tools::Rectangle(1000, 1000, 3000, 2000),
+                           styleGradient(css::awt::GradientStyle::GradientStyle_AXIAL));
+
+    CPPUNIT_ASSERT_EQUAL(size_t(0), imageBoundaries(aPage).size());
+    const Shading aShading = parseShading(aPage);
+    CPPUNIT_ASSERT(aShading.found);
+    CPPUNIT_ASSERT(!aShading.radial);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aShading.start[0], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aShading.start[1], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aShading.end[0], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aShading.end[1], 0.02);
+
+    CPPUNIT_ASSERT_EQUAL(size_t(3), aShading.offsets.size());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aShading.offsets[0], 0.001);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.5, aShading.offsets[1], 0.001);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(1.0, aShading.offsets[2], 0.001);
+    // End colour (blue) at both ends, start colour (red) in the middle.
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(255.0, aShading.colors[0][2], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aShading.colors[0][0], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(255.0, aShading.colors[1][0], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aShading.colors[1][2], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(255.0, aShading.colors[2][2], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aShading.colors[2][0], 0.01);
+}
+
+void VectorGradientTest::testRadialGradientSpansTheDiagonal()
+{
+    // A RADIAL gradient is a circle in the centre of the rectangle, its radius
+    // is half the diagonal, the start colour is at the outer edge and the end
+    // colour in the centre.
+    const std::string aPage
+        = exportShadedPage(tools::Rectangle(1000, 1000, 3000, 2000),
+                           styleGradient(css::awt::GradientStyle::GradientStyle_RADIAL));
+
+    CPPUNIT_ASSERT_EQUAL(size_t(0), imageBoundaries(aPage).size());
+    const Shading aShading = parseShading(aPage);
+    CPPUNIT_ASSERT(aShading.found);
+    CPPUNIT_ASSERT(aShading.radial);
+    // Centre of the rect: (20, 15) mm, which is (10, 5) mm local.
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aShading.start[0], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(5.0, aShading.start[1], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aShading.end[0], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(5.0, aShading.end[1], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aShading.startRadius, 0.001);
+    // hypot(20.01, 10.01) / 2 = 11.185 mm.
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(11.185, aShading.endRadius, 0.02);
+
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aShading.offsets.size());
+    // End colour in the centre, start colour at the outer edge.
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aShading.offsets[0], 0.001);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(1.0, aShading.offsets[1], 0.001);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(255.0, aShading.colors[0][2], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(255.0, aShading.colors[1][0], 0.01);
+}
+
+void VectorGradientTest::testRadialGradientFollowsOffset()
+{
+    // OfsX/OfsY move the centre of a radial gradient inside the rectangle.
+    Gradient aGradient = styleGradient(css::awt::GradientStyle::GradientStyle_RADIAL);
+    aGradient.SetOfsX(25);
+    aGradient.SetOfsY(75);
+    const std::string aPage
+        = exportShadedPage(tools::Rectangle(1000, 1000, 3000, 2000), aGradient);
+
+    const Shading aShading = parseShading(aPage);
+    CPPUNIT_ASSERT(aShading.radial);
+    // (1000 + 2001 * 25 / 100) / 100 = 15 mm, (1000 + 1001 * 75 / 100) / 100 = 17.5 mm.
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(5.0, aShading.start[0], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(7.5, aShading.start[1], 0.02);
+}
+
+void VectorGradientTest::testBorderBecomesAStopOffset()
+{
+    // Border keeps the outer band in the colour of that end; the band is
+    // Border/100 of the gradient axis for LINEAR and Border/200 for AXIAL.
+    Gradient aLinear = linearGradient();
+    aLinear.SetBorder(25);
+    const Shading aLinearShading
+        = parseShading(exportShadedPage(tools::Rectangle(1000, 1000, 3000, 2000), aLinear));
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aLinearShading.offsets.size());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.25, aLinearShading.offsets[0], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(1.0, aLinearShading.offsets[1], 0.01);
+    // The band carries the start colour.
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(255.0, aLinearShading.colors[0][0], 0.01);
+
+    Gradient aAxial = styleGradient(css::awt::GradientStyle::GradientStyle_AXIAL);
+    aAxial.SetBorder(50);
+    const Shading aAxialShading
+        = parseShading(exportShadedPage(tools::Rectangle(1000, 1000, 3000, 2000), aAxial));
+    CPPUNIT_ASSERT_EQUAL(size_t(3), aAxialShading.offsets.size());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.25, aAxialShading.offsets[0], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.5, aAxialShading.offsets[1], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.75, aAxialShading.offsets[2], 0.01);
+    // Both ends keep the end colour of the mirrored gradient.
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(255.0, aAxialShading.colors[0][2], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(255.0, aAxialShading.colors[2][2], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(255.0, aAxialShading.colors[1][0], 0.01);
+}
+
+void VectorGradientTest::testIntensityScalesTheStopColours()
+{
+    // VCL scales the channels of the stop colours with the intensity, with an
+    // integer division: 255 * 50 / 100 = 127 and 255 * 40 / 100 = 102.
+    Gradient aGradient = linearGradient();
+    aGradient.SetStartIntensity(50);
+    aGradient.SetEndIntensity(40);
+    const Shading aShading
+        = parseShading(exportShadedPage(tools::Rectangle(1000, 1000, 3000, 2000), aGradient));
+
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aShading.colors.size());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(127.0, aShading.colors[0][0], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aShading.colors[0][1], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(102.0, aShading.colors[1][2], 0.01);
+}
+
+void VectorGradientTest::testMapModeOriginMovesTheShading()
+{
+    // A chart records its contents in a map mode translated to the position of
+    // the chart.  The object moves with that origin, the shading stays local to
+    // the object.
+    const std::string aPage
+        = exportShadedPage(tools::Rectangle(1000, 1000, 3000, 2000), linearGradient(),
+                           Point(2000, 3000));
+
+    const Boundary aBoundary = pathBoundary(aPage);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(30.0, aBoundary.x, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(40.0, aBoundary.y, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(20.0, aBoundary.width, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aBoundary.height, 0.02);
+
+    const Shading aShading = parseShading(aPage);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aShading.start[0], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aShading.start[1], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aShading.end[0], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aShading.end[1], 0.02);
+}
+
+void VectorGradientTest::testClipKeepsTheShadedArea()
+{
+    // The clip limits the painted area but is not the filled shape: the path
+    // keeps the rectangle of the action and the clip is written next to it, so
+    // that the shading keeps its position inside the rectangle.
+    const std::string aPage
+        = exportShadedPage(tools::Rectangle(2000, 1500, 5000, 3500), linearGradient(), Point(),
+                           new tools::Rectangle(1000, 1000, 3000, 2000));
+
+    CPPUNIT_ASSERT_EQUAL(size_t(0), imageBoundaries(aPage).size());
+    const Boundary aBoundary = pathBoundary(aPage);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(20.0, aBoundary.x, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(15.0, aBoundary.y, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(30.0, aBoundary.width, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(20.0, aBoundary.height, 0.02);
+    CPPUNIT_ASSERT(aPage.find("<ofd:Clips>") != std::string::npos);
+
+    // The axis belongs to the whole rectangle, not to the visible part.
+    const Shading aShading = parseShading(aPage);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(15.0, aShading.start[0], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aShading.start[1], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(15.0, aShading.end[0], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(20.0, aShading.end[1], 0.02);
+}
+
+void VectorGradientTest::testGradientOutsideTheClipIsDropped()
+{
+    // A gradient that is completely clipped paints nothing: no image, no path,
+    // and the reason is reported.
+    std::vector<filter::ofd::Package::Warning> aWarnings;
+    const std::string aPackage = exportPackage(
+        gradientPage(tools::Rectangle(4000, 4000, 6000, 5000), linearGradient(), Point(),
+                     new tools::Rectangle(1000, 1000, 3000, 2000)),
+        &aWarnings);
+    CPPUNIT_ASSERT(!aPackage.empty());
+    const std::string aPage = ofdtest::readPage(aPackage, 0);
+    CPPUNIT_ASSERT(!aPage.empty());
+
+    CPPUNIT_ASSERT_EQUAL(size_t(0), imageBoundaries(aPage).size());
+    CPPUNIT_ASSERT_EQUAL(size_t(0), countOf(aPage, "<ofd:PathObject"));
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aWarnings.size());
+    CPPUNIT_ASSERT_EQUAL(u"gradient-fill"_ustr, aWarnings[0].kind);
+}
+
+void VectorGradientTest::testGradientInsideATransparentGroup()
+{
+    // A gradient of a transparency group keeps the group alpha and stays a
+    // vector object.
+    std::vector<filter::ofd::Package::Warning> aWarnings;
+    const std::string aPackage = exportPackage(gradientInGroupPage(), &aWarnings);
+    CPPUNIT_ASSERT(!aPackage.empty());
+    const std::string aPage = ofdtest::readPage(aPackage, 0);
+    CPPUNIT_ASSERT(!aPage.empty());
+
+    CPPUNIT_ASSERT_EQUAL(size_t(0), imageBoundaries(aPage).size());
+    CPPUNIT_ASSERT_EQUAL(size_t(1), countOf(aPage, "<ofd:PathObject"));
+    // The mask grey level 128 is a 50 % transparency.
+    CPPUNIT_ASSERT(aPage.find("Alpha=\"127\"") != std::string::npos);
+    const Shading aShading = parseShading(aPage);
+    CPPUNIT_ASSERT(aShading.found);
+    CPPUNIT_ASSERT(aWarnings.empty());
+}
+
 CPPUNIT_TEST_SUITE_REGISTRATION(RasterFallbackTest);
+CPPUNIT_TEST_SUITE_REGISTRATION(VectorGradientTest);
 }
 
 /* vim:set shiftwidth=4 softtabstop=4 expandtab: */

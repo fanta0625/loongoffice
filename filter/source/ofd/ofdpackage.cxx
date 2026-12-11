@@ -558,38 +558,39 @@ void appendGradient(std::string& rTarget, const Gradient& rGradient, sal_Int32 n
         rTarget += formatNumber(rGradient.endRadius, 4);
         rTarget += "\"";
     }
-    if (rGradient.extendStart)
+    // The stops are placed directly on the axis (no repetition along it), so
+    // MapType stays Direct; Extend selects whether the end colours continue
+    // beyond the first and the last stop (1 start, 2 end, 3 both).
+    rTarget += " MapType=\"Direct\"";
+    if (rGradient.extendStart && rGradient.extendEnd)
+        rTarget += " Extend=\"3\"";
+    else if (rGradient.extendStart)
         rTarget += " Extend=\"1\"";
     else if (rGradient.extendEnd)
         rTarget += " Extend=\"2\"";
     else
-        rTarget += " Extend=\"3\"";
+        rTarget += " Extend=\"0\"";
     rTarget += ">";
     for (const auto& stop : rGradient.stops)
     {
-        rTarget += "<ofd:SegmentPosition>";
-        if (stop.color.r != 0.0 || stop.color.g != 0.0 || stop.color.b != 0.0)
-        {
-            rTarget += "<ofd:Color ColorSpace=\"";
-            appendId(rTarget, nColorSpaceId);
-            rTarget += "\" Value=\"";
-            rTarget += formatNumber(std::round(stop.color.r * 255.0), 0);
-            rTarget += " ";
-            rTarget += formatNumber(std::round(stop.color.g * 255.0), 0);
-            rTarget += " ";
-            rTarget += formatNumber(std::round(stop.color.b * 255.0), 0);
-            rTarget += "\"";
-            if (stop.alpha < 1.0)
-            {
-                rTarget += " Alpha=\"";
-                rTarget += formatNumber(std::round(stop.alpha * 255.0), 0);
-                rTarget += "\"";
-            }
-            rTarget += "/>";
-        }
-        rTarget += "<ofd:Point>";
+        rTarget += "<ofd:Segment Position=\"";
         rTarget += formatNumber(std::clamp(stop.offset, 0.0, 1.0), 6);
-        rTarget += "</ofd:Point></ofd:SegmentPosition>";
+        rTarget += "\"><ofd:Color ColorSpace=\"";
+        appendId(rTarget, nColorSpaceId);
+        rTarget += "\" Value=\"";
+        rTarget += formatNumber(std::round(stop.color.r * 255.0), 0);
+        rTarget += " ";
+        rTarget += formatNumber(std::round(stop.color.g * 255.0), 0);
+        rTarget += " ";
+        rTarget += formatNumber(std::round(stop.color.b * 255.0), 0);
+        rTarget += "\"";
+        if (stop.alpha < 1.0)
+        {
+            rTarget += " Alpha=\"";
+            rTarget += formatNumber(std::round(stop.alpha * 255.0), 0);
+            rTarget += "\"";
+        }
+        rTarget += "/></ofd:Segment>";
     }
     rTarget += rGradient.kind == Gradient::Kind::Radial ? "</ofd:RadialShd>" : "</ofd:AxialShd>";
 }
@@ -735,7 +736,7 @@ void Package::addPath(const PathObject& rObject)
     rOut += ">";
     if (rObject.fill && rObject.fillGradient)
     {
-        rOut += "<ofd:FillColor><ofd:";
+        rOut += "<ofd:FillColor>";
         appendGradient(rOut, *rObject.fillGradient, m_impl->colorSpaceId);
         rOut += "</ofd:FillColor>";
     }

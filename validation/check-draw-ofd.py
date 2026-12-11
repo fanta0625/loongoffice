@@ -15,8 +15,10 @@ This script reads the page XML and verifies
   page 2  Lines      the ``DashPattern`` of every line style (dotted, dashed,
                      dash-dot, dash-dot-dot) on a line and on a rectangle, the
                      hairline width and the thick line,
-  page 3  Fills      that gradients, hatching and a bitmap fill are rasterised
-                     over the geometry of the shape only (no page sized raster),
+  page 3  Fills      that the continuous rectangular gradients are a path
+                     filled with an axial or radial shading over the geometry of
+                     the shape only, that hatching and a bitmap fill are
+                     rasterised over that same geometry (no page sized raster),
                      and that a 40 % opaque shape gets ``Alpha`` 102.
 
 The vertical/RTL page is checked by ``check-ofd-vertical.py`` (``draw-vertical``
@@ -49,11 +51,17 @@ LINE_CASES = [
     ('LINE-THICK', (), 2.0),
 ]
 
-#: Size of the filled shapes (mm) and the shapes that are rasterised.
+#: Size of the filled shapes (mm).
 FILL_SIZE = (75.0, 65.0)
-RASTER_FILLS = [('GRADIENT-LINEAR', 15.0, 20.0), ('GRADIENT-RADIAL', 110.0, 20.0),
-                ('GRADIENT-AXIAL', 205.0, 20.0), ('FILL-HATCH', 15.0, 105.0),
-                ('FILL-BITMAP', 110.0, 105.0)]
+
+#: Filled shapes whose continuous gradient becomes a path with a shading:
+#: marker, x, y and the shading element of the OFD fill.
+SHADED_FILLS = [('GRADIENT-LINEAR', 15.0, 20.0, 'AxialShd'),
+                ('GRADIENT-RADIAL', 110.0, 20.0, 'RadialShd'),
+                ('GRADIENT-AXIAL', 205.0, 20.0, 'AxialShd')]
+
+#: Filled shapes that keep the rasterised fallback (OFD has no hatch shading).
+RASTER_FILLS = [('FILL-HATCH', 15.0, 105.0), ('FILL-BITMAP', 110.0, 105.0)]
 
 #: The solid fill with 40 % opacity and its expected OFD Alpha.
 OPACITY_FILL = ('FILL-OPACITY', 205.0, 105.0, 102)
@@ -236,6 +244,27 @@ def check_fills(content, problems):
     page = objects(content)
     images = [o for o in page if o.kind == 'ImageObject']
     paths = [o for o in page if o.kind == 'PathObject']
+
+    for marker, x, y, shading in SHADED_FILLS:
+        width, height = FILL_SIZE
+        fills = [path for path in overlapping(paths, x, y, width, height)
+                 if path.attributes.get('Fill') == 'true']
+        if not fills:
+            problems.append('%s: no filled path for the gradient' % marker)
+            continue
+        shape = fills[0]
+        if '<ofd:%s ' % shading not in shape.xml:
+            problems.append('%s: the fill is not an %s' % (marker, shading))
+        if not (close(shape.x, x, 0.2) and close(shape.y, y, 0.2)
+                and close(shape.width, width, 0.2)
+                and close(shape.height, height, 0.2)):
+            problems.append('%s: shaded path covers %.2f %.2f %.2f %.2f mm, expected '
+                            '%.2f %.2f %.2f %.2f mm' % (marker, shape.x, shape.y,
+                                                        shape.width, shape.height,
+                                                        x, y, width, height))
+        if overlapping(images, x, y, width, height):
+            problems.append('%s: the gradient is still rasterised' % marker)
+
     for marker, x, y in RASTER_FILLS:
         width, height = FILL_SIZE
         tiles = overlapping(images, x, y, width, height)

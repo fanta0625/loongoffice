@@ -190,7 +190,8 @@ Calc 的原生打印语义因此原样保留（与 PDF 导出走同一条路径�
 | `FLOATTRANSPARENT` + 均匀遮罩 | 子对象 + `Alpha` | 遮罩按 VCL 语义取灰度的亮度（亮度×强度 = 透明度）。组的坐标按 `GDIMetaFile::Play(rOut, rPos, rSize)` 的语义换算：内部 metafile 的首选原点落到外层目标矩形左上角，首选尺寸缩放到目标矩形（首选 scale 不参与，`GDIMetaFile::Play()` 缩放的是整个首选尺寸）。该映射写成组内 `MAPMODE`，因此文字大小、线宽、内部裁剪与几何一起换算，重叠判定与实际写出使用同一套状态，外层裁剪仍在页面坐标下应用。组的可见范围取 VCL 组缓冲区（目标矩形 ∩ 页面 ∩ 外层裁剪），组内对象按它裁剪。组内另录制的 `MAPMODE` 按 `OutputDevice::SetMapMode()` 的语义叠加（见“已知限制”）。对象互不重叠时逐对象写 `Alpha`，合成结果与组一致 |
 | `FLOATTRANSPARENT` + 对象重叠 | 组级合成的 `ImageObject` | 重叠对象逐对象混合会多叠加一次，因此先把整组按 VCL 绘制到带 alpha 的设备再写出，`Alpha` 直接取自实际渲染 |
 | `FLOATTRANSPARENT` + 非均匀遮罩（渐变） | 重放整条动作的 `ImageObject` | 用 `MetaFloatTransparentAction::Execute()` 在 300 dpi 的 alpha 设备上重放内部 metafile、外层遮罩、位置与尺寸，像素 alpha 即 VCL 的遮罩结果 |
-| `GRADIENT` / `GRADIENTEX` / `HATCH` / `MASK*` / `EPS` / `ARC` / `PIE` / `CHORD` | 局部栅格化 `ImageObject` | 只把**动作自身的几何范围**（`GRADIENT` 用 `GetRect()`，`GRADIENTEX`/`HATCH` 用 `GetPolyPolygon()` 的包围盒，`MASK*` 用目标点/尺寸或目标矩形/源矩形，`EPS` 用点位尺寸）与当前裁剪求交的结果在 300 dpi（上限 2048×2048 像素）栅格化，原样执行记录的动作，不影响页面其余部分。裁剪只限制范围，不作为填充形状。重放时图像的页面原点同时使用记录 map mode 的单位、缩放和 origin（例如 Calc 图表以图表左上角为 origin 记录内部坐标），否则重放的内容会整体偏移到图表外 |
+| `GRADIENT`（连续 `LINEAR`/`AXIAL`/`RADIAL`） | `PathObject` + `AxialShd`/`RadialShd` | 动作矩形成为路径的几何，渐变是它的填充，坐标写对象局部坐标（`Boundary` 左上为原点），`placement` 用页面 mm，不写 `CTM`。`GetSteps()==0` 时 VCL 的渐变是连续的，可以直接写成 shading；`LINEAR` 的起点在矩形上边、终点在下边，`AXIAL` 镜像（两端是结束色、中间是起始色），`RADIAL` 的圆心由 `OfsX`/`OfsY` 给出、半径是矩形对角线的一半，`Border` 变成首/末 stop 的 offset，`StartIntensity`/`EndIntensity` 按 VCL 的整数折算缩放 stop 颜色，角度按 `Gradient::GetBoundRect()` 与 `Polygon::Rotate()` 的语义换算（0° 上→下、90° 左→右、180° 下→上、270° 右→左）。裁剪只限制可见范围（写 `Clips`），不改变渐变的坐标；与 clip 求交为空时不写对象并记录 `gradient-fill` 降级 |
+| `GRADIENT`（`ELLIPSE`/`SQUARE`/`RECT`、`GetSteps()>0`）/ `GRADIENTEX` / `HATCH` / `MASK*` / `EPS` / `ARC` / `PIE` / `CHORD` | 局部栅格化 `ImageObject` | 只把**动作自身的几何范围**（`GRADIENT` 用 `GetRect()`，`GRADIENTEX`/`HATCH` 用 `GetPolyPolygon()` 的包围盒，`MASK*` 用目标点/尺寸或目标矩形/源矩形，`EPS` 用点位尺寸）与当前裁剪求交的结果在 300 dpi（上限 2048×2048 像素）栅格化，原样执行记录的动作，不影响页面其余部分。裁剪只限制范围，不作为填充形状。重放时图像的页面原点同时使用记录 map mode 的单位、缩放和 origin（例如 Calc 图表以图表左上角为 origin 记录内部坐标），否则重放的内容会整体偏移到图表外。离散（`GetSteps()>0`）渐变保持栅格化，因为色带本身是它的外观；OFD 没有椭圆/方形/矩形渐变，也没有多边形渐变的填充（后者留给 N4） |
 | `LINECOLOR` / `FILLCOLOR` | 状态 | `OutputDevice::SetLineColor()` / `SetFillColor()` 不带颜色时记录的是黑色占位值，必须看动作的 `IsSetting()`：非设置态表示“无线条/无填充”，否则 Writer 的页面背景会被写成整页黑矩形 |
 | `TEXTLINECOLOR` / `OVERLINECOLOR` / `TEXTCOLOR` / `TEXTFILLCOLOR` / `FONT` | 状态 | 文本颜色、装饰线颜色、文字背景色和字体属性都是后续文字动作的状态；`FONT` 会像 `OutputDevice::SetFont()` 一样整体替换字体（含文字背景的填充色） |
 | `COMMENT` / `TEXTALIGN` / `TEXTLANGUAGE` / `REFPOINT` / `PIXEL` / `POINT` | 忽略 | 无 OFD 对应或仅为设备状态 |
@@ -377,7 +378,12 @@ Doc_0/Res/image_N.png
 - **页面的 `BookmarkURL` 不是可点击链接。** sd 的 `SdPage` 用它表示「链接的幻灯片」（`FileName#BookmarkName`，跨文档链接的数据引用），不是点击动作；点击动作在 Impress 里只存在于形状（`Shape::Hyperlink`），已由形状链接覆盖。
 - Calc 的打印选项（`IsSuppressEmptyPages`、`PrintContent`、`PageRange`、`EvenOdd` 等）没有接入 FilterData，输出固定使用 Calc 原生 PDF 导出的缺省值，保证两种格式的页数与页序一致；要改变空白页或页面范围应修改文档的打印区域/页面样式，或用 `Selection` 导出指定范围。
 - Calc 与 PDF 导出一样只输出静态页面内容：批注（默认不打印）、超链接、表单控件、数据有效性提示等没有交互语义；图表与嵌入对象按 Calc 的打印结果输出。
-- 渐变填充、阴影、纹理填充、图案遮罩、`ARC/PIE/CHORD` 走局部栅格化（矢量性丢失，但范围受限）。
+- 渐变填充：连续的矩形 `LINEAR`/`AXIAL`/`RADIAL` 渐变写成 `PathObject` + `AxialShd`/`RadialShd`（见「映射规则」），其余情况仍走局部栅格化：`ELLIPSE`/`SQUARE`/`RECT`（OFD 没有对应 shading）、`GetSteps()>0`（色带是外观的一部分）、`GRADIENTEX`（多边形渐变，留待二期）、`ARC`/`PIE`/`CHORD`。已知偏差：
+  - 半透明渐变若来自 `FLOATTRANSPARENT` 的渐变遮罩，整组仍会栅格化（`transparency-gradient`），因此“径向渐变 + 40 % 透明”这类填充还不是矢量。
+  - `LINEAR`/`AXIAL` 忽略 `OfsX`/`OfsY`：VCL 的 `Gradient::GetBoundRect()` 与 `DrawLinearGradientToMetafile()` 在这两种样式里只用矩形中心，偏移由 `Border` 表达；`RADIAL` 的圆心按 `OfsX`/`OfsY` 换算。
+  - 半径只按记录的 X 缩放换算：非等比 map mode 下 VCL 的圆在页面上是椭圆，shading 不能表达（实际录制设备是 1/100 mm，缩放接近 1）。
+  - VCL 画的是逐条带（`DrawLinearGradientToMetafile()`），shading 是连续插值；`GetSteps()==0` 时条带数等于矩形高度（1/100 mm 坐标下上万条），两者在渲染上看不出差别（`simple_chart.ods` 96/144 dpi 与旧栅格版本的平均差 ≤0.01）。
+  - 阴影、纹理填充、图案遮罩与 `ARC/PIE/CHORD` 仍走局部栅格化（矢量性丢失，但范围受限）。
 - 位图填充（`draw:fill="bitmap"`）是 VCL 逐瓦片重放的：Draw/Impress 的一个 75 × 65 mm 位图填充块记录成约 200 个位图动作，导出就得到同样多的 `ImageObject`（资源按内容去重，对象数不变）。像素与 PDF 一致，只是页面 XML 变大；要减少对象数得在录制侧把填充整理成一张图，导出层不做启发式合并。
 - 文本装饰：
   - Writer 没有删除线颜色（`SvxCrossedOutItem` 只有样式），ODF 也会丢掉 `style:text-line-through-color`；删除线因此始终用文字颜色，与 Writer 自己的 PDF 一致。
@@ -478,8 +484,9 @@ make CppunitTest_filter_ofd
 #   装饰  validation/make-decoration-samples.py draw（下划线/删除线/上划线/
 #         着重号/阴影/浮雕/空心字，22 个用例，check-ofd-decorations.py）、
 #   图元  validation/make-draw-samples.py（字符缩放 100/50/150/58 %、字符背景、
-#         实线/发丝线/点线/虚线/点划线/双点划线/粗线、线性/放射/轴向渐变、
-#         网纹/位图填充、40 % 透明的填充、竖排与 RTL，check-draw-ofd.py 与
+#         实线/发丝线/点线/虚线/点划线/双点划线/粗线、线性/放射/轴向渐变
+#         （连续矩形渐变是 PathObject + AxialShd/RadialShd）、网纹/位图填充
+#         （仍栅格化）、40 % 透明的填充、竖排与 RTL，check-draw-ofd.py 与
 #         check-ofd-vertical.py 的 draw-vertical/draw-rtl）、
 #   图片  validation/make-image-samples.py（镜像/裁剪/旋转/旋转+裁剪）
 # 每页再在 96/144 dpi 下用 ofd-engine 与 poppler 逐页比较（差异上限 3 %）
@@ -516,9 +523,16 @@ make CppunitTest_filter_ofd
 #                           类型不符的选项被丢弃、缺省仍然只有 RenderDevice 等固定选项）、
 #                           备注页（幻灯片在前备注页在后及各自纸张、只导备注页、隐藏页的备注页
 #                           跳过、非演示文稿不因此多导一遍、命令行 FilterOptions JSON）
-#   RasterFallbackTest      GRADIENT/GRADIENTEX/HATCH/MASK* 的 ImageObject Boundary
+#   RasterFallbackTest      GRADIENTEX/HATCH/MASK* 的 ImageObject Boundary
 #                           等于动作几何（不是整页/整个 clip）、与 clip 求交、
-#                           重放使用记录 map mode 的 origin（图表内部坐标）
+#                           重放使用记录 map mode 的 origin（图表内部坐标），
+#                           以及离散渐变（Steps>0）、ELLIPTICAL/RECT 样式仍栅格化
+#   VectorGradientTest      连续矩形渐变是 PathObject + AxialShd/RadialShd：
+#                           LINEAR 四个方向（0/90/180/270）的起终点、AXIAL 的
+#                           镜像 3 个 stop、RADIAL 的圆心/半径、OfsX/OfsY、
+#                           Border 变成 stop offset、Intensity 折算颜色、
+#                           记录 map mode 的 origin、按 clip 裁剪范围、
+#                           完全被裁剪时降级、透明组内的渐变保留 Alpha
 #   TransparencyTest        均匀遮罩（矢量/组合成）、按内层首选尺寸/原点缩放平移后的
 #                           位置尺寸（以 VCL 重放为参考）、组内相对/绝对 MAPMODE 切换
 #                           与 PUSH/POP 恢复（切换前后的图形范围按 VCL 重放核对）、
@@ -605,7 +619,8 @@ validation/run-calc-gui-export.sh /tmp/calc-accept/sample.ods /tmp/calc-gui 98
 # 折线图/饼图，含标题、图例、坐标轴标题与网格线；渐变/图案/40% 透明填充的四个图形；
 # 数据条/色阶/图标集；旋转与斜体单元格）→ 命令行 OFD（导出两次逐字节相同）+ 原生 PDF
 # 参考，检查页数/纸张、图表与条件格式文字（标题/图例/类目/轴标题）、图表文字必须在图表
-# 框内且不在页眉带、渐变/图案/透明对应的图元与 Alpha、没有占半页的降级大图，
+# 框内且不在页眉带、线性渐变填充是 AxialShd（径向渐变 + 40 % 透明、图案与位图填充
+# 仍是降级图像）与透明的 Alpha、没有占半页的降级大图，
 # 再在 96 dpi 下用 ofd-engine 与 poppler 逐页比较
 #   PROGRAM=<build tree>/instdir/program OFD_ENGINE=<ofd-engine build> \
 #       validation/run-calc-charts-ofd.sh /tmp/calc-charts-accept

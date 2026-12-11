@@ -635,6 +635,164 @@ Color toColor(const ::Color& rColor)
     return aColor;
 }
 
+/** Colour of one gradient stop.
+
+    VCL scales the colour channels with the intensity of the stop before it
+    paints the bands (Gradient::DrawLinearGradientToMetafile(), including the
+    integer truncation), and the alpha of the recorded colour is not part of
+    that arithmetic at all: the transparency of a gradient comes from the
+    object. */
+Rgb gradientStopColor(const ::Color& rColor, sal_uInt16 nIntensity)
+{
+    Rgb aColor;
+    aColor.r = double((sal_Int32(rColor.GetRed()) * nIntensity) / 100) / 255.0;
+    aColor.g = double((sal_Int32(rColor.GetGreen()) * nIntensity) / 100) / 255.0;
+    aColor.b = double((sal_Int32(rColor.GetBlue()) * nIntensity) / 100) / 255.0;
+    return aColor;
+}
+
+/** Shading of a rectangular VCL gradient, in page millimetres.
+
+    The rectangle is the one of the recorded action and the geometry follows
+    what VCL paints into it:
+
+    - LINEAR and AXIAL rotate the extent of the rectangle onto the gradient
+      axis, so the ends of that axis are the rotated centre points of the top
+      and the bottom edge of the expanded rectangle.
+    - LINEAR has the start colour at the top and the end colour at the bottom.
+      AXIAL mirrors the gradient: VCL halves the axis and exchanges the two
+      colours, so both ends carry the end colour and the middle the start
+      colour.
+    - Border keeps the outer band in the colour of that end, which becomes the
+      offset of the first stop (LINEAR) or of the outer stops (AXIAL).
+    - RADIAL paints a circle whose diameter is the diagonal of the rectangle
+      around the centre given by OfsX/OfsY; the start colour sits at the outer
+      edge and the end colour in the centre.  Border shrinks the diameter.
+
+    Returns false for a gradient OFD cannot express as a shading: a stepped one
+    (the bands are part of its appearance), a style without a counterpart, or a
+    geometry that is not usable. */
+bool toGradient(const ::Gradient& rGradient, const tools::Rectangle& rRect,
+                const MapMode& rMapMode, Gradient& rResult)
+{
+    const css::awt::GradientStyle eStyle = rGradient.GetStyle();
+    const bool bLinear = eStyle == css::awt::GradientStyle::GradientStyle_LINEAR;
+    const bool bAxial = eStyle == css::awt::GradientStyle::GradientStyle_AXIAL;
+    const bool bRadial = eStyle == css::awt::GradientStyle::GradientStyle_RADIAL;
+    if (!bLinear && !bAxial && !bRadial)
+        return false;
+    if (rGradient.GetSteps() != 0)
+        return false;
+
+    tools::Rectangle aRect(rRect);
+    aRect.Normalize();
+    if (aRect.IsEmpty())
+        return false;
+
+    const Rgb aStartColor
+        = gradientStopColor(rGradient.GetStartColor(), rGradient.GetStartIntensity());
+    const Rgb aEndColor
+        = gradientStopColor(rGradient.GetEndColor(), rGradient.GetEndIntensity());
+
+    if (bRadial)
+    {
+        const tools::Long nDiameter = tools::Long(
+            0.5 + std::hypot(double(aRect.GetWidth()), double(aRect.GetHeight())));
+        const tools::Long nBorder = tools::Long(rGradient.GetBorder()) * nDiameter / 100;
+        const double nRadius = (nDiameter - nBorder) / 2.0;
+        if (!(nRadius > 0.0))
+            return false;
+        const Point aCenter(
+            aRect.Left() + aRect.GetWidth() * tools::Long(rGradient.GetOfsX()) / 100,
+            aRect.Top() + aRect.GetHeight() * tools::Long(rGradient.GetOfsY()) / 100);
+        const basegfx::B2DPoint aCenterMM = toMM(aCenter, rMapMode);
+        rResult.kind = Gradient::Kind::Radial;
+        rResult.startX = aCenterMM.getX();
+        rResult.startY = aCenterMM.getY();
+        rResult.endX = aCenterMM.getX();
+        rResult.endY = aCenterMM.getY();
+        rResult.startRadius = 0.0;
+        // The circle is painted in logical units, so the radius follows the X
+        // scale of the recording; a non-uniform map mode would make it an
+        // ellipse that a radial shading cannot express.
+        rResult.endRadius = toMMLength(nRadius, rMapMode, false);
+        if (!(rResult.endRadius > 0.0))
+            return false;
+        rResult.stops = { { 0.0, aEndColor, 1.0 }, { 1.0, aStartColor, 1.0 } };
+        rResult.extendStart = true;
+        rResult.extendEnd = true;
+        return true;
+    }
+
+    const Degree10 nAngle = rGradient.GetAngle() % 3600_deg10;
+    const double fAngle = toRadians(nAngle);
+    const double fCos = std::cos(fAngle);
+    const double fSin = std::sin(fAngle);
+    const double fWidth = aRect.GetWidth();
+    const double fHeight = aRect.GetHeight();
+    // Gradient::GetBoundRect(): the extent of the rotated rectangle, which is
+    // the length of the gradient axis and of the bands across it.
+    double fExtraX = fWidth * std::abs(fCos) + fHeight * std::abs(fSin);
+    double fExtraY = fHeight * std::abs(fCos) + fWidth * std::abs(fSin);
+    fExtraX = (fExtraX - fWidth) * 0.5 + 0.5;
+    fExtraY = (fExtraY - fHeight) * 0.5 + 0.5;
+    tools::Rectangle aBound(aRect);
+    aBound.AdjustLeft(-tools::Long(fExtraX));
+    aBound.AdjustRight(tools::Long(fExtraX));
+    aBound.AdjustTop(-tools::Long(fExtraY));
+    aBound.AdjustBottom(tools::Long(fExtraY));
+    const double fBoundHeight = aBound.GetHeight();
+    if (!(fBoundHeight > 0.0))
+        return false;
+
+    // The bands are painted in the unrotated space of the bound rect and turned
+    // with Polygon::Rotate() around its centre; Y grows downwards, so a
+    // positive angle turns the axis to the left.
+    const Point aCenter = aRect.Center();
+    const auto rotated = [&](const double nX, const double nY) {
+        const double fX = nX - aCenter.X();
+        const double fY = nY - aCenter.Y();
+        const Point aPoint(basegfx::fround<tools::Long>(fCos * fX + fSin * fY + aCenter.X()),
+                           basegfx::fround<tools::Long>(-(fSin * fX - fCos * fY) + aCenter.Y()));
+        return toMM(aPoint, rMapMode);
+    };
+    const basegfx::B2DPoint aTop = rotated(aCenter.X(), aBound.Top());
+    const basegfx::B2DPoint aBottom = rotated(aCenter.X(), aBound.Bottom());
+
+    rResult.kind = Gradient::Kind::Axial;
+    rResult.startX = aTop.getX();
+    rResult.startY = aTop.getY();
+    rResult.endX = aBottom.getX();
+    rResult.endY = aBottom.getY();
+    // Neither style paints beyond its outer edge; the padding only carries the
+    // colour of the border band, which is the colour of the outermost stop.
+    rResult.extendStart = true;
+    rResult.extendEnd = true;
+
+    const double fBorder = double(rGradient.GetBorder()) * fBoundHeight / 100.0;
+    if (bLinear)
+    {
+        const double fStart = fBorder / fBoundHeight;
+        if (fStart >= 1.0)
+            rResult.stops = { { 0.0, aStartColor, 1.0 }, { 1.0, aStartColor, 1.0 } };
+        else
+            rResult.stops = { { fStart, aStartColor, 1.0 }, { 1.0, aEndColor, 1.0 } };
+    }
+    else
+    {
+        // VCL halves the axis and the border of an axial gradient, so both
+        // halves span 0.5 of the axis and the border band is Border/200 wide.
+        const double fBand = fBorder / 2.0 / fBoundHeight;
+        if (fBand >= 0.5)
+            rResult.stops = { { 0.0, aEndColor, 1.0 }, { 1.0, aEndColor, 1.0 } };
+        else
+            rResult.stops = { { fBand, aEndColor, 1.0 },
+                              { 0.5, aStartColor, 1.0 },
+                              { 1.0 - fBand, aEndColor, 1.0 } };
+    }
+    return true;
+}
+
 /// Rotation by nAngle; a local direction (1,0) maps to (cos, -sin) because the
 /// page coordinate system has Y growing downwards.
 basegfx::B2DHomMatrix rotationMatrix(double nAngle)
@@ -1538,14 +1696,41 @@ struct MetaFileMapper::Impl
         });
     }
 
+    /** Fallback for a gradient OFD cannot express as a shading.
+
+        The rasterised area is the geometry of the action (intersected with the
+        clip by rasterizeInto()), not the clip itself: a chart records its wall
+        gradient with the clip of the whole chart area, which would otherwise
+        produce a huge image that covers the title, the axes and the legend. */
+    void rasterizeGradient(const MetaAction& rAction, const MapperState& rState)
+    {
+        const basegfx::B2DRange aRange = actionTargetRange(rAction, rState.mapMode);
+        if (!isUsable(aRange) || aRange.isEmpty())
+        {
+            degrade(u"gradient-fill"_ustr, u"the gradient has no target area"_ustr);
+            return;
+        }
+        GDIMetaFile aSub;
+        aSub.AddAction(rAction.Clone());
+        aSub.SetPrefMapMode(rState.mapMode);
+        rasterize(aSub, aRange, rState, u"gradient-fill"_ustr);
+    }
+
     void addPath(const basegfx::B2DPolyPolygon& rGeometry, const MapperState& rState, bool bFill,
                  bool bStroke, double nLineWidth, const std::vector<double>& rDashes = {},
                  LineCap eCap = LineCap::Butt, LineJoin eJoin = LineJoin::Miter,
-                 bool bEvenOdd = false)
+                 bool bEvenOdd = false, const Gradient* pFillGradient = nullptr)
     {
         if (!rGeometry.count())
             return;
-        if (bFill && rState.fillColor == COL_TRANSPARENT)
+        if (pFillGradient)
+        {
+            // A shading is a fill of its own geometry, independent of the fill
+            // colour that happens to be current in the recording.
+            bFill = true;
+            bStroke = false;
+        }
+        if (bFill && !pFillGradient && rState.fillColor == COL_TRANSPARENT)
             bFill = false;
         if (bStroke && rState.lineColor == COL_TRANSPARENT)
             bStroke = false;
@@ -1581,10 +1766,52 @@ struct MetaFileMapper::Impl
         aObject.cap = eCap;
         aObject.join = eJoin;
         aObject.dashes = rDashes;
+        if (pFillGradient)
+        {
+            // The shading is part of the object, so its coordinates are local
+            // to the object like the geometry.
+            aObject.fillGradient = std::make_unique<Gradient>(*pFillGradient);
+            aObject.fillGradient->startX -= aObject.placement.x;
+            aObject.fillGradient->startY -= aObject.placement.y;
+            aObject.fillGradient->endX -= aObject.placement.x;
+            aObject.fillGradient->endY -= aObject.placement.y;
+        }
         aObject.alpha = rState.alpha;
         aObject.clips = localClips(rState, aObject.placement);
         package.addPath(aObject);
         ++mapped;
+    }
+
+    /** Maps a rectangular VCL gradient to a path filled with an OFD shading.
+
+        The geometry is the rectangle of the action, and the clip only limits
+        the painted area.  Returns false when the gradient has no shading
+        counterpart, so that the caller replays it into an image instead. */
+    bool addGradientRect(const MetaGradientAction& rAction, const MapperState& rState)
+    {
+        const basegfx::B2DRange aRange = toMM(rAction.GetRect(), rState.mapMode);
+        if (!isUsable(aRange) || aRange.isEmpty())
+        {
+            degrade(u"gradient-fill"_ustr, u"the gradient has no target area"_ustr);
+            return true;
+        }
+        Gradient aGradient;
+        if (!toGradient(rAction.GetGradient(), rAction.GetRect(), rState.mapMode, aGradient))
+            return false;
+        basegfx::B2DRange aVisible(aRange);
+        const basegfx::B2DRange aClip = clipRange(rState);
+        if (isUsable(aClip) && !aClip.isEmpty())
+            aVisible.intersect(aClip);
+        if (!isUsable(aVisible) || aVisible.isEmpty())
+        {
+            degrade(u"gradient-fill"_ustr, u"the gradient is outside of the clip"_ustr);
+            return true;
+        }
+        basegfx::B2DPolyPolygon aGeometry;
+        aGeometry.append(basegfx::utils::createPolygonFromRect(aRange));
+        addPath(aGeometry, rState, true, false, 0.0, {}, LineCap::Butt, LineJoin::Miter, false,
+                &aGradient);
+        return true;
     }
 
     void addImage(Bitmap aBitmap, const basegfx::B2DRange& rTarget, const MapperState& rState,
@@ -2957,25 +3184,18 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
             return;
         }
         case MetaActionType::GRADIENT:
+            // A continuous rectangular gradient becomes a path with an OFD
+            // shading.  A stepped or elliptical one keeps the raster fallback:
+            // OFD has no banded or elliptical shading, and dropping the bands
+            // would change the appearance.
+            if (!addGradientRect(static_cast<const MetaGradientAction&>(rAction), rState))
+                rasterizeGradient(rAction, rState);
+            return;
         case MetaActionType::GRADIENTEX:
         {
-            // A gradient is recorded on its own and fills its own rectangle or
-            // polygon; OFD gradients are part of a path fill, so replay the
-            // operation into an image.  The rasterised area is the geometry of
-            // the action (intersected with the clip by rasterizeInto()), not
-            // the clip itself: a chart records its wall gradient with the clip
-            // of the whole chart area, which would otherwise produce a huge
-            // image that covers the title, the axes and the legend.
-            basegfx::B2DRange aRange = actionTargetRange(rAction, rState.mapMode);
-            if (!isUsable(aRange) || aRange.isEmpty())
-            {
-                degrade(u"gradient-fill"_ustr, u"the gradient has no target area"_ustr);
-                return;
-            }
-            GDIMetaFile aSub;
-            aSub.AddAction(rAction.Clone());
-            aSub.SetPrefMapMode(rState.mapMode);
-            rasterize(aSub, aRange, rState, u"gradient-fill"_ustr);
+            // A gradient of its own polygon needs the polygon as its geometry,
+            // which the shading of a path fill cannot express here.
+            rasterizeGradient(rAction, rState);
             return;
         }
         case MetaActionType::HATCH:

@@ -309,8 +309,15 @@ def main():
             # 40 % fill transparency, written as Alpha in 0..255.
             if not re.search(r'Alpha="10[0-4](\.\d+)?"', page['content']):
                 failures.append(f"page {number}: the 40 % shape has no Alpha")
+            # The continuous linear gradient fill is a shading of a path (its
+            # outer border band is the padding of the first stop), the hatched
+            # shape and the radial gradient under a 40 % transparency mask keep
+            # the rasterised fallback.
+            if '<ofd:AxialShd ' not in page['content']:
+                failures.append(f"page {number}: the linear gradient fill is not a "
+                                f"shading")
             if not any(item['kind'] == 'ImageObject' for item in page['objects']):
-                failures.append(f"page {number}: the gradient fill produced no image")
+                failures.append(f"page {number}: the hatched fill produced no image")
 
     if args.render and len(ofd) == len(pdf):
         if not os.path.exists(args.ofd_render):
