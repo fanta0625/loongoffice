@@ -1,29 +1,34 @@
 #!/bin/bash
-# Acceptance run for the OFD outline and link export (C11).
+# Acceptance run for the OFD outline and link export (C11, N3).
 #
 #   validation/run-ofd-navigation.sh <work-dir>
 #
 # For the samples of validation/make-navigation-samples.py the script
 #
 #   1. writes a presentation (slide names, a hidden slide, an external
-#      hyperlink, a rotated frame with an internal hyperlink) and a Writer
-#      document (headings, a bookmark, a hyperlink) as flat ODF and converts
-#      them,
+#      hyperlink, a rotated frame with an internal hyperlink, a text box with
+#      two URL fields) and a Writer document (three levels of headings, a
+#      bookmark, a table of contents, an external and an internal text link, a
+#      cross reference, a text frame with two URL fields on the second page) as
+#      flat ODF and converts them,
 #   2. exports OFD and a PDF as layout reference,
 #   3. checks the package structure (validation/check-ofd-navigation.py):
-#      <ofd:Outlines> with one entry per exported slide that jumps to the page
-#      ID, the annotation index and the per page annotation parts with the area
-#      and the action of every link, and for Writer: no outline and no link,
-#      because its data needs a layout (documented limitation),
+#      <ofd:Outlines> with the heading tree or the slide list, the annotation
+#      index and the per page annotation parts with the area and the action of
+#      every link; the plain samples must carry no navigation part at all,
 #   4. checks the package through the OFD engine C API: outline count, title,
 #      depth, parent and page index of every entry, and the kind, target and
 #      area of every page link (ofd_open_file/ofd_outline_item/
 #      ofd_page_info_link),
-#   5. renders the package with ofd-engine and compares every page with the PDF
+#   5. compares the navigation with the PDF export
+#      (validation/compare-ofd-navigation-pdf.py): the /Outlines tree by title,
+#      depth and page, and every link annotation of the PDF with the area of the
+#      package (2 pixels of a 72 dpi rendering),
+#   6. renders the package with ofd-engine and compares every page with the PDF
 #      render, which shows that the outline and the annotations do not change
-#      the pixels of a page; the presentation is compared a second time against
-#      the same package with the annotations removed,
-#   6. exports the presentation a second and a third time with "Export notes
+#      the pixels of a page; the package is compared a second time against the
+#      same package with the annotations removed,
+#   7. exports the presentation a second and a third time with "Export notes
 #      pages" and with "Export only notes pages", checks the page set and the
 #      page order (validation/check-impress-notes-ofd.py), the navigation of the
 #      engine and the pixels against a PDF with the same option.
@@ -32,8 +37,14 @@
 #   TREE=<build tree>          default: this repository (for the validation scripts)
 #   PROGRAM=<instdir>/program  soffice of the build to test, default $TREE/instdir
 #   OFD_ENGINE=<dir>           directory with ofd-render, libofd.so and ofd.h
-#   DIFF_LIMIT=<percent>       tolerated differing pixels per page, default 3.0
+#   DIFF_DEFAULT=<percent>     tolerated differing pixels per page, default 3.0
 #                              (font substitution and anti aliasing)
+#   DIFF_<case>=<percent>      tolerated difference of one case; the Writer
+#                              navigation sample needs more, because its 45 filler
+#                              lines show the text rendering difference of the
+#                              engine and the PDF on every line (measured with the
+#                              build before the navigation data was exported: the
+#                              same 4.2 %), which is not a navigation difference
 #   SKIP_RENDER=1              skip step 5
 set -eu
 WORK=${1:?usage: run-ofd-navigation.sh <work-dir>}
@@ -44,7 +55,13 @@ RENDER=$(find "$ENGINE" -maxdepth 3 -name ofd-render -type f -print -quit 2>/dev
 LIBDIR=$(dirname "$(find "$ENGINE" -maxdepth 4 -name 'libofd.so*' -print -quit 2>/dev/null || true)")
 [ -n "$LIBDIR" ] || LIBDIR="$ENGINE"
 HEADER=$(find "$ENGINE" -maxdepth 3 -name ofd.h -type f -print -quit 2>/dev/null || true)
-LIMIT=${DIFF_LIMIT:-3.0}
+LIMIT=${DIFF_DEFAULT:-3.0}
+
+# The filler lines of the Writer navigation sample show the text rendering
+# difference of the engine and the PDF on every line; the build before the
+# navigation data was exported measures the same 4.2 %, so the page limit of
+# that case is only about catching a navigation defect.
+DIFF_writer_navigation=${DIFF_writer_navigation:-6.0}
 
 mkdir -p "$WORK"
 REPORT="$WORK/report.txt"
@@ -68,6 +85,11 @@ count = sum(1 for value in mask.getdata() if value)
 total = a.size[0] * a.size[1]
 print('%.3f' % (100.0 * count / total))
 PY
+}
+
+case_limit() { # ofd-case
+    local name="DIFF_$(echo "$1" | tr '-' '_')"
+    eval "echo \${$name:-\$LIMIT}"
 }
 
 check_limit() { # value limit what
@@ -175,6 +197,7 @@ run_case() { # case native ofd-filter
     local case=$1 native=$2 ofd_filter=$3
     local flat
     case $native in
+        ods) flat=fods ;;
         odp) flat=fodp ;;
         odt) flat=fodt ;;
     esac
@@ -192,6 +215,13 @@ run_case() { # case native ofd-filter
     note "== $case: package structure"
     python3 "$TREE/validation/check-ofd-navigation.py" "$base.ofd" "$case" 2>&1 | tee -a "$REPORT"
 
+    if [ "$case" != writer-plain ] && [ "$case" != calc-plain ]; then
+        note ""
+        note "== $case: navigation against the PDF export"
+        python3 "$TREE/validation/compare-ofd-navigation-pdf.py" "$base.ofd" "$base.pdf" 2>&1 \
+            | tee -a "$REPORT"
+    fi
+
     if [ -x "$WORK/ofd-navigation-dump" ]; then
         note ""
         note "== $case: engine C API"
@@ -203,30 +233,49 @@ run_case() { # case native ofd-filter
             exit 1
         fi
         local expected
-        if [ "$case" = impress-navigation ]; then
-            expected='abi=1 pages=3 outlines=3
+        case $case in
+            impress-navigation)
+                expected='abi=1 pages=3 outlines=3
 outline[0] title="Overview" depth=0 parent=-1 page=0
 outline[1] title="Details" depth=0 parent=-1 page=1
 outline[2] title="Summary" depth=0 parent=-1 page=2
 page[0] links=2
-page[1] links=0
-page[2] links=0'
-        else
-            expected='abi=1 pages=1 outlines=0
-page[0] links=0'
-        fi
-        # The link areas are compared separately: the presentation has two of
-        # them and their geometry is checked by the package checker.
+page[1] links=2
+page[2] links=0' ;;
+            writer-navigation)
+                expected='abi=1 pages=2 outlines=4
+outline[0] title="Chapter One" depth=0 parent=-1 page=0
+outline[1] title="Section 1.1" depth=1 parent=0 page=0
+outline[2] title="Subsection 1.1.1" depth=2 parent=1 page=0
+outline[3] title="Chapter Two" depth=0 parent=-1 page=1
+page[0] links=3
+page[1] links=3' ;;
+            *)
+                expected='abi=1 pages=1 outlines=0
+page[0] links=0' ;;
+        esac
+        # The link areas are compared separately: their geometry is checked by
+        # the package checker and by the comparison with the PDF export.
         if ! printf '%s\n' "$expected" | diff -u - <(grep -v '^link\[' "$dump"); then
             note "   FAILED: the engine reports another navigation than expected"
             exit 1
         fi
-        if [ "$case" = impress-navigation ]; then
-            grep -q 'link\[0\] kind=1 page=-1 bounds=20.00 40.00 100.00 30.00 uri="https://example.org/ofd?a=1&b=2"' "$dump" \
-                || { note "   FAILED: the external link is not the expected URI link"; exit 1; }
-            grep -q 'link\[1\] kind=2 page=1 bounds=.* uri=""' "$dump" \
-                || { note "   FAILED: the internal link is not a jump to page 2"; exit 1; }
-        fi
+        case $case in
+            impress-navigation)
+                grep -q 'link\[0\] kind=1 page=-1 bounds=20.00 40.00 100.00 30.00 uri="https://example.org/ofd?a=1&b=2"' "$dump" \
+                    || { note "   FAILED: the external link is not the expected URI link"; exit 1; }
+                grep -q 'link\[1\] kind=2 page=1 bounds=.* uri=""' "$dump" \
+                    || { note "   FAILED: the internal link is not a jump to page 2"; exit 1; }
+                grep -q 'page\[1\] links=2' "$dump" \
+                    || { note "   FAILED: the URL fields of the text box are not link annotations"; exit 1; }
+                ;;
+            writer-navigation)
+                grep -q 'link\[0\] kind=1 page=-1 .*uri="https://example.org/writer?a=1&b=2"' "$dump" \
+                    || { note "   FAILED: the external text link is not the expected URI link"; exit 1; }
+                grep -q 'link\[1\] kind=2 page=0 ' "$dump" \
+                    || { note "   FAILED: the link to the bookmark is not a jump to page 1"; exit 1; }
+                ;;
+        esac
     fi
 
     [ -n "${SKIP_RENDER:-}" ] && return 0
@@ -243,10 +292,10 @@ page[0] links=0'
         [ -f "$reference" ] || continue
         value=$(difference "$reference" "$page")
         note "   page $index: $value % of the pixels differ"
-        check_limit "$value" "$LIMIT" "$case page $index" || exit 1
+        check_limit "$value" "$(case_limit "$case")" "$case page $index" || exit 1
     done
 
-    if [ "$case" = impress-navigation ]; then
+    if [ "$case" = impress-navigation ] || [ "$case" = writer-navigation ]; then
         # The annotations of the package must not change a single pixel: the same
         # package without them renders identically.
         strip_annotations "$base.ofd" "$WORK/$case-no-annotations.ofd"
@@ -321,7 +370,7 @@ outline[0] title="Overview" depth=0 parent=-1 page=0
 outline[1] title="Details" depth=0 parent=-1 page=1
 outline[2] title="Summary" depth=0 parent=-1 page=2
 page[0] links=2
-page[1] links=0
+page[1] links=2
 page[2] links=0
 page[3] links=0
 page[4] links=0
@@ -366,7 +415,7 @@ page[2] links=0'
             [ -f "$WORK/pdf-$case/p-$index.png" ] || continue
             value=$(difference "$WORK/pdf-$case/p-$index.png" "$WORK/render-$case/page-$index.png")
             note "   page $index: $value % of the pixels differ"
-            check_limit "$value" "$LIMIT" "$case page $index" || exit 1
+            check_limit "$value" "$(case_limit "$case")" "$case page $index" || exit 1
         done
     done
 }
@@ -375,6 +424,8 @@ build_engine_dump || true
 python3 "$TREE/validation/make-navigation-samples.py" "$WORK" >/dev/null
 run_case impress-navigation odp impress_ofd_export
 run_case writer-navigation odt writer_ofd_export
+run_case writer-plain odt writer_ofd_export
+run_case calc-plain ods calc_ofd_export
 run_notes_case
 
 note ""

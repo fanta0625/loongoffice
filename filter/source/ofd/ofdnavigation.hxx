@@ -15,6 +15,11 @@
 #include <map>
 #include <vector>
 
+namespace vcl
+{
+class PDFExtOutDevData;
+}
+
 namespace filter::ofd
 {
 /** Navigation data of a document: its outline and the link areas of its pages.
@@ -41,7 +46,38 @@ struct Navigation
 
     Documents of other modules (Writer, Calc) need their layout to know where a
     heading or a link ends up, which the pagination of this filter does not
-    expose; they yield no navigation data. */
+    expose; they yield no navigation data here and get it from the recording of
+    their pages instead, see appendPdfExportNavigation(). */
 SAL_DLLPUBLIC Navigation collectNavigation(const css::uno::Reference<css::lang::XComponent>& rDocument,
                                            const std::vector<sal_Int32>& rRendererPages);
+
+/** Appends the outline and the link areas that a module recorded for the PDF
+    export of its pages.
+
+    A module that only knows where a heading, a bookmark or a hyperlink ends up
+    while it lays the page out hands that data to the output device of the
+    render: Writer through SwEnhancedPDFExportHelper (outline, bookmarks, text
+    and frame hyperlinks), every module with an EditEngine through the URL
+    fields the drawinglayer records.  The data is read from the recording, so a
+    module that records nothing adds nothing.
+
+    The recorded page numbers are the pages of the module's own pagination, and
+    rRendererPages maps a renderer index to the page of the package (-1 for a
+    page the export skipped).  An entry whose page or destination is not part of
+    the package is added without a target, and a link without a target is
+    dropped.
+
+    bTakeOutline decides whether the recorded outline becomes the outline of the
+    package.  Only the heading tree of a text document is one: a presentation
+    records its slide list and a spreadsheet its sheet list, which are the pages
+    of the package itself and which the export writes (or has never written)
+    from the page data, so they are not taken from the recording.
+
+    A link that the document already provides through its own interfaces (the
+    shape hyperlinks of a presentation) is not added a second time: the existing
+    one wins, and the geometry is compared with a small tolerance, because the
+    two sources round differently. */
+SAL_DLLPUBLIC void appendPdfExportNavigation(const vcl::PDFExtOutDevData& rData,
+                                             const std::vector<sal_Int32>& rRendererPages,
+                                             Navigation& rNavigation, bool bTakeOutline);
 }

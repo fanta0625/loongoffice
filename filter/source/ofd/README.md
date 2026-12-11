@@ -307,8 +307,21 @@ Doc_0/Res/image_N.png
 | 模块 | 目录 | 链接 | 说明 |
 |---|---|---|---|
 | Impress / Draw | 每个导出的页一个顶层项，标题取页名（`LinkDisplayName`），指向该页 | 形状的 `Hyperlink` 属性（`com.sun.star.drawing.Shape::Hyperlink`） | 通过 `XDrawPagesSupplier` 读，不需要版式；隐藏页不导出，页码映射用渲染页号 → 导出页号，后面的项不会因跳过的页而错位；内部链接 `#页名` 按页名解析成 `Goto`，解析不到就不写；形状区域是轴对齐外接框（旋转/剪切按形状中心变换四个角再取包围盒，镜像不改变外接框）；组合形状递归到子形状 |
-| Writer | 不写 | 不写 | 标题树、书签、目录、超链接字段的页号与矩形只有 Writer 排版后才知道（`SwEnhancedPDFExportHelper` 在 `SwXTextDocument::render()` 里用 `SwEditShell` 与布局生成 PDF 书签/链接），`XRenderable` 没有把这份数据交给导出过滤器的接口。**不伪造页号**，因此 Writer 目前导出的包里没有目录与链接注解，页面内容不受影响 |
-| Calc | 不写 | 不写 | 与 Writer 同理；另外电子表格也实现 `XDrawPagesSupplier`（每张表一个 draw page，用于表单控件），所以取数只对演示文稿/绘图文档服务生效 |
+| Writer | 标题树（`OutlineEntry`，按父项重建层级），目标是对应标题所在的页 | 文字超链接、书签链接、交叉引用、文本框/图形里的 URL 字段 | 来自渲染设备的 `PDFExtOutDevData`（见下）；`IsFirstPage` 时 `SwEnhancedPDFExportHelper` 遍历 `getIDocumentOutlineNodesAccess()` + `GotoOutline()`/`GetCharRect()` 生成目录与文档内链接，`IsLastPage` 时补齐 EditEngine（文本框、图形文字）的 URL 字段 |
+| Calc | 不取 | 单元格里的 URL 字段 | 电子表格也实现 `XDrawPagesSupplier`（每张表一个 draw page，用于表单控件），所以页/表列表不算目录；页号与区域来自 `PDFExtOutDevData`（`ScModelObj` 的 PDF 链接请求与 drawinglayer 的 URL 字段） |
+
+### PDF 导出数据的接线（N3）
+
+Writer 的标题树、书签、交叉引用和 URL 字段，以及任何带 EditEngine 的模块（Impress/Calc 的文本范围链接），只有排版后才知道页号与矩形。这份数据本来就存在：`SwXTextDocument::render()` 在 `bIsPDFExport` 时（OFD 导出没有传 `IsPrinter`，因此成立）构造 `SwEnhancedPDFExportHelper`，把标题/书签/链接写进**渲染设备上的** `vcl::PDFExtOutDevData`；`drawinglayer` 的 `VclMetafileProcessor2D` 为 `FIELD_TYPE_URL` 调 `CreateLink()`。导出过滤器现在按 PDF 导出的做法挂上这个对象：
+
+- `ofdexport`：渲染前 `pDevice->SetExtOutDevData(pData)`，`SetIsExportBookmarks(true)`（标题树），`SetIsExportNotes(false)`/`SetIsExportTransitionEffects(false)`（PDF 的注释与换页效果在 OFD 里没有对应物）；每页 `SetCurrentPageNumber(渲染页号)`（sd 记录形状点击动作用它）。只加 `IsFirstPage`/`IsLastPage`，**不加** `HasPDFExtOutDevData`：后者会让 helper 在每一页都跑一遍，PDF 导出自己也不传。渲染结束后先 `SetExtOutDevData(nullptr)` 再销毁对象（设备比它活得久）。
+- 备注页那一趟不挂数据：备注页属于第二套页，里面的链接会指向幻灯片页。
+- `vcl::PDFExtOutDevData::GetCollectedNavigation()`：只读访问器，返回中立的 `CollectedLink`/`CollectedDest`/`CollectedOutlineItem`（各自的记录 id、页号、`MapMode`、矩形、URL/目标）。记录 id 是 `Create*()` 当时返回的号，按“取号的动作品类”重放一遍即可还原，因此 `SetLinkURL()`/`SetLinkDest()` 能对上自己的链接；未解析的书签（EditEngine 的 `#名称`）不猜页而是留空，消费端丢弃。
+- `appendPdfExportNavigation()`（`ofdnavigation.cxx`）做三件事：
+  - **页号**：记录里的页号是模块自己分页的序号，导出逐页渲染同一套分页，所以它就是渲染页号；用 `渲染页号 → 导出页号` 的映射换算（跳过页得到 -1，目标随之丢弃，不写错页）。
+  - **坐标**：记录带的 `MapMode` 就是记录当时的单位与原点（Writer 在记录前把原点移到页面左上角），用 `OutputDevice::LogicToLogic(矩形, 记录MapMode, 1/100 mm)` 换算成页面 mm——X 向右、Y 向下，与 OFD 的 `Boundary` 同向，**不需要翻转**（PDF 的 `PDFPage::convertRect()` 之所以翻转，是因为 PDF 用户空间 Y 向上）。换算到 1/100 mm 保留 0.01 mm 精度：`LogicToLogic` 的整毫米目标会让矩形粗糙到 1 mm。
+  - **树与去重**：目录按父项重建（深度 = 父项深度 + 1，空白标题丢弃，无有效目标就只写标题）；外部链接写 `URI`，文档内链接写 `Goto`；重复的（同页、同目标、同区域，容差 0.1 mm）只保留先出现的一个，与 Impress/Draw 已有的形状链接冲突时形状链接优先（旋转形状的 `Hyperlink` 是外接框、`OnClick` 是未变换矩形，两者包住同一块区域，只写前者）。目录只对文本文档取：演示文稿的幻灯片列表由 `XDrawPagesSupplier` 提供，电子表格的表名列表不是文档目录，取它会给每一份 Calc 导出凭空加一个 `Outlines`。
+- 默认输出：设备上挂 `PDFExtOutDevData` 只影响记录，不改变绘制。15 份样张（plain Writer/Calc、表格、图片、装饰线、竖排、RTL、Draw/Impress）在改动前后的 `.ofd` **逐字节相同**；带导航的样张除 `OFD.xml`（`DocID` 参与注释部件摘要）、`Document.xml`（`Outlines`/`Annotations`）与新增的 `Annotations/` 之外，每页 `Content.xml` 也逐字节相同。
 
 阅读端的兼容性：标准只规定 `OutlineElem`，`ofd-engine` 早先只认 `Outline`（且子节点必须包在 `Outlines` 里），因此标准写法的目录在任何生产者生成的包里都被丢弃。引擎已单独修正为两种写法都读（`ofd-engine` 提交 "Read standard OutlineElem outline nodes of an OFD package"，ABI 仍为 1）；使用旧版 `libofd.so` 的阅读端读不到本次导出的目录，链接注解不受影响。
 
@@ -358,7 +371,7 @@ Doc_0/Res/image_N.png
 
 ## 已知限制
 
-- **Writer 不导出目录/书签/超链接。** 页号与矩形只有排版后才存在，`XRenderable` 不提供这条数据通道；后续方案见 `filter/source/ofd/ofdnavigation.cxx` 的注释与开发文档 C11 小节（与 `SwEnhancedPDFExportHelper` 同源的取数，通过渲染选项把收集器交给 Writer）。Impress/Draw 的幻灯片列表与形状链接已导出。
+- ~~Writer 不导出目录/书签/超链接~~ 已由 N3 解决：页号与矩形仍然只有排版后才知道，但 Writer 本来就把它写进渲染设备的 `vcl::PDFExtOutDevData`（与 PDF 导出的书签/链接同源），导出过滤器现在读这份数据，见上面「PDF 导出数据的接线」。剩下的是阅读端/语义差异，不是取数缺口：书签名本身在 OFD 里没有对应物（只作为内部链接的目标），目录项也有 `Title` 与页面目标两项。
 - **注释不写 `Creator`/`LastModDate`。** 标准把它们列为注释的必选属性，但两者都是产生导出时刻的“新”元数据：写进去会让同一文档的两次导出不再逐字节相同（与 `DocID` 的可复现性冲突），也不代表文档的真实信息。阅读器不依赖它们显示链接。
 - **字体不嵌入。** `PublicRes` 只写字体族名，读取端用自己的字体渲染，字形与原文档内嵌字体不同（渲染比较中文字页约 1–5% 像素差异，无文字页 0.0–0.5%）。`FontFile` 需要 VCL 暴露字体文件路径（`PrintFontManager` 目前是 `vcl/inc/unx/` 私有头），留待后续阶段。
 - **符号字体里的私用区文字依赖阅读端字体，只有记录侧有字形时才转轮廓。** Writer/Impress 的项目符号是 Unicode 字符，任何阅读端都能显示（`validation/run-ofd-symbol-fallback.sh` 在没有 OpenSymbol 的字体集下渲染也仍然可见）；旧文档的 OpenSymbol 私用区项目符号（`U+F0B7` 等）在当前 OpenSymbol 里没有字形，LibreOffice 自己也画成替代框，导出因此保留 `TextObject`（`text-symbol` 降级），有该字符的符号字体（如 Windows 的 `Symbol`）的阅读端仍能显示，没有的则显示缺字。Wingdings/Symbol 这类记录侧有字形的 run 导出为字形轮廓，不再依赖阅读端字体，代价是这些字符不可选中、也不参与文本搜索。
@@ -377,7 +390,9 @@ Doc_0/Res/image_N.png
   - 多栏的栏距/栏间线与分栏符来自 Writer 的绘制（节的栏按节内容高度画栏间线、页面样式的栏按整栏高度画），导出只写图元。
 - Impress 的母版与页面背景由 `render()` 的页面重绘给出（与 PDF 导出同一路径），因此效果与本地打印/PDF 一致；演示文稿专有的对象（动画、切换效果、交互）只输出静态外观或完全不输出。
 - **备注页只在显式要求时导出**（`ExportNotesPages`，见「演示文稿的备注页」）。缺省导出仍是幻灯片序列；讲义没有对应页，不导出。
-- **文本框里的部分文字超链接不出现在 OFD 里。** 形状的 `Hyperlink` 已有链接注解（C11），而文本范围链接（`HyperLinkURL`）需要排版后每个片段的矩形，`XRenderable` 不提供这条数据；与 Writer 的标题/链接同属「模块侧取数」缺口，方案见开发文档 C11/I2 小节。
+- **文本框里的文字超链接** 已随 N3 导出（`drawinglayer` 的 URL 字段进入 `PDFExtOutDevData`）：Impress 文本框里的 URL 字段与 Writer 文本框/图形文字里的链接都有链接注解，一行文字折成多行时每行一个区域（与 PDF 导出一致）。
+- **Writer 的链接区域是排版记录，不伪造**：没有对应的排版数据时（例如模块不写 PDF 扩展数据）就没有链接；`#书签名` 这种只有模块自己能解析的目标在无法解析时整条丢弃。
+- **Calc 的目录**：表名列表不写进 `Outlines`（会给每份导出凭空加目录）；单元格里的 URL 字段仍然导出链接注解。
 - **页面的 `BookmarkURL` 不是可点击链接。** sd 的 `SdPage` 用它表示「链接的幻灯片」（`FileName#BookmarkName`，跨文档链接的数据引用），不是点击动作；点击动作在 Impress 里只存在于形状（`Shape::Hyperlink`），已由形状链接覆盖。
 - Calc 的打印选项（`IsSuppressEmptyPages`、`PrintContent`、`PageRange`、`EvenOdd` 等）没有接入 FilterData，输出固定使用 Calc 原生 PDF 导出的缺省值，保证两种格式的页数与页序一致；要改变空白页或页面范围应修改文档的打印区域/页面样式，或用 `Selection` 导出指定范围。
 - Calc 与 PDF 导出一样只输出静态页面内容：批注（默认不打印）、超链接、表单控件、数据有效性提示等没有交互语义；图表与嵌入对象按 Calc 的打印结果输出。
@@ -509,11 +524,26 @@ make CppunitTest_filter_ofd
 #                           目录参与 DocID
 make CppunitTest_filter_ofd
 
+#   PdfNavigationTest         PDF 导出数据 → 目录/链接：按父项重建的层级、空白标题丢弃、
+#                           无目标项只写标题、目标页被跳过时丢目标、渲染页号到导出页号的映射、
+#                           记录 MapMode 的单位与原点换算成页面 mm（Y 不翻转）、
+#                           URI 与 Goto、无目标/零面积的链接丢弃、重复链接只留一个、
+#                           形状链接优先于同一区域的记录链接、共享 id 序列（备注/命名目标/
+#                           注册目标的 Create*）不影响链接的目标、未解析的 EditEngine 书签
+#                           不猜页、目录可选（电子表格只取链接）
+make CppunitTest_filter_ofd
+make CppunitTest_vcl_pdfexport
+
 # Impress/Writer 端到端：样张（validation/make-navigation-samples.py：四个幻灯片名 + 隐藏页、
-# 外部超链接、含内嵌链接的 15° 旋转框、每个幻灯片一页备注；Writer 的两级标题 + 书签 + 超链接）
+# 外部超链接、含内嵌链接的 15° 旋转框、带两个 URL 字段的文本框、每个幻灯片一页备注；
+# Writer 的三级标题 + 书签 + 目录 + 外部/内部文字链接 + 交叉引用 + 第二页文本框里的两个
+# URL 字段；另有 writer-plain / calc-plain 两份无导航内容的样张）
 # → OFD + 原生 PDF，检查 Outlines/注解部件（validation/check-ofd-navigation.py）、
-# 用 ofd-engine 的 C API 核对 outline 数量/标题/depth/parent/page_index 与 link 的 kind/页/Area，
+# 用 ofd-engine 的 C API 核对 outline 数量/标题/depth/parent/page_index 与 link 的 kind/页/Area、
+# 与 PDF 的 /Outlines 树和链接区域逐项比较（validation/compare-ofd-navigation-pdf.py，
+# 2 px 容差；旋转形状的外接框比 PDF 的矩形大，报告里会写出差值），
 # 96 dpi 下与 PDF 逐页比较，并去掉注解后再渲染一次（必须 0.000 % 差异）；
+# 无导航内容的样张必须没有 Outlines/Annotations；
 # 同一份样张再用 ExportNotesPages / ExportOnlyNotesPages 导出两次，
 # 检查页数、页序、纸张与目录/链接（validation/check-impress-notes-ofd.py）并与同选项 PDF 比较
 #   PROGRAM=<build tree>/instdir/program OFD_ENGINE=<ofd-engine build> \

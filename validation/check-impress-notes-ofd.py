@@ -132,8 +132,14 @@ def check_notes(archive, document):
     index_part = read(archive, 'Doc_0/Annotations/Annotations.xml')
     expect('PageID="' + ids[0] + '"' in index_part,
            'the link annotations do not belong to the first slide')
+    # Only the slides carry links: the shape hyperlinks of slide 1 and the URL
+    # fields of the text box of slide 2.  A notes page has none.
+    listed = re.findall(r'<ofd:Page PageID="([^"]+)"', index_part)
+    expect(listed and all(page in ids[:3] for page in listed),
+           f'the annotation index lists {listed}, expected slide pages only')
     parts = [name for name in archive.namelist() if name.startswith('Doc_0/Annotations/')]
-    expect(len(parts) == 2, f'the package carries {parts}, expected the index and one page part')
+    expect(len(parts) == 1 + len(listed),
+           f'the package carries {parts}, expected the index and one part per page with links')
 
 
 def check_only_notes(archive, document):

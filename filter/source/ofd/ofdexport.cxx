@@ -32,6 +32,7 @@
 #include <tools/stream.hxx>
 #include <unotools/tempfile.hxx>
 #include <vcl/gdimtf.hxx>
+#include <vcl/pdfextoutdevdata.hxx>
 #include <vcl/svapp.hxx>
 #include <vcl/virdev.hxx>
 #include <toolkit/awt/vclxdevice.hxx>
@@ -40,6 +41,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <memory>
 #include <vector>
 
 #include <boost/property_tree/json_parser/error.hpp>
@@ -146,6 +148,22 @@ bool hasArgument(const std::vector<beans::PropertyValue>& rArguments, std::u16st
                        [rName](const beans::PropertyValue& rValue) { return rValue.Name == rName; });
 }
 
+/** Whether the document of a reference supports a service. */
+bool supportsService(const uno::Reference<lang::XComponent>& rDocument, std::u16string_view rService)
+{
+    const uno::Reference<lang::XServiceInfo> xInfo(rDocument, uno::UNO_QUERY);
+    if (!xInfo.is())
+        return false;
+    try
+    {
+        return xInfo->supportsService(OUString(rService));
+    }
+    catch (const uno::Exception&)
+    {
+        return false;
+    }
+}
+
 /** Whether a document paginates presenter notes pages.
 
     The notes pages are a second set of pages of a presentation: the PDF export
@@ -155,17 +173,7 @@ bool hasArgument(const std::vector<beans::PropertyValue>& rArguments, std::u16st
     must not be asked for a second pass of the pages it already rendered. */
 bool hasNotesPages(const uno::Reference<lang::XComponent>& rDocument)
 {
-    const uno::Reference<lang::XServiceInfo> xInfo(rDocument, uno::UNO_QUERY);
-    if (!xInfo.is())
-        return false;
-    try
-    {
-        return xInfo->supportsService(u"com.sun.star.presentation.PresentationDocument"_ustr);
-    }
-    catch (const uno::Exception&)
-    {
-        return false;
-    }
+    return supportsService(rDocument, u"com.sun.star.presentation.PresentationDocument");
 }
 
 /// Product name of the export; it is not the author of the document.
@@ -218,15 +226,27 @@ void applyDocumentProperties(const uno::Reference<lang::XComponent>& rDocument,
 
     A module that exposes its pages without a layout (a presentation, a drawing)
     is read through its own interfaces, see collectNavigation().  Modules that
-    only know where a heading or a link ends up while they lay the page out are
-    not readable this way, so a document without navigation data simply exports
-    without an outline or link annotations. */
+    only know where a heading or a link ends up while they lay the page out
+    record it for the PDF export instead (PDFExtOutDevData on the render
+    device), and that recording is the second source of the navigation data, see
+    appendPdfExportNavigation().  A document without navigation data simply
+    exports without an outline or link annotations. */
 void applyNavigation(const uno::Reference<lang::XComponent>& rDocument,
-                     const std::vector<sal_Int32>& rRendererPages, Package& rPackage)
+                     const std::vector<sal_Int32>& rRendererPages,
+                     const vcl::PDFExtOutDevData* pPdfData, Package& rPackage)
 {
     try
     {
         Navigation aNavigation = collectNavigation(rDocument, rRendererPages);
+        if (pPdfData)
+        {
+            // Only a text document records a heading tree for its outline; the
+            // page lists of a presentation and of a spreadsheet come from the
+            // pages themselves and do not belong into it.
+            const bool bTakeOutline
+                = supportsService(rDocument, u"com.sun.star.text.TextDocument");
+            appendPdfExportNavigation(*pPdfData, rRendererPages, aNavigation, bTakeOutline);
+        }
         if (aNavigation.empty())
             return;
         sal_Int32 nLinks = 0;
@@ -532,6 +552,22 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     rtl::Reference<VCLXDevice> xDevice(new VCLXDevice);
     xDevice->SetOutputDevice(aDevice.get());
 
+    // The navigation data of the pages is collected the way the PDF export
+    // collects it: the render device carries a vcl::PDFExtOutDevData while the
+    // pages are rendered.  Writer writes the outline, the bookmarks and the
+    // hyperlinks of its layout into it (SwEnhancedPDFExportHelper) and the
+    // drawinglayer records the URL fields of an EditEngine, so a module that
+    // knows where a heading or a link ends up hands the data over here instead
+    // of the exporter guessing pages and rectangles.  The recording is read once
+    // after the last page; the guard detaches it before the device goes away.
+    std::unique_ptr<vcl::PDFExtOutDevData> pPdfData(new vcl::PDFExtOutDevData(*aDevice));
+    pPdfData->SetIsExportBookmarks(true);
+    // Notes and page transitions of the PDF export have no OFD equivalent, and
+    // the PDF export records them only when a caller asks for them.
+    pPdfData->SetIsExportNotes(false);
+    pPdfData->SetIsExportTransitionEffects(false);
+    comphelper::ScopeGuard aExtDataGuard([&] { aDevice->SetExtOutDevData(nullptr); });
+
     std::vector<beans::PropertyValue> aRenderOptionsVector{
         comphelper::makePropertyValue(u"RenderDevice"_ustr,
                                       uno::Reference<awt::XDevice>(xDevice)),
@@ -679,6 +715,10 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
         // Every pass renders with its own page kind; the last pagination call
         // left its option value behind.
         setOptionValue(aRenderOptions, u"ExportNotesPages"_ustr, uno::Any(bNotesPass));
+        // The navigation data addresses the pages of the document.  The notes
+        // pages of a presentation are a second page set whose outline and links
+        // would address the slides, so they record none.
+        aDevice->SetExtOutDevData(bNotesPass ? nullptr : pPdfData.get());
         const sal_Int32 nPageCount = bNotesPass ? nNotesCount : nSlideCount;
         for (sal_Int32 nPage = 0; nPage < nPageCount; ++nPage)
         {
@@ -691,6 +731,11 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
             setOptionValue(aRenderOptions, u"IsFirstPage"_ustr, uno::Any(nPage == 0));
             setOptionValue(aRenderOptions, u"IsLastPage"_ustr,
                            uno::Any(nPage + 1 == nPageCount));
+            // The page the module is drawing, for the link areas it records
+            // itself (a presentation records the click interaction of a shape
+            // with the page it is on): the renderer index, which the exported
+            // page is known for when the recording is read.
+            pPdfData->SetCurrentPageNumber(nPage);
 
             uno::Sequence<beans::PropertyValue> aRenderer;
             try
@@ -812,12 +857,13 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
 
     applyDocumentProperties(mxDocument, aPackage);
 
-    // Outlines (the slide list of a presentation) and the link areas of its
-    // shapes are read from the document model; a module that needs its layout to
-    // know where a heading or a link is yields none, and nothing is written.
-    // A notes only export has no slide page to address, so the empty renderer
-    // map yields no outline and no link either.
-    applyNavigation(mxDocument, aRendererPages, aPackage);
+    // Outlines (the slide list of a presentation, the heading tree of a text
+    // document) and the link areas of the pages are read from the document model
+    // and from the navigation data the modules recorded while they rendered.
+    // A document that provides neither exports without an outline and without
+    // annotations.  A notes only export has no slide page to address, so the
+    // empty renderer map yields no outline and no link either.
+    applyNavigation(mxDocument, aRendererPages, pPdfData.get(), aPackage);
 
     // Test hook: the acceptance suite checks that a failed export leaves the
     // previous target content untouched.

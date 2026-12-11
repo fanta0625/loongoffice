@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks the outline and link structure of an exported OFD package (C11).
+"""Checks the outline and link structure of an exported OFD package (C11, N3).
 
     check-ofd-navigation.py <package.ofd> <case>
 
@@ -12,12 +12,20 @@
     hyperlinks of slide 1 are annotations of type Link in their own parts: an
     external URI and an internal Goto to the page of the ``Details`` slide.  The
     area of the rotated shape is its axis aligned bounding box, not the
-    untransformed rectangle.
+    untransformed rectangle.  The text box of slide 2 carries two URL fields,
+    which the drawinglayer records while the text is painted: an external
+    address and a jump to the ``Summary`` slide.
 ``writer-navigation``
-    Writer needs its layout to know where a heading, a bookmark or a hyperlink
-    ends up, which the pagination of the export does not expose.  The export
-    therefore writes no outline and no link annotation (the limitation is
-    documented in the development plan); the pages themselves are complete.
+    The heading tree of the document is the outline of the package (three levels
+    and a second top level entry on the second page; the table of contents is
+    body text and must not appear in it), and the hyperlinks of its layout are
+    link annotations: an external text link, a link to the bookmark, a cross
+    reference and, on the second page, the two links of a text frame.  The
+    rectangles are compared with the PDF export by
+    validation/compare-ofd-navigation-pdf.py.
+``writer-plain``, ``calc-plain``
+    Documents without a heading, a bookmark or a link: the package must not
+    carry the optional navigation parts at all.
 
 The exit status is 1 when an expectation does not hold.
 """
@@ -48,30 +56,51 @@ def page_ids(document):
 
 
 def outline_entries(document):
-    """(title, page id) of the outline nodes, in pre-order."""
+    """(title, depth, page id) of the outline nodes, in pre-order.
+
+    An OFD outline node is written before its children, so the order of the
+    opening tags is the pre-order of the tree and the nesting of the tags gives
+    the depth of an entry.
+    """
     block = re.search(r'<ofd:Outlines>(.*)</ofd:Outlines>', document, re.S)
     if not block:
         return None
-    nodes = re.findall(r'<ofd:OutlineElem Title="([^"]*)">(.*?)</ofd:OutlineElem>', block.group(1), re.S)
     entries = []
-    for title, body in nodes:
-        dest = re.search(r'<ofd:Dest PageID="([^"]+)"/>', body)
-        entries.append((title, dest.group(1) if dest else None))
-    return entries
+    stack = []
+    for match in re.finditer(r'<ofd:OutlineElem Title="([^"]*)"|<ofd:Dest PageID="([^"]+)"/>'
+                             r'|</ofd:OutlineElem>', block.group(1)):
+        if match.group(1) is not None:
+            entries.append([match.group(1), len(stack), None])
+            stack.append(entries[-1])
+            continue
+        if match.group(2) is not None:
+            # The first destination of an element is its own one.
+            if stack and stack[-1][2] is None:
+                stack[-1][2] = match.group(2)
+            continue
+        if stack:
+            stack.pop()
+    return [(title, depth, page) for title, depth, page in entries]
 
 
 def annotations_of(archive, document, page_index, ids):
     """(boundary, action) of the annotations of one page."""
     index = read(archive, 'Doc_0/Annotations/Annotations.xml')
     expect('<ofd:Annotations' in index, 'the annotation index is not an <ofd:Annotations> part')
-    page = re.search(r'<ofd:Page PageID="([^"]+)"><ofd:FileLoc>([^<]+)</ofd:FileLoc></ofd:Page>',
-                     index)
-    expect(page is not None, 'the annotation index lists no page')
-    if page is None:
+    pages = re.findall(r'<ofd:Page PageID="([^"]+)"><ofd:FileLoc>([^<]+)</ofd:FileLoc>'
+                       r'</ofd:Page>', index)
+    expect(len(pages) > 0, 'the annotation index lists no page')
+    if not pages:
         return []
-    expect(page.group(1) == ids[page_index],
-           f'the annotation index names page {page.group(1)}, expected {ids[page_index]}')
-    annots = read(archive, 'Doc_0/Annotations/' + page.group(2))
+    # The index lists the pages that carry annotations, in page order.
+    listed = [page_id for page_id, _ in pages]
+    expect(listed == [page_id for page_id in ids if page_id in listed],
+           f'the annotation index lists {listed}, expected page order')
+    location = next((file for page_id, file in pages if page_id == ids[page_index]), None)
+    if location is None:
+        expect(False, f'page {page_index + 1} carries no annotation part')
+        return []
+    annots = read(archive, 'Doc_0/Annotations/' + location)
     expect('<ofd:PageAnnot' in annots, 'the page annotation part is not a <ofd:PageAnnot>')
     result = []
     for match in re.finditer(r'<ofd:Annot ID="(\d+)" Type="Link" Visible="true">'
@@ -92,7 +121,8 @@ def check_impress(archive, document):
     entries = outline_entries(document)
     expect(entries is not None, 'the package has no <ofd:Outlines>')
     if entries is not None:
-        expect(entries == [('Overview', ids[0]), ('Details', ids[1]), ('Summary', ids[2])],
+        expect(entries == [('Overview', 0, ids[0]), ('Details', 0, ids[1]),
+                           ('Summary', 0, ids[2])],
                f'the outline is {entries}, expected the three exported slide names')
     # The hidden slide is skipped without renumbering the pages of the outline.
     for number in range(3):
@@ -126,14 +156,82 @@ def check_impress(archive, document):
                f'the area of the rotated link is {rotated[0]}, expected its bounding box')
 
 
+def check_impress_text_links(archive, document):
+    """The URL fields of the text box of slide 2 became link annotations."""
+    ids = page_ids(document)
+    annots = annotations_of(archive, document, 1, ids)
+    expect(len(annots) == 2, f'page 2 carries {len(annots)} link annotations, expected 2')
+    if len(annots) != 2:
+        return
+    actions = [action for _, action in annots]
+    expect('<ofd:URI URI="https://example.org/text?x=1&amp;y=2"/>' in actions,
+           f'the URL field of the text box is {actions}, expected its escaped address')
+    expect(f'<ofd:Goto><ofd:Dest PageID="{ids[2]}"/></ofd:Goto>' in actions,
+           f'the second URL field is {actions}, expected a jump to page 3')
+    # Two different targets on two different areas of the text box: neither the
+    # text range links nor the shape hyperlinks of slide 1 are written twice.
+    boundaries = [boundary for boundary, _ in annots]
+    expect(len(set(boundaries)) == 2, f'the link areas of page 2 are {boundaries}')
+    expect(len(set(actions)) == 2, f'the actions of page 2 are {actions}')
+
+
 def check_writer(archive, document):
     ids = page_ids(document)
-    expect(len(ids) == 1, f'the package has {len(ids)} pages, expected 1')
-    # The limitation of the module: no layout, so no outline and no links.
-    expect('<ofd:Outlines>' not in document, 'Writer writes an outline although it has no layout')
-    expect('<ofd:Annotations>' not in document, 'Writer writes link annotations')
+    expect(len(ids) == 2, f'the package has {len(ids)} pages, expected 2')
+    if len(ids) < 2:
+        return
+    entries = outline_entries(document)
+    expect(entries is not None, 'the package has no <ofd:Outlines>')
+    if entries is not None:
+        # Three levels of headings, and the second top level entry starts on the
+        # second page: the target of a heading is the page it is laid out on.
+        expected = [('Chapter One', 0, ids[0]), ('Section 1.1', 1, ids[0]),
+                    ('Subsection 1.1.1', 2, ids[0]), ('Chapter Two', 0, ids[1])]
+        expect(entries == expected, f'the outline is {entries}, expected {expected}')
+        expect(all('Table of Contents' != title for title, _, _ in entries),
+               'the table of contents is part of the outline')
+
+    expect('<ofd:Annotations>Annotations/Annotations.xml</ofd:Annotations>' in document,
+           'Document.xml does not point at the annotation index')
+
+    # Page 1: the external text link, the link to the bookmark and the cross
+    # reference to it (which the PDF export writes as a link as well).
+    annots = annotations_of(archive, document, 0, ids)
+    expect(len(annots) == 3, f'page 1 carries {len(annots)} link annotations, expected 3')
+    actions = [action for _, action in annots]
+    expect('<ofd:URI URI="https://example.org/writer?a=1&amp;b=2"/>' in actions,
+           f'the external text link is {actions}, expected its escaped address')
+    expect(actions.count(f'<ofd:Goto><ofd:Dest PageID="{ids[0]}"/></ofd:Goto>') == 2,
+           f'the internal links are {actions}, expected two jumps to page 1')
+
+    # Page 2: the text frame carries an external URL field and a link to the
+    # bookmark of the first page; the link of the wrapped text is written once
+    # per line.
+    annots = annotations_of(archive, document, 1, ids)
+    expect(len(annots) == 3, f'page 2 carries {len(annots)} link annotations, expected 3')
+    boundaries = [boundary for boundary, _ in annots]
+    actions = [action for _, action in annots]
+    expect('<ofd:URI URI="https://example.org/shape?a=1&amp;b=2"/>' in actions,
+           f'the URL field of the text frame is {actions}, expected its escaped address')
+    expect(actions.count(f'<ofd:Goto><ofd:Dest PageID="{ids[0]}"/></ofd:Goto>') == 2,
+           f'the internal links of the text frame are {actions}')
+    expect(len(set(boundaries)) == 3, f'the link areas of page 2 are {boundaries} repeated')
+    # The link areas of the text frame are next to each other, on the lines the
+    # text box has: the exporter must not write the whole frame as one area.
+    for boundary in boundaries:
+        x, y, width, height = (float(value) for value in boundary.split())
+        expect(width < 60 and height < 10, f'the link area {boundary} is not a text range')
+
+
+def check_without_navigation(archive, document, case):
+    """A document without navigation content keeps the package without the
+    optional parts, exactly like before the navigation data was exported."""
+    expect('<ofd:Outlines>' not in document,
+           f'{case} writes an outline although it has no heading')
+    expect('<ofd:Annotations>' not in document,
+           f'{case} writes link annotations although it has no link')
     expect(not any('Annotations' in name for name in archive.namelist()),
-           'the package of Writer carries annotation parts')
+           f'the package of {case} carries annotation parts')
 
 
 def main():
@@ -149,8 +247,11 @@ def main():
                'the package carries no content derived DocID')
         if case == 'impress-navigation':
             check_impress(archive, document)
+            check_impress_text_links(archive, document)
         elif case == 'writer-navigation':
             check_writer(archive, document)
+        elif case in ('writer-plain', 'calc-plain'):
+            check_without_navigation(archive, document, case)
         else:
             print(f'unknown case {case}')
             return 2

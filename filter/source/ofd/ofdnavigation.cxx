@@ -16,6 +16,8 @@
 #include <com/sun/star/lang/XServiceInfo.hpp>
 
 #include <sal/log.hxx>
+#include <vcl/outdev.hxx>
+#include <vcl/pdfextoutdevdata.hxx>
 
 #include <algorithm>
 #include <cmath>
@@ -316,5 +318,161 @@ Navigation collectNavigation(const uno::Reference<lang::XComponent>& rDocument,
             aNavigation.links.emplace(nExported, std::move(aLinks));
     }
     return aNavigation;
+}
+
+namespace
+{
+/** The page of the package for a page number of a recording.
+
+    A recording numbers the pages of its own pagination.  The export renders
+    every page of that pagination in order, so a recorded page number is a
+    renderer index and the renderer map knows the page of the package.  A page
+    the export skipped yields -1, and so does a number without a renderer. */
+sal_Int32 exportedPage(sal_Int32 nRecordedPage, const std::vector<sal_Int32>& rRendererPages)
+{
+    if (nRecordedPage < 0 || size_t(nRecordedPage) >= rRendererPages.size())
+        return -1;
+    return rRendererPages[size_t(nRecordedPage)];
+}
+
+/** The area of a recorded rectangle, in page millimetres.
+
+    The recording keeps the MapMode of the moment the area was created.  It
+    carries the unit and the origin of the page (Writer moves the origin to the
+    top left corner of the page before it records a link or a destination), so a
+    conversion with that MapMode yields page relative coordinates in the same
+    direction OFD uses: X to the right, Y down.  A conversion to 1/100 mm keeps
+    two decimals of a millimetre, which is finer than the recorded geometry. */
+Placement toPageMM(const tools::Rectangle& rRect, const MapMode& rMapMode)
+{
+    const tools::Rectangle aRect
+        = OutputDevice::LogicToLogic(rRect, rMapMode, MapMode(MapUnit::Map100thMM));
+    Placement aPlacement;
+    const double nLeft = std::min(aRect.Left(), aRect.Right()) / 100.0;
+    const double nTop = std::min(aRect.Top(), aRect.Bottom()) / 100.0;
+    const double nRight = std::max(aRect.Left(), aRect.Right()) / 100.0;
+    const double nBottom = std::max(aRect.Top(), aRect.Bottom()) / 100.0;
+    aPlacement.set(nLeft, nTop, nRight, nBottom);
+    return aPlacement;
+}
+
+bool sameTarget(const LinkAnnot& rFirst, const LinkAnnot& rSecond)
+{
+    if (rFirst.kind != rSecond.kind)
+        return false;
+    return rFirst.kind == LinkKind::Uri ? rFirst.uri == rSecond.uri : rFirst.page == rSecond.page;
+}
+
+/// Tolerance of two areas that describe the same part of a page, in millimetres.
+constexpr double constAreaTolerance = 0.1;
+
+bool sameArea(const Placement& rFirst, const Placement& rSecond)
+{
+    return std::abs(rFirst.x - rSecond.x) <= constAreaTolerance
+           && std::abs(rFirst.y - rSecond.y) <= constAreaTolerance
+           && std::abs(rFirst.width - rSecond.width) <= constAreaTolerance
+           && std::abs(rFirst.height - rSecond.height) <= constAreaTolerance;
+}
+
+/** Whether one area is part of the other one.
+
+    Two sources describe the same clickable part of a page differently: the
+    hyperlink of a presentation shape is its axis aligned bounding box (rotation
+    and shear applied), while the click interaction of the same shape is its
+    untransformed rectangle.  Both make the same part of the page clickable, so
+    only one of them is written. */
+bool containsArea(const Placement& rOuter, const Placement& rInner)
+{
+    return rOuter.x <= rInner.x + constAreaTolerance
+           && rOuter.y <= rInner.y + constAreaTolerance
+           && rOuter.x + rOuter.width + constAreaTolerance >= rInner.x + rInner.width
+           && rOuter.y + rOuter.height + constAreaTolerance >= rInner.y + rInner.height;
+}
+
+/** Adds a link area unless the page already carries the same one. */
+void addLink(std::map<sal_Int32, std::vector<LinkAnnot>>& rLinks, sal_Int32 nPage,
+             LinkAnnot aLink)
+{
+    auto& rPageLinks = rLinks[nPage];
+    for (const auto& rExisting : rPageLinks)
+    {
+        if (!sameTarget(rExisting, aLink))
+            continue;
+        if (sameArea(rExisting.placement, aLink.placement)
+            || containsArea(rExisting.placement, aLink.placement)
+            || containsArea(aLink.placement, rExisting.placement))
+            return;
+    }
+    rPageLinks.push_back(std::move(aLink));
+}
+}
+
+void appendPdfExportNavigation(const vcl::PDFExtOutDevData& rData,
+                               const std::vector<sal_Int32>& rRendererPages,
+                               Navigation& rNavigation, bool bTakeOutline)
+{
+    const vcl::CollectedNavigation aCollected = rData.GetCollectedNavigation();
+
+    // Destination id to the page of the package; a destination on a page the
+    // export skipped stays unknown, so an entry that points at it keeps no
+    // target instead of pointing at another page.
+    std::map<sal_Int32, sal_Int32> aDestPages;
+    for (const auto& rDest : aCollected.dests)
+        aDestPages.emplace(rDest.id, exportedPage(rDest.page, rRendererPages));
+
+    // Outline: the recording is the pre-order tree of the document, every item
+    // naming its parent, so the depth of an item follows from its parent.  Only
+    // a heading tree is an outline; a slide or sheet list is the page list of
+    // the package itself and stays out of it.
+    std::map<sal_Int32, int> aDepthById;
+    if (bTakeOutline && rNavigation.outlines.empty())
+    {
+        for (const auto& rItem : aCollected.outlines)
+        {
+            const OUString aTitle = rItem.title.trim();
+            if (aTitle.isEmpty())
+                continue;
+            int nDepth = 0;
+            if (rItem.parent >= 0)
+            {
+                const auto it = aDepthById.find(rItem.parent);
+                if (it != aDepthById.end())
+                    nDepth = it->second + 1;
+            }
+            aDepthById.emplace(rItem.id, nDepth);
+            sal_Int32 nPage = -1;
+            const auto itDest = aDestPages.find(rItem.destId);
+            if (itDest != aDestPages.end())
+                nPage = itDest->second;
+            rNavigation.outlines.push_back({ aTitle, nDepth, nPage });
+        }
+    }
+
+    // Links: an external address is written as it is, a link into the document
+    // becomes a jump to the page of its destination.
+    for (const auto& rLink : aCollected.links)
+    {
+        const sal_Int32 nPage = exportedPage(rLink.page, rRendererPages);
+        if (nPage < 0)
+            continue;
+        LinkAnnot aLink;
+        aLink.placement = toPageMM(rLink.rect, rLink.mapMode);
+        if (aLink.placement.width <= 0.0 || aLink.placement.height <= 0.0)
+            continue;
+        if (!rLink.url.isEmpty())
+        {
+            aLink.kind = LinkKind::Uri;
+            aLink.uri = rLink.url;
+        }
+        else
+        {
+            const auto itDest = aDestPages.find(rLink.destId);
+            if (itDest == aDestPages.end() || itDest->second < 0)
+                continue;
+            aLink.kind = LinkKind::Page;
+            aLink.page = itDest->second;
+        }
+        addLink(rNavigation.links, nPage, std::move(aLink));
+    }
 }
 }
