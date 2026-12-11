@@ -1624,6 +1624,9 @@ struct MetaFileMapper::Impl
     /// Set when the map mode of a probed group cannot be resolved, so that the
     /// group is replayed as a whole instead of mapping its objects.
     bool groupUnmappable = false;
+    /// Set when a polygon gradient became a vector object, so that the caller
+    /// drops the rest of its XGRAD sequence (see processActions()).
+    bool gradientExMapped = false;
 
     Impl(Package& rPackage, sal_Int32 nPageIndex, double nWidth, double nHeight,
          sal_Int32 nDPIX, sal_Int32 nDPIY)
@@ -1944,6 +1947,64 @@ struct MetaFileMapper::Impl
         basegfx::B2DPolyPolygon aGeometry;
         aGeometry.append(basegfx::utils::createPolygonFromRect(aRange));
         addPath(aGeometry, rState, true, false, 0.0, {}, LineCap::Butt, LineJoin::Miter, false,
+                &aGradient);
+        return true;
+    }
+
+    /** Maps a gradient of a recorded poly-polygon to a path filled with an OFD
+        shading.
+
+        VCL records such a gradient as an XGRAD sequence: the GRADIENTEX action
+        carries the polygon, and the shading behind it is painted on the
+        bounding box of that polygon and clipped to the polygon
+        (OutputDevice::ClipAndDrawGradientMetafile()).  The geometry of the
+        object is therefore the polygon, while the shading axis comes from its
+        bounding box, which is the rectangle toGradient() expects.
+
+        Returns false when the gradient has no shading counterpart, so that the
+        caller replays it into an image instead. */
+    bool addGradientPoly(const MetaGradientExAction& rAction, const MapperState& rState)
+    {
+        const tools::PolyPolygon& rPolyPoly(rAction.GetPolyPolygon());
+        const tools::Rectangle aBoundRect(rPolyPoly.GetBoundRect());
+        if (aBoundRect.IsEmpty())
+        {
+            degrade(u"gradient-fill"_ustr, u"the gradient polygon has no area"_ustr);
+            return true;
+        }
+
+        const basegfx::B2DPolyPolygon aGeometry = toMM(rPolyPoly, rState.mapMode);
+        const basegfx::B2DRange aRange = aGeometry.getB2DRange();
+        if (!aGeometry.count() || !isUsable(aRange) || aRange.isEmpty())
+        {
+            degrade(u"gradient-fill"_ustr, u"the gradient polygon has no usable geometry"_ustr);
+            return true;
+        }
+        Gradient aGradient;
+        if (!toGradient(rAction.GetGradient(), aBoundRect, rState.mapMode, aGradient))
+            return false;
+
+        // VCL records the shading of a polygon gradient twice: this action, which
+        // paints the polygon inside the clip of the recording, and right behind it
+        // the same shading on the bounding box of the polygon with the clip
+        // *replaced* by the polygon (OutputDevice::ClipAndDrawGradientMetafile()).
+        // The union of both paintings is the polygon itself, so the state clip
+        // neither limits the painted area nor can it drop the gradient: writing it
+        // would cut a chart wall whose polygon reaches into the margin of the page
+        // (the PDF export, which does not replay the metafile, paints it as well).
+        // Leaving the clip out also keeps the shape for reading applications that
+        // do not implement Clips.
+        MapperState aPolyState(rState);
+        aPolyState.clip.clear();
+
+        // A polygon gradient is painted through the region of its poly-polygon,
+        // which fills even-odd: a sub-path inside another one punches a hole.
+        // VCL fills the polygon whether or not its last point repeats the first
+        // one, so every sub-path is closed explicitly instead of relying on the
+        // reading application to close it.
+        basegfx::B2DPolyPolygon aClosed(aGeometry);
+        aClosed.setClosed(true);
+        addPath(aClosed, aPolyState, true, false, 0.0, {}, LineCap::Butt, LineJoin::Miter, true,
                 &aGradient);
         return true;
     }
@@ -3364,12 +3425,14 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
                 rasterizeGradient(rAction, rState);
             return;
         case MetaActionType::GRADIENTEX:
-        {
-            // A gradient of its own polygon needs the polygon as its geometry,
-            // which the shading of a path fill cannot express here.
-            rasterizeGradient(rAction, rState);
+            // A gradient of its own polygon becomes a path of that polygon with
+            // the same shading as a rectangular one.  A stepped or unsupported
+            // style keeps the raster fallback, like the rectangular branch.
+            if (addGradientPoly(static_cast<const MetaGradientExAction&>(rAction), rState))
+                gradientExMapped = true;
+            else
+                rasterizeGradient(rAction, rState);
             return;
-        }
         case MetaActionType::HATCH:
         case MetaActionType::MASK:
         case MetaActionType::MASKSCALE:
@@ -3545,7 +3608,37 @@ void MetaFileMapper::Impl::processActions(const GDIMetaFile& rMetaFile, MapperSt
     const size_t nStackDepth = stateStack.size();
     const size_t nCount = rMetaFile.GetActionSize();
     for (size_t i = 0; i < nCount; ++i)
-        processAction(*rMetaFile.GetAction(i), rState, nDepth);
+    {
+        MetaAction* pAction = rMetaFile.GetAction(i);
+        if (!pAction)
+            continue;
+        // A gradient of a polygon is handled by its own action; the flag is
+        // cleared for every action so that a nested metafile cannot consume the
+        // sequence of its parent.
+        gradientExMapped = false;
+        processAction(*pAction, rState, nDepth);
+        if (!gradientExMapped)
+            continue;
+        gradientExMapped = false;
+        // VCL repeats the shading of a polygon gradient right behind the
+        // GRADIENTEX action: a rectangular gradient on the bounding box of the
+        // polygon, clipped to the polygon (ClipAndDrawGradientMetafile()).  The
+        // polygon path already carries that shading, so the rest of the sequence
+        // is dropped up to its end comment; without the end comment the recorded
+        // sequence is not the expected one and every action is kept.
+        size_t nEnd = i + 1;
+        while (nEnd < nCount)
+        {
+            const MetaAction* pCandidate = rMetaFile.GetAction(nEnd);
+            if (pCandidate && pCandidate->GetType() == MetaActionType::COMMENT
+                && static_cast<const MetaCommentAction*>(pCandidate)->GetComment()
+                       == "XGRAD_SEQ_END"_ostr)
+                break;
+            ++nEnd;
+        }
+        if (nEnd < nCount)
+            i = nEnd;
+    }
     stateStack.resize(nStackDepth);
 }
 

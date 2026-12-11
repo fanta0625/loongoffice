@@ -191,7 +191,8 @@ Calc 的原生打印语义因此原样保留（与 PDF 导出走同一条路径�
 | `FLOATTRANSPARENT` + 对象重叠 | 组级合成的 `ImageObject` | 重叠对象逐对象混合会多叠加一次，因此先把整组按 VCL 绘制到带 alpha 的设备再写出，`Alpha` 直接取自实际渲染 |
 | `FLOATTRANSPARENT` + 非均匀遮罩（渐变） | 重放整条动作的 `ImageObject` | 用 `MetaFloatTransparentAction::Execute()` 在 300 dpi 的 alpha 设备上重放内部 metafile、外层遮罩、位置与尺寸，像素 alpha 即 VCL 的遮罩结果 |
 | `GRADIENT`（连续 `LINEAR`/`AXIAL`/`RADIAL`） | `PathObject` + `AxialShd`/`RadialShd` | 动作矩形成为路径的几何，渐变是它的填充，坐标写对象局部坐标（`Boundary` 左上为原点），`placement` 用页面 mm，不写 `CTM`。`GetSteps()==0` 时 VCL 的渐变是连续的，可以直接写成 shading；`LINEAR` 的起点在矩形上边、终点在下边，`AXIAL` 镜像（两端是结束色、中间是起始色），`RADIAL` 的圆心由 `OfsX`/`OfsY` 给出、半径是矩形对角线的一半，`Border` 变成首/末 stop 的 offset，`StartIntensity`/`EndIntensity` 按 VCL 的整数折算缩放 stop 颜色，角度按 `Gradient::GetBoundRect()` 与 `Polygon::Rotate()` 的语义换算（0° 上→下、90° 左→右、180° 下→上、270° 右→左）。裁剪只限制可见范围（写 `Clips`），不改变渐变的坐标；与 clip 求交为空时不写对象并记录 `gradient-fill` 降级 |
-| `GRADIENT`（`ELLIPSE`/`SQUARE`/`RECT`、`GetSteps()>0`）/ `GRADIENTEX` / `HATCH` / `MASK*` / `EPS` / `ARC` / `PIE` / `CHORD` | 局部栅格化 `ImageObject` | 只把**动作自身的几何范围**（`GRADIENT` 用 `GetRect()`，`GRADIENTEX`/`HATCH` 用 `GetPolyPolygon()` 的包围盒，`MASK*` 用目标点/尺寸或目标矩形/源矩形，`EPS` 用点位尺寸）与当前裁剪求交的结果在 300 dpi（上限 2048×2048 像素）栅格化，原样执行记录的动作，不影响页面其余部分。裁剪只限制范围，不作为填充形状。重放时图像的页面原点同时使用记录 map mode 的单位、缩放和 origin（例如 Calc 图表以图表左上角为 origin 记录内部坐标），否则重放的内容会整体偏移到图表外。离散（`GetSteps()>0`）渐变保持栅格化，因为色带本身是它的外观；OFD 没有椭圆/方形/矩形渐变，也没有多边形渐变的填充（后者留给 N4） |
+| `GRADIENTEX`（连续 `LINEAR`/`AXIAL`/`RADIAL`） | `PathObject` + `AxialShd`/`RadialShd`，`Rule="Even-Odd"` | 多边形渐变（Draw/Impress/Calc 图表里的非矩形填充、曲线填充也是这一种：drawinglayer 记录 `PolyPolygonGradientPrimitive2D`）与矩形渐变共用同一套 `toGradient()` 换算，区别只在几何：动作的 poly-polygon 成为路径，`Boundary` 是它的包围盒，几何写“页面坐标 − 包围盒原点”，shading 的起终点也换算到同一局部坐标。渐变轴按 VCL 的语义取自 poly-polygon 的包围盒（`ClipAndDrawGradientMetafile()` 把 shading 画在包围盒上），所以非矩形形状的渐变方向是包围盒的方向。子路径一律显式闭合（`C`），填充规则写 `Even-Odd`（VCL 的 `vcl::Region(polyPoly)` 是奇偶填充），带孔的多边形因此正确地透出底色。与矩形渐变不同，这里不写 `Clips`：VCL 把多边形渐变录制了两遍（`GRADIENTEX` 动作，以及紧随其后、把 clip **替换**成多边形的同一个包围盒渐变），两者的并集就是多边形本身，写状态 clip 会切掉伸进页边的图表墙（PDF 导出也不裁）。`GetSteps()>0`、`ELLIPSE`/`SQUARE`/`RECT` 等没有对应 shading 的情况仍走栅格化 |
+| `GRADIENT`（`ELLIPSE`/`SQUARE`/`RECT`、`GetSteps()>0`）/ `GRADIENTEX`（同样不支持的样式）/ `HATCH` / `MASK*` / `EPS` / `ARC` / `PIE` / `CHORD` | 局部栅格化 `ImageObject` | 只把**动作自身的几何范围**（`GRADIENT` 用 `GetRect()`，`GRADIENTEX`/`HATCH` 用 `GetPolyPolygon()` 的包围盒，`MASK*` 用目标点/尺寸或目标矩形/源矩形，`EPS` 用点位尺寸）与当前裁剪求交的结果在 300 dpi（上限 2048×2048 像素）栅格化，原样执行记录的动作，不影响页面其余部分。裁剪只限制范围，不作为填充形状。重放时图像的页面原点同时使用记录 map mode 的单位、缩放和 origin（例如 Calc 图表以图表左上角为 origin 记录内部坐标），否则重放的内容会整体偏移到图表外。离散（`GetSteps()>0`）渐变保持栅格化，因为色带本身是它的外观；OFD 没有椭圆/方形/矩形渐变 |
 | `LINECOLOR` / `FILLCOLOR` | 状态 | `OutputDevice::SetLineColor()` / `SetFillColor()` 不带颜色时记录的是黑色占位值，必须看动作的 `IsSetting()`：非设置态表示“无线条/无填充”，否则 Writer 的页面背景会被写成整页黑矩形 |
 | `TEXTLINECOLOR` / `OVERLINECOLOR` / `TEXTCOLOR` / `TEXTFILLCOLOR` / `FONT` | 状态 | 文本颜色、装饰线颜色、文字背景色和字体属性都是后续文字动作的状态；`FONT` 会像 `OutputDevice::SetFont()` 一样整体替换字体（含文字背景的填充色） |
 | `COMMENT` / `TEXTALIGN` / `TEXTLANGUAGE` / `REFPOINT` / `PIXEL` / `POINT` | 忽略 | 无 OFD 对应或仅为设备状态 |
@@ -396,11 +397,13 @@ Writer 的标题树、书签、交叉引用和 URL 字段，以及任何带 Edit
 - **页面的 `BookmarkURL` 不是可点击链接。** sd 的 `SdPage` 用它表示「链接的幻灯片」（`FileName#BookmarkName`，跨文档链接的数据引用），不是点击动作；点击动作在 Impress 里只存在于形状（`Shape::Hyperlink`），已由形状链接覆盖。
 - Calc 的打印选项（`IsSuppressEmptyPages`、`PrintContent`、`PageRange`、`EvenOdd` 等）没有接入 FilterData，输出固定使用 Calc 原生 PDF 导出的缺省值，保证两种格式的页数与页序一致；要改变空白页或页面范围应修改文档的打印区域/页面样式，或用 `Selection` 导出指定范围。
 - Calc 与 PDF 导出一样只输出静态页面内容：批注（默认不打印）、超链接、表单控件、数据有效性提示等没有交互语义；图表与嵌入对象按 Calc 的打印结果输出。
-- 渐变填充：连续的矩形 `LINEAR`/`AXIAL`/`RADIAL` 渐变写成 `PathObject` + `AxialShd`/`RadialShd`（见「映射规则」），其余情况仍走局部栅格化：`ELLIPSE`/`SQUARE`/`RECT`（OFD 没有对应 shading）、`GetSteps()>0`（色带是外观的一部分）、`GRADIENTEX`（多边形渐变，留待二期）、`ARC`/`PIE`/`CHORD`。已知偏差：
+- 渐变填充：连续的 `LINEAR`/`AXIAL`/`RADIAL` 渐变（矩形的 `GRADIENT` 与多边形的 `GRADIENTEX`）写成 `PathObject` + `AxialShd`/`RadialShd`（见「映射规则」），其余情况仍走局部栅格化：`ELLIPSE`/`SQUARE`/`RECT`（OFD 没有对应 shading）、`GetSteps()>0`（色带是外观的一部分）、`ARC`/`PIE`/`CHORD`。已知偏差：
+  - 录制侧必须把渐变留成一条动作：N3 给渲染设备挂 `PDFExtOutDevData` 后，drawinglayer 会为“PDF 导出更好的着色”把每个渐变**分解成几百条单色多边形**（tdf#150551），那样 OFD 里就只能得到多边形而不是 shading。`PDFExtOutDevData::SetIsDecomposeGradients()` 为这种导出提供关闭开关，OFD 导出在挂数据时把它关掉（默认仍是开，PDF 导出不变）；否则 Draw 的 Fills 页从 3 个 shading 变成 387 条路径。
+  - 多边形渐变不写 `Clips`：VCL 把多边形的 shading 录制了两遍（`GRADIENTEX` 动作 + 把 clip 替换成多边形的包围盒渐变，`ClipAndDrawGradientMetafile()`），两者的并集就是多边形，写状态 clip 会把伸进页边（Calc 图表的可打印区以外）的图表墙切掉；这也是阅读器不支持 `Clips` 时仍能看到正确形状的原因。
   - 半透明渐变若来自 `FLOATTRANSPARENT` 的渐变遮罩，整组仍会栅格化（`transparency-gradient`），因此“径向渐变 + 40 % 透明”这类填充还不是矢量。
   - `LINEAR`/`AXIAL` 忽略 `OfsX`/`OfsY`：VCL 的 `Gradient::GetBoundRect()` 与 `DrawLinearGradientToMetafile()` 在这两种样式里只用矩形中心，偏移由 `Border` 表达；`RADIAL` 的圆心按 `OfsX`/`OfsY` 换算。
   - 半径只按记录的 X 缩放换算：非等比 map mode 下 VCL 的圆在页面上是椭圆，shading 不能表达（实际录制设备是 1/100 mm，缩放接近 1）。
-  - VCL 画的是逐条带（`DrawLinearGradientToMetafile()`），shading 是连续插值；`GetSteps()==0` 时条带数等于矩形高度（1/100 mm 坐标下上万条），两者在渲染上看不出差别（`simple_chart.ods` 96/144 dpi 与旧栅格版本的平均差 ≤0.01）。
+  - VCL 画的是逐条带（`DrawLinearGradientToMetafile()`），shading 是连续插值；`GetSteps()==0` 时条带数等于矩形高度（1/100 mm 坐标下上万条），两者在渲染上看不出差别（`simple_chart.ods` 96/144 dpi 与旧栅格版本的平均差 ≤0.01）。多边形渐变同样是“带 vs 连续”的差异：`simple_chart.ods` 的图表墙在 96 dpi 下与 PDF（它自己分解成带）的平均差 6.17 / 1.18，与 N1 的栅格版完全相同。
   - 阴影、纹理填充、图案遮罩与 `ARC/PIE/CHORD` 仍走局部栅格化（矢量性丢失，但范围受限）。
 - 位图填充（`draw:fill="bitmap"`）是 VCL 逐瓦片重放的：Draw/Impress 的一个 75 × 65 mm 位图填充块记录成约 200 个位图动作，导出就得到同样多的 `ImageObject`（资源按内容去重，对象数不变）。像素与 PDF 一致，只是页面 XML 变大；要减少对象数得在录制侧把填充整理成一张图，导出层不做启发式合并。
 - 文本装饰：
@@ -508,9 +511,10 @@ make CppunitTest_filter_ofd
 #         是 Writer 专有的用例）、
 #   图元  validation/make-draw-samples.py（字符缩放 100/50/150/58 %、字符背景、
 #         实线/发丝线/点线/虚线/点划线/双点划线/粗线、线性/放射/轴向渐变
-#         （连续矩形渐变是 PathObject + AxialShd/RadialShd）、网纹/位图填充
-#         （仍栅格化）、40 % 透明的填充、竖排与 RTL，check-draw-ofd.py 与
-#         check-ofd-vertical.py 的 draw-vertical/draw-rtl）、
+#         （连续渐变是 PathObject + AxialShd/RadialShd）、网纹/位图填充
+#         （仍栅格化）、40 % 透明的填充、竖排与 RTL、第 5 页的非矩形渐变
+#         （三角形/星形多边形与椭圆的连续渐变是带 Even-Odd 的 PathObject），
+#         check-draw-ofd.py 与 check-ofd-vertical.py 的 draw-vertical/draw-rtl）、
 #   图片  validation/make-image-samples.py（镜像/裁剪/旋转/旋转+裁剪）
 # 每页再在 96/144 dpi 下用 ofd-engine 与 poppler 逐页比较（差异上限 3 %）
 #   PROGRAM=<build tree>/instdir/program DIFF_LIMIT=3.0 \
@@ -561,16 +565,24 @@ make CppunitTest_vcl_pdfexport
 #                           类型不符的选项被丢弃、缺省仍然只有 RenderDevice 等固定选项）、
 #                           备注页（幻灯片在前备注页在后及各自纸张、只导备注页、隐藏页的备注页
 #                           跳过、非演示文稿不因此多导一遍、命令行 FilterOptions JSON）
-#   RasterFallbackTest      GRADIENTEX/HATCH/MASK* 的 ImageObject Boundary
-#                           等于动作几何（不是整页/整个 clip）、与 clip 求交、
-#                           重放使用记录 map mode 的 origin（图表内部坐标），
-#                           以及离散渐变（Steps>0）、ELLIPTICAL/RECT 样式仍栅格化
+#   RasterFallbackTest      HATCH/MASK* 的 ImageObject Boundary 等于动作几何
+#                           （不是整页/整个 clip）、重放使用记录 map mode 的 origin
+#                           （图表内部坐标），以及离散渐变（Steps>0）、
+#                           ELLIPTICAL/RECT 样式、多边形渐变的这些样式仍栅格化
 #   VectorGradientTest      连续矩形渐变是 PathObject + AxialShd/RadialShd：
 #                           LINEAR 四个方向（0/90/180/270）的起终点、AXIAL 的
 #                           镜像 3 个 stop、RADIAL 的圆心/半径、OfsX/OfsY、
 #                           Border 变成 stop offset、Intensity 折算颜色、
 #                           记录 map mode 的 origin、按 clip 裁剪范围、
 #                           完全被裁剪时降级、透明组内的渐变保留 Alpha
+#   VectorGradientExTest    连续多边形渐变是带 Rule="Even-Odd" 的 PathObject +
+#                           AxialShd/RadialShd：三角形的几何/包围盒/轴、星形
+#                           保留全部 10 个顶点、带孔多边形保留两个子路径与
+#                           奇偶规则、AXIAL 镜像 3 个 stop、RADIAL 的圆心/半径、
+#                           动作后面的重复矩形渐变被丢弃（只有 1 个对象、无
+#                           ImageObject）、状态 clip 不切多边形（含完全在 clip
+#                           外的多边形）、记录 map mode 的 origin、透明组内的
+#                           多边形渐变保留 Alpha
 #   TransparencyTest        均匀遮罩（矢量/组合成）、按内层首选尺寸/原点缩放平移后的
 #                           位置尺寸（以 VCL 重放为参考）、组内相对/绝对 MAPMODE 切换
 #                           与 PUSH/POP 恢复（切换前后的图形范围按 VCL 重放核对）、

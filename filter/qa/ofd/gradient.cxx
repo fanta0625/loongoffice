@@ -272,28 +272,77 @@ GDIMetaFile gradientPage(const tools::Rectangle& rRect, const Gradient& rGradien
     return aPage;
 }
 
-/** A page with one non-rectangular gradient.  VCL records such a gradient as
-    an XGRAD sequence with a GRADIENTEX action for the polygon. */
-GDIMetaFile gradientExPage()
+/// A polygon or poly-polygon from rings of points in 1/100 mm.
+tools::PolyPolygon polyPolygon(const std::vector<std::vector<Point>>& rRings)
 {
-    const std::vector<Point> aPoints{ Point(1000, 1000), Point(5000, 1000),
-                                      Point(3000, 4000) };
-    tools::Polygon aPolygon(sal_uInt16(aPoints.size()), aPoints.data());
-    tools::PolyPolygon aPolyPolygon(aPolygon);
+    tools::PolyPolygon aPolyPoly;
+    for (const auto& rRing : rRings)
+    {
+        tools::Polygon aPolygon(sal_uInt16(rRing.size()), rRing.data());
+        aPolyPoly.Insert(aPolygon);
+    }
+    return aPolyPoly;
+}
 
+/** A page with one polygon gradient.  VCL records such a gradient as an XGRAD
+    sequence with a GRADIENTEX action for the polygon. */
+GDIMetaFile gradientExPage(const tools::PolyPolygon& rPolyPoly, const Gradient& rGradient,
+                           const Point& rOrigin = Point(),
+                           const tools::Rectangle* pClip = nullptr)
+{
     ScopedVclPtrInstance<VirtualDevice> aDevice;
     aDevice->SetOutputSizePixel(Size(1200, 1200));
 
     GDIMetaFile aPage;
     aPage.Record(aDevice.get());
     aDevice->Push();
-    aDevice->SetMapMode(MapMode(MapUnit::Map100thMM));
-    aDevice->DrawGradient(aPolyPolygon, linearGradient());
+    aDevice->SetMapMode(MapMode(MapUnit::Map100thMM, rOrigin, Fraction(1), Fraction(1)));
+    if (pClip)
+        aDevice->IntersectClipRegion(vcl::Region(*pClip));
+    aDevice->DrawGradient(rPolyPoly, rGradient);
     aDevice->Pop();
     aPage.Stop();
     return aPage;
 }
 
+/// The triangle (10,10) (50,10) (30,40) mm, whose bounding box is 40 x 30 mm.
+tools::PolyPolygon trianglePolygon()
+{
+    return polyPolygon({ { Point(1000, 1000), Point(5000, 1000), Point(3000, 4000) } });
+}
+
+/// A square with a square hole: (10,10)..(50,40) with (20,20)..(40,30) cut out.
+tools::PolyPolygon polygonWithHole()
+{
+    return polyPolygon({ { Point(1000, 1000), Point(5000, 1000), Point(5000, 4000),
+                           Point(1000, 4000) },
+                         { Point(2000, 2000), Point(4000, 2000), Point(4000, 3000),
+                           Point(2000, 3000) } });
+}
+
+/// A five pointed star around (30,25) mm, outer radius 20 mm, inner 8 mm.
+tools::PolyPolygon starPolygon()
+{
+    constexpr double constCenterX = 3000.0;
+    constexpr double constCenterY = 2500.0;
+    std::vector<Point> aPoints;
+    for (int i = 0; i < 10; ++i)
+    {
+        const double fRadius = i % 2 == 0 ? 2000.0 : 800.0;
+        // The first point is the top tip; Y grows downwards, so the angle turns
+        // clockwise on the page.
+        const double fAngle = -M_PI / 2.0 + i * M_PI / 5.0;
+        aPoints.emplace_back(tools::Long(std::lround(constCenterX + fRadius * std::cos(fAngle))),
+                             tools::Long(std::lround(constCenterY + fRadius * std::sin(fAngle))));
+    }
+    return polyPolygon({ aPoints });
+}
+
+/// Abbreviated data of the first path object of a page.
+std::string abbreviatedData(const std::string& rPage)
+{
+    return elementText(rPage, "AbbreviatedData");
+}
 GDIMetaFile hatchPage()
 {
     ScopedVclPtrInstance<VirtualDevice> aDevice;
@@ -386,42 +435,26 @@ GDIMetaFile gradientInGroupPage()
 class RasterFallbackTest : public test::BootstrapFixture
 {
 public:
-    void testGradientExUsesPolygonBounds();
     void testHatchUsesPolygonBounds();
     void testMaskScaleUsesActionRectangle();
     void testMaskScalePartUsesDestinationRectangle();
     void testSteppedGradientStaysRaster();
     void testRectangularStyleGradientStaysRaster();
     void testEllipticalGradientStaysRaster();
+    void testSteppedPolygonGradientStaysRaster();
+    void testRectangularStylePolygonGradientStaysRaster();
 
     CPPUNIT_TEST_SUITE(RasterFallbackTest);
-    CPPUNIT_TEST(testGradientExUsesPolygonBounds);
     CPPUNIT_TEST(testHatchUsesPolygonBounds);
     CPPUNIT_TEST(testMaskScaleUsesActionRectangle);
     CPPUNIT_TEST(testMaskScalePartUsesDestinationRectangle);
     CPPUNIT_TEST(testSteppedGradientStaysRaster);
     CPPUNIT_TEST(testRectangularStyleGradientStaysRaster);
     CPPUNIT_TEST(testEllipticalGradientStaysRaster);
+    CPPUNIT_TEST(testSteppedPolygonGradientStaysRaster);
+    CPPUNIT_TEST(testRectangularStylePolygonGradientStaysRaster);
     CPPUNIT_TEST_SUITE_END();
 };
-
-void RasterFallbackTest::testGradientExUsesPolygonBounds()
-{
-    const std::string aPackage = exportPackage(gradientExPage());
-    CPPUNIT_ASSERT(!aPackage.empty());
-    const std::string aPage = ofdtest::readPage(aPackage, 0);
-    CPPUNIT_ASSERT(!aPage.empty());
-
-    const std::vector<Boundary> aBoundaries = imageBoundaries(aPage);
-    CPPUNIT_ASSERT(!aBoundaries.empty());
-    // The GRADIENTEX falls back to the bounding box of its triangle
-    // (10,10)..(50,40) mm, not to the page or the clip.
-    const Boundary& rBox = aBoundaries[0];
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, rBox.x, 0.02);
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, rBox.y, 0.02);
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(40.0, rBox.width, 0.02);
-    CPPUNIT_ASSERT_DOUBLES_EQUAL(30.0, rBox.height, 0.02);
-}
 
 void RasterFallbackTest::testHatchUsesPolygonBounds()
 {
@@ -518,6 +551,47 @@ void RasterFallbackTest::testEllipticalGradientStaysRaster()
 
     CPPUNIT_ASSERT_EQUAL(size_t(1), imageBoundaries(aPage).size());
     CPPUNIT_ASSERT(aPage.find("<ofd:RadialShd") == std::string::npos);
+}
+
+void RasterFallbackTest::testSteppedPolygonGradientStaysRaster()
+{
+    // GetSteps() > 0 records discrete colour bands, which a continuous shading
+    // would flatten; a polygon gradient keeps the raster fallback then.
+    Gradient aGradient = linearGradient();
+    aGradient.SetSteps(8);
+    const std::string aPackage = exportPackage(gradientExPage(trianglePolygon(), aGradient));
+    CPPUNIT_ASSERT(!aPackage.empty());
+    const std::string aPage = ofdtest::readPage(aPackage, 0);
+    CPPUNIT_ASSERT(!aPage.empty());
+
+    // The fallback replays the polygon (and, as VCL records it, the bounding
+    // box the same shading is painted on) into an image.
+    const std::vector<Boundary> aBoundaries = imageBoundaries(aPage);
+    CPPUNIT_ASSERT(!aBoundaries.empty());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aBoundaries[0].x, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aBoundaries[0].y, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(40.0, aBoundaries[0].width, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(30.0, aBoundaries[0].height, 0.02);
+    CPPUNIT_ASSERT(aPage.find("<ofd:AxialShd") == std::string::npos);
+}
+
+void RasterFallbackTest::testRectangularStylePolygonGradientStaysRaster()
+{
+    // OFD has no rectangular or elliptical shading for a polygon either.
+    for (const auto eStyle : { css::awt::GradientStyle::GradientStyle_RECT,
+                               css::awt::GradientStyle::GradientStyle_ELLIPTICAL,
+                               css::awt::GradientStyle::GradientStyle_SQUARE })
+    {
+        const std::string aPackage
+            = exportPackage(gradientExPage(trianglePolygon(), styleGradient(eStyle)));
+        CPPUNIT_ASSERT(!aPackage.empty());
+        const std::string aPage = ofdtest::readPage(aPackage, 0);
+        CPPUNIT_ASSERT(!aPage.empty());
+
+        CPPUNIT_ASSERT(!imageBoundaries(aPage).empty());
+        CPPUNIT_ASSERT(aPage.find("<ofd:AxialShd") == std::string::npos);
+        CPPUNIT_ASSERT(aPage.find("<ofd:RadialShd") == std::string::npos);
+    }
 }
 
 /** Continuous rectangular gradients are a path filled with an OFD shading. */
@@ -832,8 +906,318 @@ void VectorGradientTest::testGradientInsideATransparentGroup()
     CPPUNIT_ASSERT(aWarnings.empty());
 }
 
+/** Continuous gradients of a polygon are a path of that polygon filled with an
+    OFD shading. */
+class VectorGradientExTest : public test::BootstrapFixture
+{
+public:
+    void testTriangleKeepsItsGeometry();
+    void testStarKeepsAllVertices();
+    void testPolygonWithHoleKeepsEvenOdd();
+    void testAxialGradientOfAPolygon();
+    void testRadialGradientOfAPolygon();
+    void testPolygonGradientIsNotDuplicated();
+    void testStateClipDoesNotCutThePolygon();
+    void testMapModeOriginMovesThePolygon();
+    void testGradientInsideATransparentGroup();
+
+    CPPUNIT_TEST_SUITE(VectorGradientExTest);
+    CPPUNIT_TEST(testTriangleKeepsItsGeometry);
+    CPPUNIT_TEST(testStarKeepsAllVertices);
+    CPPUNIT_TEST(testPolygonWithHoleKeepsEvenOdd);
+    CPPUNIT_TEST(testAxialGradientOfAPolygon);
+    CPPUNIT_TEST(testRadialGradientOfAPolygon);
+    CPPUNIT_TEST(testPolygonGradientIsNotDuplicated);
+    CPPUNIT_TEST(testStateClipDoesNotCutThePolygon);
+    CPPUNIT_TEST(testMapModeOriginMovesThePolygon);
+    CPPUNIT_TEST(testGradientInsideATransparentGroup);
+    CPPUNIT_TEST_SUITE_END();
+
+private:
+    static std::string
+    exportGradientExPage(const tools::PolyPolygon& rPolyPoly, const Gradient& rGradient,
+                         const Point& rOrigin = Point(),
+                         const tools::Rectangle* pClip = nullptr,
+                         std::vector<filter::ofd::Package::Warning>* pWarnings = nullptr);
+};
+
+std::string VectorGradientExTest::exportGradientExPage(
+    const tools::PolyPolygon& rPolyPoly, const Gradient& rGradient, const Point& rOrigin,
+    const tools::Rectangle* pClip, std::vector<filter::ofd::Package::Warning>* pWarnings)
+{
+    const std::string aPackage
+        = exportPackage(gradientExPage(rPolyPoly, rGradient, rOrigin, pClip), pWarnings);
+    CPPUNIT_ASSERT(!aPackage.empty());
+    const std::string aPage = ofdtest::readPage(aPackage, 0);
+    CPPUNIT_ASSERT(!aPage.empty());
+    return aPage;
+}
+
+void VectorGradientExTest::testTriangleKeepsItsGeometry()
+{
+    // The gradient fills the triangle (10,10) (50,10) (30,40) mm, whose
+    // bounding box is (10,10)..(50,40) mm and therefore the object boundary.
+    const std::string aPage = exportGradientExPage(trianglePolygon(), linearGradient());
+
+    CPPUNIT_ASSERT_EQUAL(size_t(0), imageBoundaries(aPage).size());
+    CPPUNIT_ASSERT_EQUAL(size_t(1), countOf(aPage, "<ofd:PathObject"));
+    CPPUNIT_ASSERT(aPage.find("Fill=\"true\"") != std::string::npos);
+    CPPUNIT_ASSERT(aPage.find("Stroke=\"false\"") != std::string::npos);
+    // A poly-polygon is filled through its region, which is even-odd.
+    CPPUNIT_ASSERT(aPage.find("Rule=\"Even-Odd\"") != std::string::npos);
+
+    const Boundary aBoundary = pathBoundary(aPage);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aBoundary.x, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aBoundary.y, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(40.0, aBoundary.width, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(30.0, aBoundary.height, 0.02);
+
+    // The geometry is the triangle in the local coordinates of the boundary:
+    // three corners and the closing edge.
+    const std::string aData = abbreviatedData(aPage);
+    CPPUNIT_ASSERT(aData.find("M 0 0") != std::string::npos);
+    CPPUNIT_ASSERT(aData.find("L 40 0") != std::string::npos);
+    CPPUNIT_ASSERT(aData.find("L 20 30") != std::string::npos);
+    CPPUNIT_ASSERT(aData.find("L 0 0 C") != std::string::npos);
+
+    // VCL paints the shading on the bounding box of the polygon: the axis runs
+    // from the middle of its top edge to the middle of its bottom edge, here in
+    // local coordinates.
+    const Shading aShading = parseShading(aPage);
+    CPPUNIT_ASSERT(aShading.found);
+    CPPUNIT_ASSERT(!aShading.radial);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(20.0, aShading.start[0], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aShading.start[1], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(20.0, aShading.end[0], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(30.0, aShading.end[1], 0.02);
+}
+
+void VectorGradientExTest::testStarKeepsAllVertices()
+{
+    // A five pointed star is one sub-path; none of its ten corners may be lost.
+    const std::string aPage = exportGradientExPage(starPolygon(), linearGradient());
+
+    CPPUNIT_ASSERT_EQUAL(size_t(0), imageBoundaries(aPage).size());
+    CPPUNIT_ASSERT_EQUAL(size_t(1), countOf(aPage, "<ofd:PathObject"));
+    CPPUNIT_ASSERT(aPage.find("Rule=\"Even-Odd\"") != std::string::npos);
+
+    // One move, nine edges to the remaining corners and the closing edge.
+    const std::string aData = abbreviatedData(aPage);
+    CPPUNIT_ASSERT_EQUAL(size_t(1), countOf(aData, "M "));
+    CPPUNIT_ASSERT_EQUAL(size_t(10), countOf(aData, "L "));
+    CPPUNIT_ASSERT(aData.find(" C") != std::string::npos);
+
+    // The boundary is the bounding box of the star: (10.98,5)..(49.02,41.18) mm
+    // for the outer radius of 20 mm and the inner radius of 8 mm.
+    const Boundary aBoundary = pathBoundary(aPage);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.98, aBoundary.x, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(5.0, aBoundary.y, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(38.04, aBoundary.width, 0.05);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(36.18, aBoundary.height, 0.05);
+}
+
+void VectorGradientExTest::testPolygonWithHoleKeepsEvenOdd()
+{
+    // A square with a square hole keeps both sub-paths and the even-odd rule,
+    // so that the inner ring stays transparent.
+    const std::string aPage = exportGradientExPage(polygonWithHole(), linearGradient());
+
+    CPPUNIT_ASSERT_EQUAL(size_t(0), imageBoundaries(aPage).size());
+    CPPUNIT_ASSERT_EQUAL(size_t(1), countOf(aPage, "<ofd:PathObject"));
+    CPPUNIT_ASSERT(aPage.find("Rule=\"Even-Odd\"") != std::string::npos);
+
+    const Boundary aBoundary = pathBoundary(aPage);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aBoundary.x, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aBoundary.y, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(40.0, aBoundary.width, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(30.0, aBoundary.height, 0.02);
+
+    const std::string aData = abbreviatedData(aPage);
+    // Two sub-paths: the outer square and the hole.
+    CPPUNIT_ASSERT_EQUAL(size_t(2), countOf(aData, "M "));
+    CPPUNIT_ASSERT(aData.find("M 0 0") != std::string::npos);
+    CPPUNIT_ASSERT(aData.find("M 10 10") != std::string::npos);
+    CPPUNIT_ASSERT(aData.find("L 30 10") != std::string::npos);
+    CPPUNIT_ASSERT(aData.find("L 30 20") != std::string::npos);
+}
+
+void VectorGradientExTest::testAxialGradientOfAPolygon()
+{
+    // An AXIAL gradient is mirrored like the rectangular one: three stops, the
+    // end colour on both ends of the axis of the polygon's bounding box.
+    const std::string aPage = exportGradientExPage(
+        trianglePolygon(), styleGradient(css::awt::GradientStyle::GradientStyle_AXIAL));
+
+    CPPUNIT_ASSERT_EQUAL(size_t(0), imageBoundaries(aPage).size());
+    const Shading aShading = parseShading(aPage);
+    CPPUNIT_ASSERT(aShading.found);
+    CPPUNIT_ASSERT(!aShading.radial);
+    CPPUNIT_ASSERT_EQUAL(size_t(3), aShading.offsets.size());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aShading.offsets[0], 0.001);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.5, aShading.offsets[1], 0.001);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(1.0, aShading.offsets[2], 0.001);
+    // End colour (blue) at both ends, start colour (red) in the middle.
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(255.0, aShading.colors[0][2], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aShading.colors[0][0], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(255.0, aShading.colors[1][0], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(255.0, aShading.colors[2][2], 0.01);
+}
+
+void VectorGradientExTest::testRadialGradientOfAPolygon()
+{
+    // A RADIAL gradient is a circle around the centre of the bounding box of
+    // the polygon, its radius is half the diagonal of that box.
+    const std::string aPage = exportGradientExPage(
+        trianglePolygon(), styleGradient(css::awt::GradientStyle::GradientStyle_RADIAL));
+
+    CPPUNIT_ASSERT_EQUAL(size_t(0), imageBoundaries(aPage).size());
+    const Shading aShading = parseShading(aPage);
+    CPPUNIT_ASSERT(aShading.found);
+    CPPUNIT_ASSERT(aShading.radial);
+    // The centre (30,25) mm is (20,15) mm in the local coordinates.
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(20.0, aShading.start[0], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(15.0, aShading.start[1], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(20.0, aShading.end[0], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(15.0, aShading.end[1], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aShading.startRadius, 0.001);
+    // hypot(40, 30) / 2 = 25 mm.
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(25.0, aShading.endRadius, 0.02);
+    // End colour in the centre, start colour at the outer edge.
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(255.0, aShading.colors[0][2], 0.01);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(255.0, aShading.colors[1][0], 0.01);
+}
+
+void VectorGradientExTest::testPolygonGradientIsNotDuplicated()
+{
+    // VCL records the gradient of a polygon twice: the GRADIENTEX action with
+    // the polygon and, right behind it, the same shading painted on the
+    // bounding box and clipped to the polygon.  The vector object carries both,
+    // so the repeated sequence must not become a second object.
+    const std::string aPage = exportGradientExPage(trianglePolygon(), linearGradient());
+
+    CPPUNIT_ASSERT_EQUAL(size_t(0), imageBoundaries(aPage).size());
+    CPPUNIT_ASSERT_EQUAL(size_t(1), countOf(aPage, "<ofd:PathObject"));
+    CPPUNIT_ASSERT_EQUAL(size_t(1), countOf(aPage, "<ofd:AxialShd"));
+    // The dropped rectangular gradient would have written the clip of the
+    // polygon on a second object.
+    CPPUNIT_ASSERT_EQUAL(size_t(0), countOf(aPage, "<ofd:Clips>"));
+}
+
+void VectorGradientExTest::testStateClipDoesNotCutThePolygon()
+{
+    // VCL records the shading of a polygon gradient twice: the GRADIENTEX action,
+    // painted inside the clip of the recording, and the same shading on the
+    // bounding box of the polygon with the clip replaced by the polygon
+    // (OutputDevice::ClipAndDrawGradientMetafile()).  Both together paint the
+    // whole polygon, so the vector object is the polygon without a clip - inside
+    // and outside of the recorded clip alike.  Writing the clip would cut a chart
+    // wall that reaches into the margin of the page, which the PDF reference
+    // paints as well.
+    const std::string aPage
+        = exportGradientExPage(trianglePolygon(), linearGradient(), Point(),
+                               new tools::Rectangle(1000, 1000, 2500, 2000));
+
+    CPPUNIT_ASSERT_EQUAL(size_t(0), imageBoundaries(aPage).size());
+    CPPUNIT_ASSERT_EQUAL(size_t(1), countOf(aPage, "<ofd:PathObject"));
+    CPPUNIT_ASSERT(aPage.find("<ofd:Clips>") == std::string::npos);
+
+    const Boundary aBoundary = pathBoundary(aPage);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aBoundary.x, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(10.0, aBoundary.y, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(40.0, aBoundary.width, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(30.0, aBoundary.height, 0.02);
+
+    // The axis belongs to the whole polygon, not to the visible part.
+    const Shading aShading = parseShading(aPage);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(20.0, aShading.start[0], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aShading.start[1], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(20.0, aShading.end[0], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(30.0, aShading.end[1], 0.02);
+
+    // A polygon that the clip excludes completely is painted as well, for the
+    // same reason, and nothing is reported as degraded.
+    std::vector<filter::ofd::Package::Warning> aWarnings;
+    const std::string aOutside
+        = exportGradientExPage(polyPolygon({ { Point(4000, 4000), Point(6000, 4000),
+                                               Point(5000, 5000) } }),
+                               linearGradient(), Point(),
+                               new tools::Rectangle(1000, 1000, 3000, 2000), &aWarnings);
+    CPPUNIT_ASSERT_EQUAL(size_t(1), countOf(aOutside, "<ofd:PathObject"));
+    CPPUNIT_ASSERT_EQUAL(size_t(0), imageBoundaries(aOutside).size());
+    CPPUNIT_ASSERT(aWarnings.empty());
+}
+
+void VectorGradientExTest::testMapModeOriginMovesThePolygon()
+{
+    // A chart records its contents in a map mode translated to the position of
+    // the chart.  The object moves with that origin, the shading stays local to
+    // the object.
+    const std::string aPage
+        = exportGradientExPage(trianglePolygon(), linearGradient(), Point(2000, 3000));
+
+    const Boundary aBoundary = pathBoundary(aPage);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(30.0, aBoundary.x, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(40.0, aBoundary.y, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(40.0, aBoundary.width, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(30.0, aBoundary.height, 0.02);
+
+    const Shading aShading = parseShading(aPage);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(20.0, aShading.start[0], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aShading.start[1], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(20.0, aShading.end[0], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(30.0, aShading.end[1], 0.02);
+
+    // The geometry stays the triangle of the action, only its position follows
+    // the recorded origin.
+    const std::string aData = abbreviatedData(aPage);
+    CPPUNIT_ASSERT(aData.find("L 40 0") != std::string::npos);
+    CPPUNIT_ASSERT(aData.find("L 20 30") != std::string::npos);
+}
+
+void VectorGradientExTest::testGradientInsideATransparentGroup()
+{
+    // A polygon gradient of a transparency group keeps the group alpha and
+    // stays a vector object.
+    const tools::Rectangle aGroup(Point(2000, 3000), Size(4000, 5000));
+    GDIMetaFile aContent;
+    {
+        ScopedVclPtrInstance<VirtualDevice> aDevice;
+        aDevice->SetOutputSizePixel(Size(1200, 1200));
+        aContent.Record(aDevice.get());
+        aDevice->SetMapMode(MapMode(MapUnit::Map100thMM));
+        aDevice->DrawGradient(trianglePolygon(), linearGradient());
+        aContent.Stop();
+    }
+    aContent.SetPrefMapMode(
+        MapMode(MapUnit::Map100thMM, aGroup.TopLeft(), Fraction(1), Fraction(1)));
+    aContent.SetPrefSize(aGroup.GetSize());
+
+    Gradient aMask(css::awt::GradientStyle::GradientStyle_LINEAR, ::Color(128, 128, 128),
+                   ::Color(128, 128, 128));
+    aMask.SetSteps(2);
+
+    GDIMetaFile aPage;
+    aPage.SetPrefMapMode(MapMode(MapUnit::Map100thMM));
+    aPage.SetPrefSize(Size(21000, 29700));
+    aPage.AddAction(
+        new MetaFloatTransparentAction(aContent, aGroup.TopLeft(), aGroup.GetSize(), aMask));
+
+    std::vector<filter::ofd::Package::Warning> aWarnings;
+    const std::string aPackage = exportPackage(aPage, &aWarnings);
+    CPPUNIT_ASSERT(!aPackage.empty());
+    const std::string aPageXml = ofdtest::readPage(aPackage, 0);
+    CPPUNIT_ASSERT(!aPageXml.empty());
+
+    CPPUNIT_ASSERT_EQUAL(size_t(0), imageBoundaries(aPageXml).size());
+    CPPUNIT_ASSERT_EQUAL(size_t(1), countOf(aPageXml, "<ofd:PathObject"));
+    // The mask grey level 128 is a 50 % transparency.
+    CPPUNIT_ASSERT(aPageXml.find("Alpha=\"127\"") != std::string::npos);
+    CPPUNIT_ASSERT(parseShading(aPageXml).found);
+}
+
 CPPUNIT_TEST_SUITE_REGISTRATION(RasterFallbackTest);
 CPPUNIT_TEST_SUITE_REGISTRATION(VectorGradientTest);
+CPPUNIT_TEST_SUITE_REGISTRATION(VectorGradientExTest);
 }
 
 /* vim:set shiftwidth=4 softtabstop=4 expandtab: */
