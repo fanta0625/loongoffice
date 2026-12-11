@@ -43,8 +43,12 @@
 #include <osl/process.h>
 #include <rtl/ref.hxx>
 #include <rtl/string.hxx>
+#include <tools/gen.hxx>
 #include <tools/stream.hxx>
+#include <toolkit/helper/vclunohelper.hxx>
 #include <unotools/tempfile.hxx>
+#include <vcl/outdev.hxx>
+#include <vcl/pdfextoutdevdata.hxx>
 
 #include <test/bootstrapfixture.hxx>
 
@@ -54,6 +58,7 @@
 #include <algorithm>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace css;
@@ -71,6 +76,26 @@ std::string readFileBytes(const OUString& rURL)
     if (!aContent.empty())
         aStream.ReadBytes(aContent.data(), aContent.size());
     return aContent;
+}
+
+/** ID of the page of a package whose content is rBaseLoc.
+
+    Document.xml writes every page as <ofd:Page ID="..." BaseLoc="Pages/Page_N/
+    Content.xml"/>, so the ID of a page is the last one before its BaseLoc. */
+std::string pageIdOf(const std::string& rDocumentXml, std::string_view rBaseLoc)
+{
+    const std::string aAttribute = "BaseLoc=\"" + std::string(rBaseLoc) + "\"";
+    const size_t nBaseLoc = rDocumentXml.find(aAttribute);
+    if (nBaseLoc == std::string::npos)
+        return {};
+    const size_t nId = rDocumentXml.rfind("ID=\"", nBaseLoc);
+    if (nId == std::string::npos)
+        return {};
+    const size_t nValue = nId + 4;
+    const size_t nEnd = rDocumentXml.find('"', nValue);
+    if (nEnd == std::string::npos)
+        return {};
+    return rDocumentXml.substr(nValue, nEnd - nValue);
 }
 
 /// Test stream that mimics the temporary medium SfxObjectShell::ExportTo uses.
@@ -252,6 +277,10 @@ public:
     bool mbSkipEmptyPages = true;
     /// IsFirstPage/IsLastPage of every getRenderer and render call, in order.
     std::vector<std::pair<bool, bool>> maPageBoundary;
+    /// IsFirstPage/IsLastPage of every render call, in order: the flags the
+    /// module sees when it draws the page (checked by the acceptance run through
+    /// the LO_OFD_DEBUG log as well).
+    std::vector<std::pair<bool, bool>> maRenderBoundary;
     /// Render options of the last pagination request, by name.
     std::vector<beans::PropertyValue> maRenderOptions;
     /// Services the document reports; a presentation has presenter notes pages.
@@ -264,6 +293,10 @@ public:
     bool mbExportNotesPages = false;
     /// Whether a rendered page was a notes page, in the order of the renders.
     std::vector<bool> maRenderedNotes;
+    /// Whether the renderer records navigation data the way a text document does.
+    bool mbRecordNavigation = false;
+    /// Page numbers the renderer recorded navigation for, in the order of the renders.
+    std::vector<sal_Int32> maRecordedNavigationPages;
 
     /// Whether an option of the pagination request was set, and its value.
     template <typename T> bool optionOf(std::u16string_view rName, T& rValue) const
@@ -378,6 +411,7 @@ public:
                          const uno::Sequence<beans::PropertyValue>& rOptions) override
     {
         ++mnRenderCalls;
+        maRenderBoundary.push_back(pageBoundaryOf(rOptions));
         maRenderedPages.push_back(nIndex);
         maRenderedNotes.push_back(notesPassOf(rOptions));
         for (const auto& rOption : rOptions)
@@ -387,6 +421,8 @@ public:
         // page already holds recorded drawing operations.
         if (std::find(maEmptyPages.begin(), maEmptyPages.end(), nIndex) == maEmptyPages.end())
             draw(rOptions, nIndex);
+        if (mbRecordNavigation)
+            recordNavigation(rOptions);
         if (nIndex + 1 == mnCancelPage && maOnRender)
             maOnRender();
         if (nIndex + 1 == mnFailPage)
@@ -420,9 +456,45 @@ private:
         }
     }
 
+    /// Records navigation data the way a text document does: a heading and a link
+    /// per page, numbered by the position of the page in the page set of the
+    /// output (SwEnhancedPDFExportHelper numbers the pages of a text document with
+    /// the PageRange enumeration of the export, not with the renderer index).
+    void recordNavigation(const uno::Sequence<beans::PropertyValue>& rOptions)
+    {
+        vcl::PDFExtOutDevData* pData = nullptr;
+        for (const auto& rOption : rOptions)
+        {
+            uno::Reference<awt::XDevice> xDevice;
+            if (rOption.Name != "RenderDevice" || !(rOption.Value >>= xDevice) || !xDevice.is())
+                continue;
+            if (OutputDevice* pDevice = VCLUnoHelper::GetOutputDevice(xDevice))
+                pData = dynamic_cast<vcl::PDFExtOutDevData*>(pDevice->GetExtOutDevData());
+            break;
+        }
+        if (!pData)
+            return;
+        const sal_Int32 nRecordedPage = mnNavigationPages++;
+        maRecordedNavigationPages.push_back(nRecordedPage);
+        const tools::Rectangle aRect(Point(1000, 1000), Size(4000, 1000));
+        const sal_Int32 nDest = pData->CreateDest(aRect, nRecordedPage);
+        pData->CreateOutlineItem(-1, u"Heading "_ustr + OUString::number(nRecordedPage + 1),
+                                 nDest);
+        const sal_Int32 nLink = pData->CreateLink(aRect, u""_ustr, nRecordedPage);
+        pData->SetLinkURL(nLink, u"https://example.org/page"_ustr
+                                    + OUString::number(nRecordedPage + 1));
+        // The drawinglayer records the link of a URL field without a page number:
+        // the page the device is drawing is the one the recording names.
+        const sal_Int32 nCurrentLink = pData->CreateLink(aRect, u""_ustr);
+        pData->SetLinkURL(nCurrentLink, u"https://example.org/current"_ustr
+                                            + OUString::number(nRecordedPage + 1));
+    }
+
     sal_Int32 mnPages;
     sal_Int32 mnFailPage;
     sal_Int32 mnCancelPage;
+    /// Number of pages the renderer recorded navigation data for.
+    sal_Int32 mnNavigationPages = 0;
 };
 
 /** The controller of a view: the export only needs it to hand it to Calc as the
@@ -476,6 +548,7 @@ public:
     void testDocumentIsTheDefaultSelection();
     void testSelectionIsForwarded();
     void testDocumentMetadataIsExported();
+    void testKeywordsAreExportedAsAList();
     void testEmptyMetadataWritesNoNodes();
     void testRepeatedExportKeepsDocId();
     void testPerPageSizeAndPageBoundaryOptions();
@@ -483,6 +556,10 @@ public:
     void testCalcPrintOptionsAreForwarded();
     void testPrintOptionOfAWrongTypeIsIgnored();
     void testPageRangeEnablesThePageChoice();
+    void testTextDocumentPageRangeSelectsThePages();
+    void testTextDocumentPageRangeKeepsTheNavigationOnItsPage();
+    void testPageRangeIsLeftToTheModuleThatAppliesIt();
+    void testPageRangeWithoutPagesCreatesNoTarget();
     void testNotesPagesAreAppended();
     void testNotesOnlyPages();
     void testNotesPagesOfHiddenSlidesAreSkipped();
@@ -509,6 +586,7 @@ public:
     CPPUNIT_TEST(testDocumentIsTheDefaultSelection);
     CPPUNIT_TEST(testSelectionIsForwarded);
     CPPUNIT_TEST(testDocumentMetadataIsExported);
+    CPPUNIT_TEST(testKeywordsAreExportedAsAList);
     CPPUNIT_TEST(testEmptyMetadataWritesNoNodes);
     CPPUNIT_TEST(testRepeatedExportKeepsDocId);
     CPPUNIT_TEST(testPerPageSizeAndPageBoundaryOptions);
@@ -516,6 +594,10 @@ public:
     CPPUNIT_TEST(testCalcPrintOptionsAreForwarded);
     CPPUNIT_TEST(testPrintOptionOfAWrongTypeIsIgnored);
     CPPUNIT_TEST(testPageRangeEnablesThePageChoice);
+    CPPUNIT_TEST(testTextDocumentPageRangeSelectsThePages);
+    CPPUNIT_TEST(testTextDocumentPageRangeKeepsTheNavigationOnItsPage);
+    CPPUNIT_TEST(testPageRangeIsLeftToTheModuleThatAppliesIt);
+    CPPUNIT_TEST(testPageRangeWithoutPagesCreatesNoTarget);
     CPPUNIT_TEST(testNotesPagesAreAppended);
     CPPUNIT_TEST(testNotesOnlyPages);
     CPPUNIT_TEST(testNotesPagesOfHiddenSlidesAreSkipped);
@@ -963,9 +1045,67 @@ void ExportFilterTest::testDocumentMetadataIsExported()
     CPPUNIT_ASSERT_EQUAL(std::string("OFD \u5143\u6570\u636e"), ofdtest::elementText(aOfdXml, "Title"));
     CPPUNIT_ASSERT_EQUAL(std::string("LoongOffice QA"), ofdtest::elementText(aOfdXml, "Author"));
     CPPUNIT_ASSERT_EQUAL(std::string("C8 metadata"), ofdtest::elementText(aOfdXml, "Subject"));
-    CPPUNIT_ASSERT_EQUAL(std::string("ofd, metadata"), ofdtest::elementText(aOfdXml, "Keywords"));
+    // The keywords are a list: one Keyword node per keyword of the document.
+    const std::vector<std::string> aKeywords = ofdtest::elementTexts(aOfdXml, "Keyword");
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aKeywords.size());
+    CPPUNIT_ASSERT_EQUAL(std::string("ofd"), aKeywords[0]);
+    CPPUNIT_ASSERT_EQUAL(std::string("metadata"), aKeywords[1]);
     CPPUNIT_ASSERT_EQUAL(std::string("LoongOffice"), ofdtest::elementText(aOfdXml, "Creator"));
     CPPUNIT_ASSERT(ofdtest::isDocId(ofdtest::elementText(aOfdXml, "DocID")));
+}
+
+void ExportFilterTest::testKeywordsAreExportedAsAList()
+{
+    // A keyword that contains a comma is a single keyword, not two of them: only
+    // the list the document carries decides where a keyword ends, so the XML of
+    // ["a, b"] and of ["a", "b"] differs (and so does their content derived
+    // DocID).
+    auto ofdXmlOf = [this](const uno::Sequence<OUString>& rKeywords) {
+        utl::TempFileNamed aTarget;
+        aTarget.EnableKillingFile();
+        rtl::Reference<MockDocumentProperties> xProperties(new MockDocumentProperties);
+        xProperties->maKeywords = rKeywords;
+        rtl::Reference<MockRenderable> xDocument(new MockRenderable(1, -1, -1));
+        xDocument->mxProperties = xProperties.get();
+        rtl::Reference<filter::ofd::ExportFilter> xFilter(
+            new filter::ofd::ExportFilter(m_xContext));
+        xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+        CPPUNIT_ASSERT(xFilter->filter(descriptor(aTarget.GetURL())));
+
+        std::string aZip;
+        CPPUNIT_ASSERT(ofdtest::readAll(aTarget.GetURL(), aZip));
+        std::string aOfdXml;
+        CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "OFD.xml", aOfdXml));
+        return aOfdXml;
+    };
+
+    // Special characters stay inside their keyword and are escaped.
+    {
+        const std::string aXml = ofdXmlOf({ u"a, b & <c>"_ustr, u"\u5173\u952e\u5b57"_ustr });
+        const std::vector<std::string> aKeywords = ofdtest::elementTexts(aXml, "Keyword");
+        CPPUNIT_ASSERT_EQUAL(size_t(2), aKeywords.size());
+        CPPUNIT_ASSERT_EQUAL(std::string("a, b &amp; &lt;c&gt;"), aKeywords[0]);
+        CPPUNIT_ASSERT_EQUAL(std::string("\u5173\u952e\u5b57"), aKeywords[1]);
+    }
+    // One keyword with a comma and two keywords are not the same document.
+    {
+        const std::string aOne = ofdXmlOf({ u"a, b"_ustr });
+        const std::string aTwo = ofdXmlOf({ u"a"_ustr, u"b"_ustr });
+        CPPUNIT_ASSERT_EQUAL(size_t(1), ofdtest::elementTexts(aOne, "Keyword").size());
+        CPPUNIT_ASSERT_EQUAL(size_t(2), ofdtest::elementTexts(aTwo, "Keyword").size());
+        const std::string aOneId = ofdtest::elementText(aOne, "DocID");
+        const std::string aTwoId = ofdtest::elementText(aTwo, "DocID");
+        CPPUNIT_ASSERT(ofdtest::isDocId(aOneId));
+        CPPUNIT_ASSERT(ofdtest::isDocId(aTwoId));
+        CPPUNIT_ASSERT(aOneId != aTwoId);
+    }
+    // No keywords writes no element, an empty keyword is dropped.
+    {
+        const std::string aNone = ofdXmlOf({});
+        CPPUNIT_ASSERT(aNone.find("<ofd:Keywords>") == std::string::npos);
+        const std::string aBlank = ofdXmlOf({ u"  "_ustr });
+        CPPUNIT_ASSERT(aBlank.find("<ofd:Keywords>") == std::string::npos);
+    }
 }
 
 void ExportFilterTest::testEmptyMetadataWritesNoNodes()
@@ -1066,6 +1206,18 @@ void ExportFilterTest::testPerPageSizeAndPageBoundaryOptions()
         CPPUNIT_ASSERT_EQUAL(i == 0, xDocument->maPageBoundary[i].first);
         CPPUNIT_ASSERT_EQUAL(i + 1 == xDocument->maPageBoundary.size(),
                              xDocument->maPageBoundary[i].second);
+    }
+    // The module receives the same flags when it draws the page: the first page
+    // of the export carries IsFirstPage, the last one IsLastPage, and no other
+    // page carries either.
+    CPPUNIT_ASSERT_EQUAL(xDocument->maPageBoundary.size(),
+                         xDocument->maRenderBoundary.size());
+    for (size_t i = 0; i < xDocument->maRenderBoundary.size(); ++i)
+    {
+        CPPUNIT_ASSERT_EQUAL(xDocument->maPageBoundary[i].first,
+                             xDocument->maRenderBoundary[i].first);
+        CPPUNIT_ASSERT_EQUAL(xDocument->maPageBoundary[i].second,
+                             xDocument->maRenderBoundary[i].second);
     }
 
     std::string aZip;
@@ -1170,7 +1322,9 @@ void ExportFilterTest::testPrintOptionOfAWrongTypeIsIgnored()
 {
     // The options are forwarded with the type the module expects.  A value of
     // another type (a string page range as a number, for example) is dropped
-    // instead of being passed on, so the pagination keeps the default.
+    // instead of being passed on, so the pagination keeps the default.  The
+    // "pages" choice of the print dialog follows the type check as well: a page
+    // range Calc cannot read must not switch that choice on.
     utl::TempFileNamed aTarget;
     aTarget.EnableKillingFile();
 
@@ -1191,6 +1345,7 @@ void ExportFilterTest::testPrintOptionOfAWrongTypeIsIgnored()
     CPPUNIT_ASSERT(xFilter->filter(comphelper::containerToSequence(aDescriptor)));
     CPPUNIT_ASSERT(!xDocument->hasOption(u"EvenOdd"));
     CPPUNIT_ASSERT(!xDocument->hasOption(u"PageRange"));
+    CPPUNIT_ASSERT(!xDocument->hasOption(u"PrintRange"));
     CPPUNIT_ASSERT(!xDocument->hasOption(u"View"));
     CPPUNIT_ASSERT_EQUAL(size_t(2), xDocument->maRenderedPages.size());
 }
@@ -1200,7 +1355,8 @@ void ExportFilterTest::testPageRangeEnablesThePageChoice()
     // Calc reads the "Pages" field only while the "print the pages" choice is
     // active (PrintRange = 1), the radio button of the print dialog.  A caller
     // that names pages means them, so the exporter sets the choice when the
-    // caller did not, and keeps the caller's value when it did.
+    // caller did not, and keeps the caller's value when it did.  Only a page
+    // range that passes the type check of the filter names pages.
     utl::TempFileNamed aTarget;
     aTarget.EnableKillingFile();
     rtl::Reference<MockRenderable> xDocument(new MockRenderable(2, -1, -1));
@@ -1229,9 +1385,241 @@ void ExportFilterTest::testPageRangeEnablesThePageChoice()
     CPPUNIT_ASSERT(xDocument->optionOf(u"PrintRange", nPrintRange));
     CPPUNIT_ASSERT_EQUAL(sal_Int32(0), nPrintRange);
 
+    // A page range of the wrong type is dropped (Calc reads a string), and the
+    // choice is not switched on for a value the module never sees.
+    exportWith({ comphelper::makePropertyValue(u"PageRange"_ustr, sal_Int32(2)) });
+    CPPUNIT_ASSERT(!xDocument->hasOption(u"PageRange"));
+    CPPUNIT_ASSERT(!xDocument->hasOption(u"PrintRange"));
+
+    // A "print the pages" value Calc cannot read is dropped as well; the page
+    // range the caller did supply stays meaningful, so the choice is added.
+    exportWith({ comphelper::makePropertyValue(u"PageRange"_ustr, u"2-3"_ustr),
+                 comphelper::makePropertyValue(u"PrintRange"_ustr, u"1"_ustr) });
+    CPPUNIT_ASSERT(xDocument->optionOf(u"PrintRange", nPrintRange));
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), nPrintRange);
+    CPPUNIT_ASSERT(xDocument->optionOf(u"PageRange", aPageRange));
+    CPPUNIT_ASSERT_EQUAL(u"2-3"_ustr, aPageRange);
+
     // Without a page range the choice is not added at all.
     exportWith({});
     CPPUNIT_ASSERT(!xDocument->hasOption(u"PrintRange"));
+}
+
+void ExportFilterTest::testTextDocumentPageRangeSelectsThePages()
+{
+    // A text document paginates every page of the document for the PDF export,
+    // which then walks the page range itself and asks for the pages inside it.  The
+    // OFD export therefore has to select the pages of the range too, otherwise the
+    // option changes the navigation data of the module but not the pages of the
+    // package.  The pages keep the paper they report, and the first and the last
+    // page of the output are marked by their position in the range.
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(3, -1, -1));
+    xDocument->maServices = { u"com.sun.star.text.TextDocument"_ustr };
+    xDocument->maPageSizes = { awt::Size(21000, 29700),   // A4 portrait
+                               awt::Size(29700, 21000),   // A4 landscape
+                               awt::Size(14800, 21000) }; // A5 portrait
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    auto exportWith = [&](const OUString& rPageRange) {
+        std::vector<beans::PropertyValue> aDescriptor{
+            comphelper::makePropertyValue(u"FileName"_ustr, aTarget.GetURL()),
+            comphelper::makePropertyValue(u"FilterData"_ustr,
+                                          comphelper::containerToSequence(
+                                              std::vector<beans::PropertyValue>{
+                                                  comphelper::makePropertyValue(u"PageRange"_ustr,
+                                                                                rPageRange),
+                                              })),
+        };
+        CPPUNIT_ASSERT(xFilter->filter(comphelper::containerToSequence(aDescriptor)));
+    };
+
+    // One page: only the second page of the document is rendered and written.
+    exportWith(u"2"_ustr);
+    CPPUNIT_ASSERT_EQUAL(size_t(1), xDocument->maRenderedPages.size());
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), xDocument->maRenderedPages[0]);
+    CPPUNIT_ASSERT_EQUAL(size_t(1), xDocument->maPageBoundary.size());
+    CPPUNIT_ASSERT(xDocument->maPageBoundary[0].first);
+    CPPUNIT_ASSERT(xDocument->maPageBoundary[0].second);
+    // Empty pages stay part of the output (the exporter never skips them), so a
+    // page range never renumbers the pages that follow a blank one.
+    CPPUNIT_ASSERT(!xDocument->mbSkipEmptyPages);
+
+    std::string aZip;
+    CPPUNIT_ASSERT(ofdtest::readAll(aTarget.GetURL(), aZip));
+    std::string aContent;
+    CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "Doc_0/Pages/Page_0/Content.xml", aContent));
+    CPPUNIT_ASSERT_EQUAL(std::string("0 0 297 210"),
+                         ofdtest::elementText(aContent, "PhysicalBox"));
+    CPPUNIT_ASSERT(!ofdtest::readEntry(aZip, "Doc_0/Pages/Page_1/Content.xml", aContent));
+
+    // A page range of separate pages writes the pages the range names, and the
+    // first and the last page of the output are the ends of that set.
+    xDocument->maRenderedPages.clear();
+    xDocument->maPageBoundary.clear();
+    exportWith(u"1,3"_ustr);
+    CPPUNIT_ASSERT_EQUAL(size_t(2), xDocument->maRenderedPages.size());
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(0), xDocument->maRenderedPages[0]);
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(2), xDocument->maRenderedPages[1]);
+    CPPUNIT_ASSERT(xDocument->maPageBoundary[0].first);
+    CPPUNIT_ASSERT(!xDocument->maPageBoundary[0].second);
+    CPPUNIT_ASSERT(!xDocument->maPageBoundary[1].first);
+    CPPUNIT_ASSERT(xDocument->maPageBoundary[1].second);
+
+    CPPUNIT_ASSERT(ofdtest::readAll(aTarget.GetURL(), aZip));
+    CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "Doc_0/Pages/Page_0/Content.xml", aContent));
+    CPPUNIT_ASSERT_EQUAL(std::string("0 0 210 297"),
+                         ofdtest::elementText(aContent, "PhysicalBox"));
+    CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "Doc_0/Pages/Page_1/Content.xml", aContent));
+    CPPUNIT_ASSERT_EQUAL(std::string("0 0 148 210"),
+                         ofdtest::elementText(aContent, "PhysicalBox"));
+    CPPUNIT_ASSERT(!ofdtest::readEntry(aZip, "Doc_0/Pages/Page_2/Content.xml", aContent));
+
+    // A page without content is a page of the package as well, and the range
+    // keeps both pages in order.
+    xDocument->maEmptyPages = { 1 };
+    xDocument->maRenderedPages.clear();
+    xDocument->maPageBoundary.clear();
+    exportWith(u"1-2"_ustr);
+    CPPUNIT_ASSERT_EQUAL(size_t(2), xDocument->maRenderedPages.size());
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(0), xDocument->maRenderedPages[0]);
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), xDocument->maRenderedPages[1]);
+    CPPUNIT_ASSERT(ofdtest::readAll(aTarget.GetURL(), aZip));
+    CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "Doc_0/Pages/Page_0/Content.xml", aContent));
+    CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "Doc_0/Pages/Page_1/Content.xml", aContent));
+    CPPUNIT_ASSERT_EQUAL(std::string("0 0 297 210"),
+                         ofdtest::elementText(aContent, "PhysicalBox"));
+    CPPUNIT_ASSERT(!ofdtest::readEntry(aZip, "Doc_0/Pages/Page_2/Content.xml", aContent));
+}
+
+void ExportFilterTest::testTextDocumentPageRangeKeepsTheNavigationOnItsPage()
+{
+    // The page numbers a text document records are the positions of the pages in
+    // the page set of the output (SwEnhancedPDFExportHelper numbers them with the
+    // PageRange enumeration), not renderer indices.  Treating them as renderer
+    // indices dropped the heading and the link of the only exported page of a
+    // PageRange=2 export, because that renderer produced no page of its own.
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(2, -1, -1));
+    xDocument->maServices = { u"com.sun.star.text.TextDocument"_ustr };
+    xDocument->mbRecordNavigation = true;
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    std::vector<beans::PropertyValue> aDescriptor{
+        comphelper::makePropertyValue(u"FileName"_ustr, aTarget.GetURL()),
+        comphelper::makePropertyValue(u"FilterData"_ustr,
+                                      comphelper::containerToSequence(
+                                          std::vector<beans::PropertyValue>{
+                                              comphelper::makePropertyValue(u"PageRange"_ustr,
+                                                                            u"2"_ustr),
+                                          })),
+    };
+    CPPUNIT_ASSERT(xFilter->filter(comphelper::containerToSequence(aDescriptor)));
+
+    // The renderer drew the second page of the document, and numbered what it
+    // recorded as page 0 of the two page export.
+    CPPUNIT_ASSERT_EQUAL(size_t(1), xDocument->maRenderedPages.size());
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), xDocument->maRenderedPages[0]);
+    CPPUNIT_ASSERT_EQUAL(size_t(1), xDocument->maRecordedNavigationPages.size());
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(0), xDocument->maRecordedNavigationPages[0]);
+
+    std::string aZip;
+    CPPUNIT_ASSERT(ofdtest::readAll(aTarget.GetURL(), aZip));
+    std::string aDocumentXml;
+    CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "Doc_0/Document.xml", aDocumentXml));
+    const std::string aPageId = pageIdOf(aDocumentXml, "Pages/Page_0/Content.xml");
+    CPPUNIT_ASSERT(!aPageId.empty());
+    // The heading of the second page points at the only page of the package.
+    CPPUNIT_ASSERT(aDocumentXml.find("<ofd:OutlineElem Title=\"Heading 1\">")
+                   != std::string::npos);
+    CPPUNIT_ASSERT(aDocumentXml.find("<ofd:Dest PageID=\"" + aPageId + "\"/>")
+                   != std::string::npos);
+    // The link of the second page is an annotation of that page as well, with the
+    // coordinates of the page the module drew.
+    std::string aAnnotationIndex;
+    CPPUNIT_ASSERT(
+        ofdtest::readEntry(aZip, "Doc_0/Annotations/Annotations.xml", aAnnotationIndex));
+    CPPUNIT_ASSERT(aAnnotationIndex.find("PageID=\"" + aPageId + "\"") != std::string::npos);
+    std::string aPageAnnotations;
+    CPPUNIT_ASSERT(ofdtest::readEntry(aZip, "Doc_0/Annotations/Page_0.xml", aPageAnnotations));
+    CPPUNIT_ASSERT(aPageAnnotations.find("https://example.org/page1") != std::string::npos);
+    // A link the drawinglayer recorded without a page number is on the page the
+    // device was drawing as well.
+    CPPUNIT_ASSERT(aPageAnnotations.find("https://example.org/current1") != std::string::npos);
+    CPPUNIT_ASSERT(aPageAnnotations.find("Boundary=\"10 10 40 10\"") != std::string::npos);
+    CPPUNIT_ASSERT(
+        !ofdtest::readEntry(aZip, "Doc_0/Annotations/Page_1.xml", aPageAnnotations));
+}
+
+void ExportFilterTest::testPageRangeIsLeftToTheModuleThatAppliesIt()
+{
+    // A spreadsheet reads the print options while it paginates, so its renderer
+    // count is already the page set the caller asked for.  Selecting the pages a
+    // second time would drop pages the module returned, so the range stays with
+    // the module.
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(3, -1, -1));
+    xDocument->maServices = { u"com.sun.star.sheet.SpreadsheetDocument"_ustr };
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    std::vector<beans::PropertyValue> aDescriptor{
+        comphelper::makePropertyValue(u"FileName"_ustr, aTarget.GetURL()),
+        comphelper::makePropertyValue(u"FilterData"_ustr,
+                                      comphelper::containerToSequence(
+                                          std::vector<beans::PropertyValue>{
+                                              comphelper::makePropertyValue(u"PageRange"_ustr,
+                                                                            u"1,3"_ustr),
+                                          })),
+    };
+    CPPUNIT_ASSERT(xFilter->filter(comphelper::containerToSequence(aDescriptor)));
+
+    CPPUNIT_ASSERT_EQUAL(size_t(3), xDocument->maRenderedPages.size());
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(0), xDocument->maRenderedPages[0]);
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), xDocument->maRenderedPages[1]);
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(2), xDocument->maRenderedPages[2]);
+    // The option still reaches the module, which is the one that applies it.
+    OUString aPageRange;
+    CPPUNIT_ASSERT(xDocument->optionOf(u"PageRange", aPageRange));
+    CPPUNIT_ASSERT_EQUAL(u"1,3"_ustr, aPageRange);
+}
+
+void ExportFilterTest::testPageRangeWithoutPagesCreatesNoTarget()
+{
+    // A page range outside the document selects no page; an OFD without pages
+    // would be rejected by readers, so nothing is written.
+    utl::TempFileNamed aTarget;
+    aTarget.EnableKillingFile();
+    const OUString aURL = aTarget.GetURL();
+    CPPUNIT_ASSERT_EQUAL(osl::File::E_None, osl::File::remove(aURL));
+
+    rtl::Reference<MockRenderable> xDocument(new MockRenderable(2, -1, -1));
+    xDocument->maServices = { u"com.sun.star.text.TextDocument"_ustr };
+    rtl::Reference<filter::ofd::ExportFilter> xFilter(new filter::ofd::ExportFilter(m_xContext));
+    xFilter->setSourceDocument(uno::Reference<lang::XComponent>(xDocument.get()));
+
+    std::vector<beans::PropertyValue> aDescriptor{
+        comphelper::makePropertyValue(u"FileName"_ustr, aURL),
+        comphelper::makePropertyValue(u"FilterData"_ustr,
+                                      comphelper::containerToSequence(
+                                          std::vector<beans::PropertyValue>{
+                                              comphelper::makePropertyValue(u"PageRange"_ustr,
+                                                                            u"7"_ustr),
+                                          })),
+    };
+    CPPUNIT_ASSERT(!xFilter->filter(comphelper::containerToSequence(aDescriptor)));
+    CPPUNIT_ASSERT_EQUAL(u"page-count"_ustr, xFilter->getFailureStage());
+    CPPUNIT_ASSERT(!xFilter->getFailureMessage().isEmpty());
+    CPPUNIT_ASSERT(xDocument->maRenderedPages.empty());
+    CPPUNIT_ASSERT(readFileBytes(aURL).empty());
 }
 
 

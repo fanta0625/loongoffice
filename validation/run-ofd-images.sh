@@ -3,18 +3,28 @@
 #
 #   validation/run-ofd-images.sh <work-dir>
 #
-# For Draw, Impress and Writer the script
+# For Draw, Impress, Writer and Calc the script
 #
 #   1. writes the samples (validation/make-image-samples.py): a marker picture
 #      with four coloured quadrants and an asymmetric "F", and documents that
 #      place it plain, mirrored horizontally/vertically, cropped, cropped and
 #      mirrored, rotated by 90/180/270 degrees, rotated by an arbitrary angle
-#      and rotated+mirrored+clipped, plus a picture with an alpha channel,
+#      and rotated+mirrored+clipped, plus a picture with an alpha channel; the
+#      Calc sample places it plain and rotated by 90, 30 and 180 degrees,
 #   2. exports OFD and a PDF as layout reference,
 #   3. checks the image objects of the OFD (validation/check-ofd-images.py):
-#      boundaries inside the page, axis aligned CTM, readable PNG resources,
+#      the page count and the number of pictures every sample expects, boundaries
+#      inside the page, a CTM that is the scale of the boundary, axis aligned (no
+#      rotation) and readable PNG resources,
 #   4. renders the OFD with ofd-engine and compares every page with the PDF
 #      render, which shows the direction and the crop edges of the pictures.
+#
+# The run only passes when every conversion and checker succeeds and when the
+# checked files were written by this run: the OFD and the PDF of every case are
+# removed before the export, so a converter that returns zero without writing
+# anything cannot pass on the files of an earlier run.  Every failing step
+# prints "FAILED: ..." and exits with status 1, the complete converter output
+# stays in the report.
 #
 # Environment:
 #   TREE=<build tree>        default: this repository (for the validation scripts)
@@ -22,10 +32,12 @@
 #   OFD_ENGINE=<dir>         directory with ofd-render and libofd.so (or a prefix)
 #   DIFF_LIMIT=<percent>     tolerated differing pixels per page, default 3.0
 #                            (the anti aliased edges of the pictures differ)
-#   SKIP_RENDER=1            skip step 4
-set -eu
+#   SKIP_RENDER=1            skip step 4; the image object check still runs and
+#                            its result is reported
+set -eu -o pipefail
 WORK=${1:?usage: run-ofd-images.sh <work-dir>}
-TREE=${TREE:-$(cd "$(dirname "$0")/.." && pwd)}
+HERE=$(cd "$(dirname "$0")" && pwd)
+TREE=${TREE:-$(cd "$HERE/.." && pwd)}
 PROGRAM=${PROGRAM:-$TREE/instdir/program}
 ENGINE=${OFD_ENGINE:-/tmp/ofd-sdk/usr}
 RENDER=$(find "$ENGINE" -maxdepth 3 -name ofd-render -type f -print -quit 2>/dev/null || true)
@@ -33,11 +45,21 @@ LIBDIR=$(dirname "$(find "$ENGINE" -maxdepth 4 -name 'libofd.so*' -print -quit 2
 [ -n "$LIBDIR" ] || LIBDIR="$ENGINE"
 LIMIT=${DIFF_LIMIT:-3.0}
 
+# shellcheck source=validation/ofd-acceptance.sh
+. "$HERE/ofd-acceptance.sh"
+
 mkdir -p "$WORK"
 REPORT="$WORK/report.txt"
 : > "$REPORT"
 
-note() { echo "$@" | tee -a "$REPORT"; }
+accept_note "LoongOffice OFD image acceptance"
+accept_note "build tree: $TREE"
+accept_note "date: $(date -Iseconds)"
+if [ "${SKIP_RENDER:-0}" = 1 ]; then
+    accept_note "SKIP_RENDER=1: only the image objects of the package are checked, the rendering comparison is skipped"
+else
+    accept_require_rendering PIL
+fi
 
 difference() { # pdf-png ofd-png
     python3 - "$1" "$2" <<'PY' 2>&1 | tail -1
@@ -64,49 +86,76 @@ run_case() { # kind native-extension ofd-filter
         odg) flat=fodg ;;
         odp) flat=fodp ;;
         odt) flat=fodt ;;
+        ods) flat=fods ;;
     esac
     local source="$WORK/images-$kind.$flat"
     local sample="$WORK/images-$kind.$native"
-    "$PROGRAM/soffice" --headless --norestore --convert-to "$native" --outdir "$WORK" \
-        "$source" 2>&1 | tail -1
-    "$PROGRAM/soffice" --headless --norestore --convert-to "ofd:$ofd_filter" --outdir "$WORK" \
-        "$sample" 2>&1 | tail -1
-    "$PROGRAM/soffice" --headless --norestore --convert-to pdf --outdir "$WORK" "$sample" \
-        2>&1 | tail -1
-
     local base=${sample%.*}
-    note ""
-    note "== $kind: image objects"
-    python3 "$TREE/validation/check-ofd-images.py" "$base.ofd" 2>&1 | tee -a "$REPORT"
 
-    [ -n "${SKIP_RENDER:-}" ] && return 0
-    [ -n "$RENDER" ] || { note "no ofd-render, rendering skipped"; return 0; }
-    mkdir -p "$WORK/render-$kind"
-    LD_LIBRARY_PATH="$LIBDIR" "$RENDER" --all "$base.ofd" "$WORK/render-$kind" 96 2 >/dev/null 2>&1
-    pdftoppm -r 96 -png "$base.pdf" "$WORK/render-$kind/pdf"
-    note ""
-    note "== $kind: ofd-engine against the PDF reference (96 dpi)"
-    local page index reference value
-    for page in "$WORK/render-$kind"/page-*.png; do
+    accept_expect "$sample"
+    accept_soffice "the $kind $native conversion" "$PROGRAM/soffice" --headless --norestore \
+        --convert-to "$native" --outdir "$WORK" "$source"
+    accept_require "the $kind $native conversion" "$sample"
+    accept_expect "$base.ofd" "$base.pdf"
+    accept_soffice "the $kind OFD export" "$PROGRAM/soffice" --headless --norestore \
+        --convert-to "ofd:$ofd_filter" --outdir "$WORK" "$sample"
+    accept_require "the $kind OFD export" "$base.ofd"
+    accept_soffice "the $kind PDF export" "$PROGRAM/soffice" --headless --norestore \
+        --convert-to pdf --outdir "$WORK" "$sample"
+    accept_require "the $kind PDF export" "$base.pdf"
+
+    accept_note ""
+    accept_note "== $kind: image objects"
+    accept_check "the $kind image checker" python3 \
+        "$TREE/validation/check-ofd-images.py" "$base.ofd" --kind "$kind"
+
+    if [ "${SKIP_RENDER:-0}" = 1 ]; then
+        return 0
+    fi
+
+    local out="$WORK/render-$kind"
+    mkdir -p "$out"
+    rm -f "$out/page-"*.png "$out/pdf-"*.png
+    accept_note ""
+    accept_note "== $kind: ofd-engine against the PDF reference (96 dpi)"
+    accept_run "the $kind ofd-engine rendering" env LD_LIBRARY_PATH="$LIBDIR" \
+        "$RENDER" --all "$base.ofd" "$out" 96 2
+    accept_require_pages "the $kind ofd-engine rendering" "$out"
+    accept_run "the $kind PDF rendering" pdftoppm -r 96 -png "$base.pdf" "$out/pdf"
+
+    local page index reference value compared=0
+    for page in "$out"/page-*.png; do
         index=$(basename "$page" .png | sed 's/page-//')
-        reference="$WORK/render-$kind/pdf-$index.png"
-        [ -f "$reference" ] || continue
-        value=$(difference "$reference" "$page")
-        note "   page $index: $value % of the pixels differ"
-        python3 - "$value" "$LIMIT" "$kind page $index" <<'PY' || exit 1
+        reference="$out/pdf-$index.png"
+        [ -f "$reference" ] || accept_fail \
+            "the $kind PDF rendering has no page $index ($reference)"
+        value=$(difference "$reference" "$page") || accept_fail \
+            "the $kind render comparison of page $index failed"
+        [ -n "$value" ] || accept_fail "the $kind render comparison of page $index printed no value"
+        accept_note "   page $index: $value % of the pixels differ"
+        accept_check "the $kind render limit of page $index" python3 - "$value" "$LIMIT" \
+            "$kind page $index" <<'PY'
 import sys
 value, limit, what = float(sys.argv[1]), float(sys.argv[2]), sys.argv[3]
 if value > limit:
     print(f'   FAILED: {what} differs in {value} % of the pixels (limit {limit} %)')
     sys.exit(1)
 PY
+        compared=$((compared + 1))
     done
+    [ "$compared" -gt 0 ] || accept_fail "no page of $kind was compared with the PDF"
 }
 
-python3 "$TREE/validation/make-image-samples.py" "$WORK" >/dev/null
+accept_run "the image samples" python3 "$TREE/validation/make-image-samples.py" "$WORK"
 run_case draw odg draw_ofd_export
 run_case impress odp impress_ofd_export
 run_case writer odt writer_ofd_export
+run_case calc ods calc_ofd_export
 
-note ""
-note "report: $REPORT"
+accept_note ""
+accept_note "report: $REPORT"
+if [ "${SKIP_RENDER:-0}" = 1 ]; then
+    accept_note "PASSED: image objects of Draw, Impress, Writer and Calc (rendering skipped, SKIP_RENDER=1)"
+else
+    accept_note "PASSED: image objects of Draw, Impress, Writer and Calc and the 96 dpi render comparison"
+fi

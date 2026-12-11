@@ -25,10 +25,10 @@
 #include <comphelper/propertyvalue.hxx>
 #include <comphelper/scopeguard.hxx>
 #include <comphelper/sequence.hxx>
-#include <comphelper/string.hxx>
 #include <cppuhelper/supportsservice.hxx>
 #include <osl/file.hxx>
 #include <sal/log.hxx>
+#include <tools/multisel.hxx>
 #include <tools/stream.hxx>
 #include <unotools/tempfile.hxx>
 #include <vcl/gdimtf.hxx>
@@ -117,9 +117,15 @@ void setOptionValue(uno::Sequence<beans::PropertyValue>& rOptions, const OUStrin
 
     An option is only forwarded when the caller supplied it with the type the
     module expects, so an export without these FilterData values renders
-    exactly like before and like the PDF export. */
+    exactly like before and like the PDF export.
+
+    @return whether the value reached the render options, that is whether the
+            caller supplied the option with the expected type.  A caller that
+            has to derive another option from this one (PrintRange from
+            PageRange) must not look at the name alone: a value of the wrong
+            type is dropped here and the module never sees it. */
 template <typename T>
-void forwardOption(const std::vector<beans::PropertyValue>& rArguments, std::u16string_view rName,
+bool forwardOption(const std::vector<beans::PropertyValue>& rArguments, std::u16string_view rName,
                    std::vector<beans::PropertyValue>& rOptions)
 {
     for (const auto& rValue : rArguments)
@@ -131,21 +137,13 @@ void forwardOption(const std::vector<beans::PropertyValue>& rArguments, std::u16
         {
             rOptions.push_back(comphelper::makePropertyValue(rValue.Name, aValue));
             debugLog(u"ofd-export: forwarding option "_ustr + rValue.Name);
+            return true;
         }
-        else
-        {
-            SAL_WARN("filter.ofd", "OFD export: ignoring " << rValue.Name
-                                                << " of an unexpected type");
-        }
-        return;
+        SAL_WARN("filter.ofd", "OFD export: ignoring " << rValue.Name
+                                            << " of an unexpected type");
+        return false;
     }
-}
-
-/** Whether the caller named an option (whatever its type and value). */
-bool hasArgument(const std::vector<beans::PropertyValue>& rArguments, std::u16string_view rName)
-{
-    return std::any_of(rArguments.begin(), rArguments.end(),
-                       [rName](const beans::PropertyValue& rValue) { return rValue.Name == rName; });
+    return false;
 }
 
 /** Whether the document of a reference supports a service. */
@@ -176,6 +174,61 @@ bool hasNotesPages(const uno::Reference<lang::XComponent>& rDocument)
     return supportsService(rDocument, u"com.sun.star.presentation.PresentationDocument");
 }
 
+/** Whether a module selects the pages of a page range while it paginates.
+
+    A spreadsheet reads the print options (PrintContent, PageRange, ...) while it
+    paginates (ScModelObj::FillRenderMarkData()), so its renderer count is already
+    the page set the caller asked for.  A text document paginates every page of the
+    document, even for the PDF export, which walks the page range itself and asks
+    for the pages inside it; the navigation data of a text document is recorded
+    with the page numbers of that walk (see appendPdfExportNavigation()), so the
+    export has to select the same pages to keep the two consistent. */
+bool appliesPageRangeWhilePaging(const uno::Reference<lang::XComponent>& rDocument)
+{
+    return !supportsService(rDocument, u"com.sun.star.text.TextDocument");
+}
+
+/** The renderers of a pass, in the order they are exported.
+
+    Without a page range, or for a module that applies the range itself, every
+    renderer of the pagination is rendered.  A text document keeps its whole
+    pagination, so the pages the caller named are selected here.  The numbers of
+    the range are the numbers a user enters ("2" is the second page of the
+    document), the same convention the PDF export uses for the same option and the
+    one SwEnhancedPDFExportHelper numbers the recorded pages with. */
+std::vector<sal_Int32> renderersToRender(sal_Int32 nRendererCount,
+                                         const std::vector<beans::PropertyValue>& rArguments,
+                                         bool bApplyPageRange)
+{
+    std::vector<sal_Int32> aRenderers;
+    if (nRendererCount <= 0)
+        return aRenderers;
+    aRenderers.reserve(size_t(nRendererCount));
+    for (sal_Int32 nRenderer = 0; nRenderer < nRendererCount; ++nRenderer)
+        aRenderers.push_back(nRenderer);
+    if (!bApplyPageRange)
+        return aRenderers;
+
+    // A page range whose value is not a text has already been dropped from the
+    // render options by forwardOption() and selects nothing here either.
+    OUString aPageRange;
+    for (const auto& rValue : rArguments)
+    {
+        if (rValue.Name != "PageRange")
+            continue;
+        rValue.Value >>= aPageRange;
+        break;
+    }
+    if (aPageRange.isEmpty())
+        return aRenderers;
+
+    aRenderers.clear();
+    const StringRangeEnumerator aRange(aPageRange, 0, nRendererCount - 1);
+    for (auto it = aRange.begin(); it != aRange.end(); ++it)
+        aRenderers.push_back(*it);
+    return aRenderers;
+}
+
 /// Product name of the export; it is not the author of the document.
 constexpr std::u16string_view constCreator = u"LoongOffice";
 
@@ -204,9 +257,16 @@ void applyDocumentProperties(const uno::Reference<lang::XComponent>& rDocument,
         rPackage.setTitle(aTitle);
         rPackage.setAuthor(aAuthor);
         rPackage.setSubject(xProperties->getSubject());
-        // OFD.xml keeps the keywords in one text node, like the PDF export keeps
-        // its keyword list.
-        rPackage.setKeywords(comphelper::string::convertCommaSeparated(xProperties->getKeywords()));
+        // The standard keeps the keywords as a list of Keyword nodes, so every
+        // keyword of the document is forwarded as its own entry.  Joining them
+        // into one comma separated text (as the PDF export does) would make a
+        // keyword that contains a comma indistinguishable from two keywords.
+        const uno::Sequence<OUString> aKeywords = xProperties->getKeywords();
+        std::vector<OUString> aKeywordList;
+        aKeywordList.reserve(aKeywords.getLength());
+        for (const OUString& rKeyword : aKeywords)
+            aKeywordList.push_back(rKeyword);
+        rPackage.setKeywords(std::move(aKeywordList));
         debugLog(u"ofd-export: title=\""_ustr + aTitle + u"\", author=\""_ustr + aAuthor
                  + u"\""_ustr);
     }
@@ -230,14 +290,23 @@ void applyDocumentProperties(const uno::Reference<lang::XComponent>& rDocument,
     record it for the PDF export instead (PDFExtOutDevData on the render
     device), and that recording is the second source of the navigation data, see
     appendPdfExportNavigation().  A document without navigation data simply
-    exports without an outline or link annotations. */
+    exports without an outline or link annotations.
+
+    rRendererPages maps a renderer index to the page of the package and is the
+    numbering the pages of a module have that exposes them through its own
+    interfaces; rRecordedPages maps the page numbers the renderer recorded to the
+    page of the package, which are the positions in the page set of the output.
+    rSelection is the selection of the export: a set of shapes is written as the
+    first page of the package alone, so only the links of those shapes belong to
+    that page. */
 void applyNavigation(const uno::Reference<lang::XComponent>& rDocument,
-                     const std::vector<sal_Int32>& rRendererPages,
+                     const uno::Any& rSelection, const std::vector<sal_Int32>& rRendererPages,
+                     const std::vector<sal_Int32>& rRecordedPages,
                      const vcl::PDFExtOutDevData* pPdfData, Package& rPackage)
 {
     try
     {
-        Navigation aNavigation = collectNavigation(rDocument, rRendererPages);
+        Navigation aNavigation = collectNavigation(rDocument, rSelection, rRendererPages);
         if (pPdfData)
         {
             // Only a text document records a heading tree for its outline; the
@@ -245,7 +314,7 @@ void applyNavigation(const uno::Reference<lang::XComponent>& rDocument,
             // pages themselves and do not belong into it.
             const bool bTakeOutline
                 = supportsService(rDocument, u"com.sun.star.text.TextDocument");
-            appendPdfExportNavigation(*pPdfData, rRendererPages, aNavigation, bTakeOutline);
+            appendPdfExportNavigation(*pPdfData, rRecordedPages, aNavigation, bTakeOutline);
         }
         if (aNavigation.empty())
             return;
@@ -609,8 +678,16 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     // caller, so the default export keeps the pagination of the PDF export: all
     // sheets, all pages, even and odd pages, empty pages suppressed.
     forwardOption<sal_Int32>(aArguments, u"PrintContent"_ustr, aRenderOptionsVector);
-    forwardOption<sal_Int32>(aArguments, u"PrintRange"_ustr, aRenderOptionsVector);
-    forwardOption<OUString>(aArguments, u"PageRange"_ustr, aRenderOptionsVector);
+    // PrintRange and PageRange are a pair: the first one is the "pages" radio
+    // button of the print dialog, the second one the content of its field.  Both
+    // have to reach Calc with the type it reads them with, so the default below
+    // follows the result of the type check and not the presence of an argument
+    // with that name: a PageRange of another type (a number instead of a string)
+    // is dropped above, and then the caller did not name pages at all.
+    const bool bPrintRange
+        = forwardOption<sal_Int32>(aArguments, u"PrintRange"_ustr, aRenderOptionsVector);
+    const bool bPageRange
+        = forwardOption<OUString>(aArguments, u"PageRange"_ustr, aRenderOptionsVector);
     forwardOption<sal_Int32>(aArguments, u"EvenOdd"_ustr, aRenderOptionsVector);
     forwardOption<bool>(aArguments, u"SinglePageSheets"_ustr, aRenderOptionsVector);
     forwardOption<bool>(aArguments, u"IsOnlySelectedSheets"_ustr, aRenderOptionsVector);
@@ -618,9 +695,8 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     // Calc uses PageRange only while the "print the pages" choice of the print
     // dialog is active (PrintRange = 1); the PDF export can do without it because
     // it walks the range itself.  A caller that names pages means them, so the
-    // choice is added when the caller did not state it.
-    if (hasArgument(aArguments, u"PageRange"_ustr)
-        && !hasArgument(aArguments, u"PrintRange"_ustr))
+    // choice is added when the caller did not state one that Calc can read.
+    if (bPageRange && !bPrintRange)
     {
         aRenderOptionsVector.push_back(
             comphelper::makePropertyValue(u"PrintRange"_ustr, sal_Int32(1)));
@@ -674,7 +750,20 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
         return false;
     if (bNotesPages && !countRenderers(true, nNotesCount))
         return false;
-    const sal_Int32 nRendererCount = nSlideCount + nNotesCount;
+
+    // The renderers of the slides pass in the order of the output.  A text
+    // document paginates the whole document and leaves the selection of a page
+    // range to its caller, every other module has already applied the options of
+    // its print dialog to the pagination (see appliesPageRangeWhilePaging()).
+    const std::vector<sal_Int32> aSlideRenderers
+        = renderersToRender(nSlideCount, aArguments, !appliesPageRangeWhilePaging(mxDocument));
+    // A page range that names no page of the document (an empty or invalid value)
+    // leaves nothing to write, like a document without a page.
+    if (!bNotesOnly && nSlideCount > 0 && aSlideRenderers.empty())
+        return fail(u"page-count"_ustr, 0,
+                    u"The page range selects no page of the document"_ustr);
+
+    const sal_Int32 nRendererCount = sal_Int32(aSlideRenderers.size()) + nNotesCount;
     if (nRendererCount <= 0)
         return fail(u"page-count"_ustr, 0, u"The document has no page to export"_ustr);
 
@@ -709,6 +798,11 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     // links of a presentation address its slides, which keep their page index at
     // the start of the package.
     std::vector<sal_Int32> aRendererPages(size_t(nSlideCount), -1);
+    // Page number a module recorded while it rendered to the page of the package
+    // (-1 when the page is not written).  A module numbers the pages it records
+    // with the position in the page set of the output, so the two mappings are the
+    // same unless a page range selects the pages.
+    std::vector<sal_Int32> aRecordedPages;
     // Renderers of all passes, in export order: the page number of a failure and
     // the value of the progress indicator.
     sal_Int32 nRendered = 0;
@@ -725,23 +819,29 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
         // pages of a presentation are a second page set whose outline and links
         // would address the slides, so they record none.
         aDevice->SetExtOutDevData(bNotesPass ? nullptr : pPdfData.get());
-        const sal_Int32 nPageCount = bNotesPass ? nNotesCount : nSlideCount;
-        for (sal_Int32 nPage = 0; nPage < nPageCount; ++nPage)
+        // The renderers of this pass in the order of the output.
+        const std::vector<sal_Int32> aPassRenderers
+            = bNotesPass ? renderersToRender(nNotesCount, aArguments, false) : aSlideRenderers;
+        const sal_Int32 nPageCount = sal_Int32(aPassRenderers.size());
+        for (sal_Int32 nSlot = 0; nSlot < nPageCount; ++nSlot)
         {
+            const sal_Int32 nPage = aPassRenderers[size_t(nSlot)];
             ++nRendered;
             if (mbCancelled)
                 return fail(u"cancel"_ustr, nRendered,
                             u"The export was cancelled before the page was rendered"_ustr);
 
             // Writer keeps a rendering scope open across the pages of one export.
-            setOptionValue(aRenderOptions, u"IsFirstPage"_ustr, uno::Any(nPage == 0));
-            setOptionValue(aRenderOptions, u"IsLastPage"_ustr,
-                           uno::Any(nPage + 1 == nPageCount));
+            const bool bFirstPage = nSlot == 0;
+            const bool bLastPage = nSlot + 1 == nPageCount;
+            setOptionValue(aRenderOptions, u"IsFirstPage"_ustr, uno::Any(bFirstPage));
+            setOptionValue(aRenderOptions, u"IsLastPage"_ustr, uno::Any(bLastPage));
             // The page the module is drawing, for the link areas it records
             // itself (a presentation records the click interaction of a shape
-            // with the page it is on): the renderer index, which the exported
-            // page is known for when the recording is read.
-            pPdfData->SetCurrentPageNumber(nPage);
+            // with the page it is on, SwEnhancedPDFExportHelper numbers the pages
+            // of a text document in the page set of the output): that position,
+            // which aRecordedPages maps to the page of the package.
+            pPdfData->SetCurrentPageNumber(nSlot);
 
             uno::Sequence<beans::PropertyValue> aRenderer;
             try
@@ -770,6 +870,8 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
                          + OUString::number(nRendererCount) + u" is hidden and not exported"_ustr);
                 if (xStatusIndicator.is())
                     xStatusIndicator->setValue(nRendered);
+                if (!bNotesPass)
+                    aRecordedPages.push_back(-1);
                 continue;
             }
             if (aPageSize.Width <= 0 || aPageSize.Height <= 0)
@@ -795,6 +897,18 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
                 bRecording = true;
                 try
                 {
+                    // The acceptance run reads these flags from the LO_OFD_DEBUG
+                    // log and checks that the first page of the export is
+                    // rendered with IsFirstPage and the last one with IsLastPage
+                    // (and no other page with either).
+                    debugLog(u"ofd-export: render page "_ustr
+                             + OUString::number(nSlot + 1) + u"/"_ustr
+                             + OUString::number(nPageCount) + u" (renderer "_ustr
+                             + OUString::number(nPage) + u"), first="_ustr
+                             + (bFirstPage ? u"true"_ustr : u"false"_ustr)
+                             + u", last="_ustr
+                             + (bLastPage ? u"true"_ustr : u"false"_ustr)
+                             + (bNotesPass ? u" (notes)"_ustr : u""_ustr));
                     xRenderable->render(nPage, aSelection, aRenderOptions);
                 }
                 catch (const uno::Exception& rError)
@@ -832,7 +946,10 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
                 aPackage.endPage();
             }
             if (!bNotesPass)
+            {
                 aRendererPages[size_t(nPage)] = nExportedPages;
+                aRecordedPages.push_back(nExportedPages);
+            }
             ++nMappedPages;
             ++nExportedPages;
             debugLog(u"ofd-export: "_ustr + (bNotesPass ? u"notes page "_ustr : u"page "_ustr)
@@ -869,7 +986,8 @@ bool ExportFilter::exportDocument(const uno::Sequence<beans::PropertyValue>& rDe
     // A document that provides neither exports without an outline and without
     // annotations.  A notes only export has no slide page to address, so the
     // empty renderer map yields no outline and no link either.
-    applyNavigation(mxDocument, aRendererPages, pPdfData.get(), aPackage);
+    applyNavigation(mxDocument, aSelection, aRendererPages, aRecordedPages, pPdfData.get(),
+                    aPackage);
 
     // Test hook: the acceptance suite checks that a failed export leaves the
     // previous target content untouched.

@@ -75,6 +75,9 @@ struct CollectedLink
     /// Page the area is on, as it was passed to CreateLink().
     sal_Int32 page = -1;
     /// Target of an external link; empty for a link into the document itself.
+    /// A link carries the target that was set last on it: a URL replaces a
+    /// destination and a destination replaces a URL, which is the order the PDF
+    /// writer plays the two actions in.
     OUString url;
     /// Id of the destination of a link into the document, or -1.
     sal_Int32 destId = -1;
@@ -224,12 +227,13 @@ public:
     /** Read only view of the links, destinations and outline items of the
         recording.
 
-        The links carry the URL or the destination that was set on them later
-        on.  A link that the EditEngine created while it painted a URL field is
-        completed from the pending bookmarks, which hold its URL until the module
-        that owns the EditEngine resolves it.  The geometry of a link is a rectangle in the
-        MapMode that was current when the link was recorded, so a consumer that
-        works in another unit converts it with that MapMode.
+        The links carry the target that was set on them last: a URL or a
+        destination, not both (see CollectedLink).  A link that the EditEngine
+        created while it painted a URL field is completed from the pending
+        bookmarks, which hold its URL until the module that owns the EditEngine
+        resolves it.  The geometry of a link is a rectangle in the MapMode that
+        was current when the link was recorded, so a consumer that works in
+        another unit converts it with that MapMode.
 
         The data is not changed by this call, so the recording and its playback
         into a PDFWriter stay untouched. */

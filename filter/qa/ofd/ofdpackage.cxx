@@ -22,6 +22,7 @@
 
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace css;
@@ -81,6 +82,19 @@ std::string storeAndReadZip(filter::ofd::Package& rPackage)
     return aZip;
 }
 
+/// Adds one page with a single image resource.
+void addImagePage(filter::ofd::Package& rPackage, std::vector<sal_uInt8> aData,
+                  const OUString& rExtension)
+{
+    rPackage.startPage(210.0, 297.0);
+    filter::ofd::ImageObject aImage;
+    aImage.placement.set(30.0, 30.0, 50.0, 50.0);
+    aImage.data = std::move(aData);
+    aImage.extension = rExtension;
+    rPackage.addImage(aImage);
+    rPackage.endPage();
+}
+
 /// Identifier of the nPage-th <ofd:Page> element of the document part.
 std::string pageIdOf(const std::string& rDocument, size_t nPage)
 {
@@ -114,9 +128,13 @@ public:
     void testFailedStoreKeepsTarget();
     void testNamelessFontGetsFamily();
     void testDocInfoMetadata();
+    void testDocInfoKeywords();
     void testDocInfoOmitsEmptyFields();
+    void testDocIdIsAStandardUuid();
     void testDocIdStaysForIdenticalContent();
     void testDocIdChangesWithContent();
+    void testRepeatedStoreKeepsImage();
+    void testMultiPagePartsSurviveTheStore();
     void testOutlineStructure();
     void testOutlineWithoutDestination();
     void testNavigationPartsAreOptional();
@@ -127,9 +145,13 @@ public:
     CPPUNIT_TEST(testFailedStoreKeepsTarget);
     CPPUNIT_TEST(testNamelessFontGetsFamily);
     CPPUNIT_TEST(testDocInfoMetadata);
+    CPPUNIT_TEST(testDocInfoKeywords);
     CPPUNIT_TEST(testDocInfoOmitsEmptyFields);
+    CPPUNIT_TEST(testDocIdIsAStandardUuid);
     CPPUNIT_TEST(testDocIdStaysForIdenticalContent);
     CPPUNIT_TEST(testDocIdChangesWithContent);
+    CPPUNIT_TEST(testRepeatedStoreKeepsImage);
+    CPPUNIT_TEST(testMultiPagePartsSurviveTheStore);
     CPPUNIT_TEST(testOutlineStructure);
     CPPUNIT_TEST(testOutlineWithoutDestination);
     CPPUNIT_TEST(testNavigationPartsAreOptional);
@@ -317,7 +339,7 @@ void OfdPackageTest::testDocInfoMetadata()
     aPackage.setTitle(u"OFD \u5143\u6570\u636e & \u6807\u8bc6"_ustr);
     aPackage.setAuthor(u"\u5f20\u4e09 <qa@example.org>"_ustr);
     aPackage.setSubject(u"\u5143\u6570\u636e\u6d4b\u8bd5"_ustr);
-    aPackage.setKeywords(u"ofd, metadata"_ustr);
+    aPackage.setKeywords({ u"ofd"_ustr, u"metadata"_ustr });
     addTextPage(aPackage, u"OFD"_ustr);
 
     const std::string aXml = storeAndReadOfdXml(aPackage);
@@ -327,7 +349,11 @@ void OfdPackageTest::testDocInfoMetadata()
                          ofdtest::elementText(aXml, "Author"));
     CPPUNIT_ASSERT_EQUAL(std::string("\u5143\u6570\u636e\u6d4b\u8bd5"),
                          ofdtest::elementText(aXml, "Subject"));
-    CPPUNIT_ASSERT_EQUAL(std::string("ofd, metadata"), ofdtest::elementText(aXml, "Keywords"));
+    // The keywords are a list of Keyword nodes, one per keyword.
+    const std::vector<std::string> aKeywords = ofdtest::elementTexts(aXml, "Keyword");
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aKeywords.size());
+    CPPUNIT_ASSERT_EQUAL(std::string("ofd"), aKeywords[0]);
+    CPPUNIT_ASSERT_EQUAL(std::string("metadata"), aKeywords[1]);
     // The creator is the product, not the author of the document.
     CPPUNIT_ASSERT_EQUAL(std::string("LoongOffice"), ofdtest::elementText(aXml, "Creator"));
     CPPUNIT_ASSERT_EQUAL(std::string("26.2"), ofdtest::elementText(aXml, "CreatorVersion"));
@@ -335,6 +361,64 @@ void OfdPackageTest::testDocInfoMetadata()
     // The document carries a real identity: 32 hexadecimal digits, not zero.
     const std::string aDocId = ofdtest::elementText(aXml, "DocID");
     CPPUNIT_ASSERT_MESSAGE(aDocId, ofdtest::isDocId(aDocId));
+}
+
+void OfdPackageTest::testDocInfoKeywords()
+{
+    // The standard keeps the keywords as a list: one Keyword element per keyword.
+    // A comma inside a keyword belongs to that keyword and is not a separator.
+    auto ofdXmlOf = [](const std::vector<OUString>& rKeywords) {
+        filter::ofd::Package aPackage;
+        aPackage.setKeywords(rKeywords);
+        addTextPage(aPackage, u"keyword"_ustr);
+        return storeAndReadOfdXml(aPackage);
+    };
+
+    // An empty list writes no element at all.
+    {
+        const std::string aXml = ofdXmlOf({});
+        CPPUNIT_ASSERT(!contains(aXml, "<ofd:Keywords>"));
+        CPPUNIT_ASSERT(!contains(aXml, "<ofd:Keyword>"));
+    }
+    // Blank keywords are dropped: no empty nodes.
+    {
+        const std::string aXml = ofdXmlOf({ u"  "_ustr, u""_ustr });
+        CPPUNIT_ASSERT(!contains(aXml, "<ofd:Keywords>"));
+        CPPUNIT_ASSERT(!contains(aXml, "<ofd:Keyword>"));
+    }
+    // A single keyword with a comma and XML hostile characters stays one node,
+    // and the characters of the keyword are escaped, not the comma.
+    {
+        const std::string aXml = ofdXmlOf({ u"a, b & <c> \"d\""_ustr });
+        const std::vector<std::string> aKeywords = ofdtest::elementTexts(aXml, "Keyword");
+        CPPUNIT_ASSERT_EQUAL(size_t(1), aKeywords.size());
+        CPPUNIT_ASSERT_EQUAL(std::string("a, b &amp; &lt;c&gt; &quot;d&quot;"), aKeywords[0]);
+    }
+    // Every keyword is its own node, in the order the caller passed them.
+    {
+        const std::string aXml
+            = ofdXmlOf({ u"first"_ustr, u"a, b"_ustr, u"\u5173\u952e\u5b57"_ustr });
+        const std::vector<std::string> aKeywords = ofdtest::elementTexts(aXml, "Keyword");
+        CPPUNIT_ASSERT_EQUAL(size_t(3), aKeywords.size());
+        CPPUNIT_ASSERT_EQUAL(std::string("first"), aKeywords[0]);
+        CPPUNIT_ASSERT_EQUAL(std::string("a, b"), aKeywords[1]);
+        CPPUNIT_ASSERT_EQUAL(std::string("\u5173\u952e\u5b57"), aKeywords[2]);
+        CPPUNIT_ASSERT(contains(aXml,
+                                "<ofd:Keywords><ofd:Keyword>first</ofd:Keyword>"
+                                "<ofd:Keyword>a, b</ofd:Keyword>"));
+    }
+    // ["a, b"] and ["a", "b"] are different keyword lists, so both the XML and
+    // the content derived DocID tell them apart.
+    {
+        const std::string aOne = ofdXmlOf({ u"a, b"_ustr });
+        const std::string aTwo = ofdXmlOf({ u"a"_ustr, u"b"_ustr });
+        CPPUNIT_ASSERT(aOne != aTwo);
+        const std::string aOneId = ofdtest::elementText(aOne, "DocID");
+        const std::string aTwoId = ofdtest::elementText(aTwo, "DocID");
+        CPPUNIT_ASSERT(ofdtest::isDocId(aOneId));
+        CPPUNIT_ASSERT(ofdtest::isDocId(aTwoId));
+        CPPUNIT_ASSERT(aOneId != aTwoId);
+    }
 }
 
 void OfdPackageTest::testDocInfoOmitsEmptyFields()
@@ -354,6 +438,27 @@ void OfdPackageTest::testDocInfoOmitsEmptyFields()
     // An empty creator falls back to the product name.
     CPPUNIT_ASSERT_EQUAL(std::string("LoongOffice"), ofdtest::elementText(aXml, "Creator"));
     CPPUNIT_ASSERT(ofdtest::isDocId(ofdtest::elementText(aXml, "DocID")));
+}
+
+void OfdPackageTest::testDocIdIsAStandardUuid()
+{
+    // The standard asks for a DocID generated with the UUID algorithm and
+    // written as 32 characters.  The value is content derived (a name based
+    // UUID), so it also has to carry the version and variant bits of a UUID:
+    // without them it would be an arbitrary 128 bit number, not an identifier
+    // a reader can interpret as a UUID.
+    filter::ofd::Package aPackage;
+    addTextPage(aPackage, u"identity"_ustr);
+
+    const std::string aDocId = ofdtest::elementText(storeAndReadOfdXml(aPackage), "DocID");
+    CPPUNIT_ASSERT_MESSAGE(aDocId, ofdtest::isDocId(aDocId));
+    CPPUNIT_ASSERT_EQUAL(size_t(32), aDocId.size());
+    // Lower case hexadecimal without the dashes.
+    CPPUNIT_ASSERT_EQUAL(std::string::npos, aDocId.find_first_not_of("0123456789abcdef"));
+    // Version 3, the MD5 name based UUID: the first digit of the third group.
+    CPPUNIT_ASSERT_EQUAL('3', aDocId[12]);
+    // RFC 4122 variant (10xx): the first digit of the fourth group.
+    CPPUNIT_ASSERT(contains("89ab", std::string(1, aDocId[16])));
 }
 
 void OfdPackageTest::testDocIdStaysForIdenticalContent()
@@ -398,6 +503,73 @@ void OfdPackageTest::testDocIdChangesWithContent()
     CPPUNIT_ASSERT(aOriginal != docIdOf(u"OFD 2"_ustr, u"content"_ustr));
     // Only the page content changes.
     CPPUNIT_ASSERT(aOriginal != docIdOf(u"OFD"_ustr, u"changed"_ustr));
+}
+
+void OfdPackageTest::testRepeatedStoreKeepsImage()
+{
+    // The writer must not consume the resources of the package: storing the same
+    // package a second time has to produce the same image bytes and the same
+    // DocID (the identifier is computed over those bytes as well).
+    const std::vector<sal_uInt8> aImageData{ 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a,
+                                             0x1a, 0x0a, 1,    2,    3,    4 };
+    filter::ofd::Package aPackage;
+    aPackage.setTitle(u"OFD"_ustr);
+    addImagePage(aPackage, aImageData, u"png"_ustr);
+
+    const std::string aFirstZip = storeAndReadZip(aPackage);
+    const std::string aSecondZip = storeAndReadZip(aPackage);
+
+    std::string aFirstImage;
+    std::string aSecondImage;
+    CPPUNIT_ASSERT(ofdtest::readEntry(aFirstZip, "Doc_0/Res/image_0.png", aFirstImage));
+    CPPUNIT_ASSERT(ofdtest::readEntry(aSecondZip, "Doc_0/Res/image_0.png", aSecondImage));
+    const std::string aExpected(reinterpret_cast<const char*>(aImageData.data()),
+                                aImageData.size());
+    CPPUNIT_ASSERT_EQUAL(aExpected, aFirstImage);
+    CPPUNIT_ASSERT_EQUAL(aFirstImage, aSecondImage);
+
+    std::string aFirstXml;
+    std::string aSecondXml;
+    CPPUNIT_ASSERT(ofdtest::readEntry(aFirstZip, "OFD.xml", aFirstXml));
+    CPPUNIT_ASSERT(ofdtest::readEntry(aSecondZip, "OFD.xml", aSecondXml));
+    const std::string aDocId = ofdtest::elementText(aFirstXml, "DocID");
+    CPPUNIT_ASSERT(ofdtest::isDocId(aDocId));
+    CPPUNIT_ASSERT_EQUAL(aDocId, ofdtest::elementText(aSecondXml, "DocID"));
+    CPPUNIT_ASSERT_EQUAL(aFirstXml, aSecondXml);
+    CPPUNIT_ASSERT_EQUAL(ofdtest::readPage(aFirstZip, 0), ofdtest::readPage(aSecondZip, 0));
+    const std::string aPage = ofdtest::readPage(aFirstZip, 0);
+    CPPUNIT_ASSERT(contains(aPage, "<ofd:ImageObject ID=\""));
+    CPPUNIT_ASSERT(contains(aPage, " ResourceID=\""));
+}
+
+void OfdPackageTest::testMultiPagePartsSurviveTheStore()
+{
+    // Page XML is hashed and written from one buffer instead of being copied, so
+    // the parts must not depend on a buffer of an earlier store: a package with
+    // many pages writes the same parts when it is stored again.
+    filter::ofd::Package aPackage;
+    aPackage.setTitle(u"OFD"_ustr);
+    const sal_Int32 nPages = 40;
+    for (sal_Int32 nPage = 0; nPage < nPages; ++nPage)
+        addTextPage(aPackage, u"page "_ustr + OUString::number(nPage));
+
+    const std::string aFirstZip = storeAndReadZip(aPackage);
+    const std::string aSecondZip = storeAndReadZip(aPackage);
+    for (sal_Int32 nPage = 0; nPage < nPages; ++nPage)
+    {
+        const std::string aFirstPage = ofdtest::readPage(aFirstZip, nPage);
+        const std::string aExpectedText = "page " + std::to_string(nPage);
+        CPPUNIT_ASSERT(contains(aFirstPage, aExpectedText));
+        CPPUNIT_ASSERT_EQUAL(aFirstPage, ofdtest::readPage(aSecondZip, nPage));
+    }
+
+    std::string aFirstXml;
+    std::string aSecondXml;
+    CPPUNIT_ASSERT(ofdtest::readEntry(aFirstZip, "OFD.xml", aFirstXml));
+    CPPUNIT_ASSERT(ofdtest::readEntry(aSecondZip, "OFD.xml", aSecondXml));
+    const std::string aDocId = ofdtest::elementText(aFirstXml, "DocID");
+    CPPUNIT_ASSERT(ofdtest::isDocId(aDocId));
+    CPPUNIT_ASSERT_EQUAL(aDocId, ofdtest::elementText(aSecondXml, "DocID"));
 }
 
 void OfdPackageTest::testOutlineStructure()

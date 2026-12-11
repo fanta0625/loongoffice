@@ -3140,7 +3140,38 @@ sal_Int32 SAL_CALL SdXImpressDocument::getRendererCount( const uno::Any& rSelect
     return nRet;
 }
 
-uno::Sequence< beans::PropertyValue > SAL_CALL SdXImpressDocument::getRenderer( sal_Int32 nRenderer, const uno::Any& ,
+namespace
+{
+/** The page of the document that carries a selection of shapes.
+
+    A selection is not a page of the document: the export draws the selected
+    shapes as one page of its own, at the coordinates of the page that carries
+    them, so the size of that page is the size of the export page.  The shapes of
+    one selection can come from different pages; the first shape that is still on
+    a page decides, and a caller that gets no page falls back to the print area
+    of the document. */
+SdrPage* SelectionPage( const uno::Reference< drawing::XShapes >& rShapes )
+{
+    if( !rShapes.is() )
+        return nullptr;
+    const sal_Int32 nCount = rShapes->getCount();
+    for( sal_Int32 i = 0; i < nCount; ++i )
+    {
+        uno::Reference< drawing::XShape > xShape( rShapes->getByIndex( i ), uno::UNO_QUERY );
+        if( !xShape.is() )
+            continue;
+        SdrObject* pObject = SdrObject::getSdrObjectFromXShape( xShape );
+        if( !pObject )
+            continue;
+        SdrPage* pPage = pObject->getSdrPageFromSdrObject();
+        if( pPage )
+            return pPage;
+    }
+    return nullptr;
+}
+}
+
+uno::Sequence< beans::PropertyValue > SAL_CALL SdXImpressDocument::getRenderer( sal_Int32 nRenderer, const uno::Any& rSelection,
                                                                                 const uno::Sequence< beans::PropertyValue >& rxOptions )
 {
     ::SolarMutexGuard aGuard;
@@ -3172,6 +3203,31 @@ uno::Sequence< beans::PropertyValue > SAL_CALL SdXImpressDocument::getRenderer( 
     if (mpDocShell)
     {
         awt::Size aPageSize;
+        // A selection of shapes is one page of the export and not a page of the
+        // document, so its renderer index is no page index: neither the hidden
+        // state nor the size of a page of the document follows from it.  The page
+        // that carries the selected shapes gives the size of the export page,
+        // because the shapes are drawn at their page coordinates; a selection
+        // without such a page keeps the print area of the document.  A selection
+        // is never hidden: the export asked for it.
+        uno::Reference< drawing::XShapes > xSelectionShapes;
+        rSelection >>= xSelectionShapes;
+        if (xSelectionShapes.is() && xSelectionShapes->getCount() > 0)
+        {
+            const SdrPage* pSelectionPage = SelectionPage(xSelectionShapes);
+            awt::Size aSelectionSize;
+            if (bPerPageSize && pSelectionPage)
+            {
+                const Size aSize = pSelectionPage->GetSize();
+                aSelectionSize = awt::Size(aSize.Width(), aSize.Height());
+            }
+            else
+            {
+                const ::tools::Rectangle aVisArea(mpDocShell->GetVisArea(embed::Aspects::MSOLE_DOCPRINT));
+                aSelectionSize = awt::Size(aVisArea.GetWidth(), aVisArea.GetHeight());
+            }
+            return { comphelper::makePropertyValue(u"PageSize"_ustr, aSelectionSize) };
+        }
         // A presentation paginates its notes pages on request, one per slide,
         // with the PDF export option of the same name.  The notes page that is
         // drawn decides the size; the PDF export keeps the size of the first
@@ -3651,9 +3707,22 @@ void SAL_CALL SdXImpressDocument::render( sal_Int32 nRenderer, const uno::Any& r
 
     vcl::PDFExtOutDevData* pPDFExtOutDevData = dynamic_cast<vcl::PDFExtOutDevData* >( pOut->GetExtOutDevData() );
 
-    if ( mpDoc->GetSdPage(static_cast<sal_Int16>(nPageNumber)-1, PageKind::Standard)->IsExcluded() &&
-        !bExportHiddenSlides &&
-        !(pPDFExtOutDevData && pPDFExtOutDevData->GetIsExportHiddenSlides()) )
+    // The selection decides what one renderer draws: the document paginates one
+    // page per renderer, while a selection of shapes is drawn as a single page of
+    // the export, for which the renderer index is not a page index of the
+    // document.  Such a page has no hidden state of its own either: the export
+    // asked for the selection.
+    uno::Reference< frame::XModel > xModel;
+    rSelection >>= xModel;
+    uno::Reference< drawing::XShapes > xSelectionShapes;
+    if( xModel != mpDocShell->GetModel() )
+        rSelection >>= xSelectionShapes;
+    const bool bShapeSelection = xSelectionShapes.is() && xSelectionShapes->getCount() > 0;
+
+    if ( !bShapeSelection
+        && mpDoc->GetSdPage(static_cast<sal_Int16>(nPageNumber)-1, PageKind::Standard)->IsExcluded()
+        && !bExportHiddenSlides
+        && !(pPDFExtOutDevData && pPDFExtOutDevData->GetIsExportHiddenSlides()) )
         return;
 
     if (pPDFExtOutDevData)
@@ -3663,7 +3732,23 @@ void SAL_CALL SdXImpressDocument::render( sal_Int32 nRenderer, const uno::Any& r
     }
 
     ::sd::ClientView aView( mpDocShell, pOut );
-    ::tools::Rectangle aVisArea( Point(), mpDoc->GetSdPage( static_cast<sal_uInt16>(nPageNumber) - 1, ePageKind )->GetSize() );
+    // The page one renderer draws: a page of the document, or the page that
+    // carries the selected shapes.  The shapes of a selection are drawn at their
+    // page coordinates, so the export page is the size of that page; a selection
+    // without such a page keeps the size of the first page, which is what the
+    // renderer geometry of a selection reported before.
+    Size aVisSize;
+    if( bShapeSelection )
+    {
+        const SdrPage* pSelectionPage = SelectionPage( xSelectionShapes );
+        if( pSelectionPage )
+            aVisSize = pSelectionPage->GetSize();
+        else
+            aVisSize = mpDoc->GetSdPage( 0, ePageKind )->GetSize();
+    }
+    else
+        aVisSize = mpDoc->GetSdPage( static_cast<sal_uInt16>(nPageNumber) - 1, ePageKind )->GetSize();
+    ::tools::Rectangle aVisArea( Point(), aVisSize );
     vcl::Region                       aRegion( aVisArea );
 
     ::sd::ViewShell* pOldViewSh = mpDocShell->GetViewShell();
@@ -3680,9 +3765,6 @@ void SAL_CALL SdXImpressDocument::render( sal_Int32 nRenderer, const uno::Any& r
 
     pOut->SetMapMode(MapMode(MapUnit::Map100thMM));
     pOut->IntersectClipRegion( aVisArea );
-
-    uno::Reference< frame::XModel > xModel;
-    rSelection >>= xModel;
 
     if( xModel == mpDocShell->GetModel() )
     {
@@ -3999,8 +4081,7 @@ void SAL_CALL SdXImpressDocument::render( sal_Int32 nRenderer, const uno::Any& r
     }
     else
     {
-        uno::Reference< drawing::XShapes > xShapes;
-        rSelection >>= xShapes;
+        uno::Reference< drawing::XShapes > xShapes = xSelectionShapes;
 
         if( xShapes.is() && xShapes->getCount() )
         {

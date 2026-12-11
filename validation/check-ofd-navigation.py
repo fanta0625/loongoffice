@@ -8,13 +8,16 @@
 ``impress-navigation``
     The slide list of the presentation is the outline of the package: one entry
     per exported slide, jumping to the ID of its page.  The hidden slide is not
-    exported and must not shift the page a later entry jumps to.  The two shape
-    hyperlinks of slide 1 are annotations of type Link in their own parts: an
-    external URI and an internal Goto to the page of the ``Details`` slide.  The
-    area of the rotated shape is its axis aligned bounding box, not the
-    untransformed rectangle.  The text box of slide 2 carries two URL fields,
-    which the drawinglayer records while the text is painted: an external
-    address and a jump to the ``Summary`` slide.
+    exported and must not shift the page a later entry jumps to.  The link
+    annotations of slide 1 are annotations of type Link in their own parts: an
+    external URI, an internal Goto to the page of the ``Details`` slide, the two
+    links of the group (the hyperlink of the group itself, which makes its whole
+    area clickable, and the hyperlink of its linked child) and the larger of the
+    two areas that share the ``NESTED-URL`` address.  The area of the rotated
+    shape is its axis aligned bounding box, not the untransformed rectangle.  The
+    text box of slide 2 carries two URL fields, which the drawinglayer records
+    while the text is painted: an external address and a jump to the ``Summary``
+    slide.
 ``writer-navigation``
     The heading tree of the document is the outline of the package (three levels
     and a second top level entry on the second page; the table of contents is
@@ -26,6 +29,13 @@
 ``writer-plain``, ``calc-plain``
     Documents without a heading, a bookmark or a link: the package must not
     carry the optional navigation parts at all.
+``writer-pagerange``
+    The page range sample exported with ``PageRange=2``: the package has the
+    second page of the document alone, its heading points at that page, its link
+    is an annotation of it and the text of the first page is not part of the
+    package.  The recorded page numbers of a text document are the positions in
+    the page set of the output, so a mapping that uses them as renderer indices
+    writes the navigation on another page or drops it.
 
 The exit status is 1 when an expectation does not hold.
 """
@@ -133,27 +143,59 @@ def check_impress(archive, document):
            'Document.xml does not point at the annotation index')
 
     annots = annotations_of(archive, document, 0, ids)
-    expect(len(annots) == 2, f'page 1 carries {len(annots)} link annotations, expected 2')
-    if len(annots) != 2:
+    # The external link, the rotated link, the group link, the child link of the
+    # group and the larger of the two areas of NESTED-URL.
+    expect(len(annots) == 5, f'page 1 carries {len(annots)} link annotations, expected 5')
+    if len(annots) != 5:
         return
-    boundaries = [boundary for boundary, _ in annots]
-    actions = [action for _, action in annots]
-    expect('20 40 100 30' in boundaries,
-           f'the area of the external link is {boundaries}, expected 20 40 100 30')
-    expect('<ofd:URI URI="https://example.org/ofd?a=1&amp;b=2"/>' in actions,
-           f'the external link is {actions}, expected the escaped URL')
-    expect(f'<ofd:Goto><ofd:Dest PageID="{ids[1]}"/></ofd:Goto>' in actions,
-           f'the internal link is {actions}, expected a jump to page 2')
-    # The rotated frame (8 cm x 2 cm, 15 degrees about its centre) is wider and
-    # higher than its untransformed rectangle: the written area is the axis
-    # aligned bounding box.
-    rotated = [boundary for boundary in boundaries if boundary != '20 40 100 30']
-    expect(len(rotated) == 1, 'the area of the rotated link is not unique')
-    if rotated:
-        x, y, width, height = (float(value) for value in rotated[0].split())
+
+    def areas_of(fragment):
+        """Areas of the annotations whose action contains a fragment."""
+        return [boundary for boundary, action in annots if fragment in action]
+
+    def box(boundary):
+        return tuple(float(value) for value in boundary.split())
+
+    external = areas_of('<ofd:URI URI="https://example.org/ofd?a=1&amp;b=2"/>')
+    expect(external == ['20 40 100 30'],
+           f'the area of the external link is {external}, expected 20 40 100 30')
+    rotated = areas_of(f'<ofd:Goto><ofd:Dest PageID="{ids[1]}"/></ofd:Goto>')
+    expect(len(rotated) == 1, f'the internal link is {rotated}, expected a jump to page 2')
+    if len(rotated) == 1:
+        # The rotated frame (8 cm x 2 cm, 15 degrees) is wider and higher than its
+        # untransformed rectangle: the written area is the axis aligned bounding
+        # box.
+        _, _, width, height = box(rotated[0])
         expect(abs(width - (80 * 0.9659258262890683 + 20 * 0.2588190451025207)) < 0.05
                and abs(height - (80 * 0.2588190451025207 + 20 * 0.9659258262890683)) < 0.05,
                f'the area of the rotated link is {rotated[0]}, expected its bounding box')
+
+    # The group carries a hyperlink of its own, so its whole area is clickable,
+    # and its linked child is a link of its own with another address.
+    group = areas_of('<ofd:URI URI="https://example.org/group?a=1&amp;b=2"/>')
+    expect(len(group) == 1, f'the group link is {group}, expected one area')
+    child = areas_of('<ofd:URI URI="https://example.org/group/child"/>')
+    expect(len(child) == 1, f'the child link is {child}, expected one area')
+    if len(group) == 1 and len(child) == 1:
+        group_box, child_box = box(group[0]), box(child[0])
+        expect(group_box[2] >= 85 and group_box[3] >= 35,
+               f'the area of the group link is {group[0]}, expected the area of the group')
+        expect(child_box[2] <= 50 and child_box[3] <= 50,
+               f'the area of the child link is {child[0]}, expected the area of the child')
+        expect(group_box[0] <= child_box[0] + 0.1 and group_box[1] <= child_box[1] + 0.1
+               and child_box[0] + child_box[2] <= group_box[0] + group_box[2] + 0.1
+               and child_box[1] + child_box[3] <= group_box[1] + group_box[3] + 0.1,
+               f'the child link {child[0]} is not inside the group link {group[0]}')
+
+    # A small link shape sits inside a larger linked text frame with the same
+    # address: both areas describe the same part of the page, so only the larger
+    # one is written, and the part around the shape stays clickable.
+    nested = areas_of('<ofd:URI URI="https://example.org/nested?a=1&amp;b=2"/>')
+    expect(len(nested) == 1, f'the nested links are {nested}, expected one area')
+    if len(nested) == 1:
+        _, _, width, height = box(nested[0])
+        expect(width >= 100 and height >= 35,
+               f'the area of the nested link is {nested[0]}, expected the larger text link')
 
 
 def check_impress_text_links(archive, document):
@@ -234,6 +276,36 @@ def check_without_navigation(archive, document, case):
            f'the package of {case} carries annotation parts')
 
 
+def check_writer_page_range(archive, document):
+    """The page range sample: one page with its heading and its link."""
+    ids = page_ids(document)
+    expect(len(ids) == 1, f'the package has {len(ids)} pages, expected 1 (PageRange=2)')
+    if not ids:
+        return
+    # The range selects the second page of the document, so the first one and its
+    # text must not be part of the package at all.
+    contents = [read(archive, f'Doc_0/Pages/Page_{index}/Content.xml', required=False)
+                for index in range(len(ids))]
+    expect(all('FIRST-PAGE' not in content for content in contents),
+           'the page outside the page range is part of the package')
+    expect(any('SECOND-PAGE' in content for content in contents),
+           'the page of the page range is not part of the package')
+
+    entries = outline_entries(document)
+    expect(entries is not None, 'the package has no <ofd:Outlines>')
+    if entries is not None:
+        expected = [('Second Page', 0, ids[0])]
+        expect(entries == expected,
+               f'the outline is {entries}, expected {expected} (the heading of page 2 '
+               f'on the only page of the package)')
+
+    annots = annotations_of(archive, document, 0, ids)
+    expect(len(annots) == 1, f'page 1 carries {len(annots)} link annotations, expected 1')
+    actions = [action for _, action in annots]
+    expect('<ofd:URI URI="https://example.org/range?a=1&amp;b=2"/>' in actions,
+           f'the external link is {actions}, expected its escaped address')
+
+
 def main():
     if len(sys.argv) != 3:
         print(__doc__)
@@ -250,6 +322,8 @@ def main():
             check_impress_text_links(archive, document)
         elif case == 'writer-navigation':
             check_writer(archive, document)
+        elif case == 'writer-pagerange':
+            check_writer_page_range(archive, document)
         elif case in ('writer-plain', 'calc-plain'):
             check_without_navigation(archive, document, case)
         else:

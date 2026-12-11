@@ -14,15 +14,41 @@
 # count, page order, per page PhysicalBox, page style, footer page number,
 # table rows, repeated title rows/columns, merged cell, image, Chinese text and
 # totals (validation/check-calc-ofd.py).  The command line package is also
-# rendered and compared page by page.
-set -eu
+# rendered and compared page by page.  A comparison without its OFD or without
+# its reference PDF fails the run: an export can return 0 without writing its
+# target, and skipping the comparison would hide that.  Every step and every log
+# ends up in the report of the work directory (<work-dir>/report.txt).
+#
+# Environment:
+#   TREE=<build tree>          default: this repository (the source tree with
+#                              validation/)
+#   PROGRAM=<instdir>/program  soffice of the build to test, default
+#                              $TREE/instdir/program; an explicitly given
+#                              directory is used as it is
+#   READY_ATTEMPTS=<n>         seconds to wait for the UNO socket, default 90
+#   SETTLE_SECONDS=<n>         wait after the socket before the first script,
+#                              default 10
+set -eu -o pipefail
 WORK=${1:?usage: run-calc-ofd-acceptance.sh <work-dir>}
-TREE=${TREE:-$HOME/projects/loongoffice-pdf-fast-linux}
-PROGRAM="$TREE/instdir/program"
 HERE=$(cd "$(dirname "$0")" && pwd)
+TREE=${TREE:-$(cd "$HERE/.." && pwd)}
+PROGRAM=${PROGRAM:-$TREE/instdir/program}
+# shellcheck source=validation/ofd-acceptance.sh
+. "$HERE/ofd-acceptance.sh"
 PORT=${PORT:-$((2600 + RANDOM % 300))}
 PROFILE="file:///tmp/loong-calc-ofd-$PORT"
 SAMPLE="$WORK/sample.ods"
+mkdir -p "$WORK"
+REPORT="$WORK/report.txt"
+: > "$REPORT"
+
+# The build under test.  Everything below starts this program, so it has to be
+# there: a run that silently used another build would accept the wrong one.
+for binary in soffice soffice.bin; do
+    [ -x "$PROGRAM/$binary" ] || accept_fail \
+        "the program under test has no $binary: $PROGRAM/$binary (set PROGRAM or TREE)"
+done
+accept_note "program: $PROGRAM"
 
 mkdir -p "$WORK/cli" "$WORK/cli-again"
 rm -rf "/tmp/loong-calc-ofd-$PORT"
@@ -53,7 +79,7 @@ done
 OFFICE=$!
 
 ready=0
-for _ in $(seq 1 90); do
+for _ in $(seq 1 "${READY_ATTEMPTS:-90}"); do
     if python3 - "$PORT" <<'PY' 2>/dev/null
 import sys
 import uno
@@ -78,161 +104,115 @@ fi
 sleep "${SETTLE_SECONDS:-10}"
 
 STATUS=0
-python3 "$HERE/make-calc-sample.py" "$PORT" "$SAMPLE" || STATUS=1
-if [ "$STATUS" -eq 0 ]; then
-    python3 "$HERE/calc-ofd-acceptance.py" "$PORT" "$WORK" "$SAMPLE" || STATUS=1
-fi
-kill "$OFFICE" 2>/dev/null || true
+accept_check "the sample document" python3 "$HERE/make-calc-sample.py" "$PORT" "$SAMPLE"
+accept_check "the UNO entry points" python3 "$HERE/calc-ofd-acceptance.py" "$PORT" \
+    "$WORK" "$SAMPLE"kill "$OFFICE" 2>/dev/null || true
 wait "$OFFICE" 2>/dev/null || true
 OFFICE=
 
 # --- command line entry point, run twice ----------------------------------
-"$PROGRAM/soffice" -env:UserInstallation="$PROFILE" --headless --norestore \
-    --convert-to pdf:calc_pdf_Export --outdir "$WORK/cli" "$SAMPLE" \
-    >>"$WORK/cli.log" 2>&1 || STATUS=1
-"$PROGRAM/soffice" -env:UserInstallation="$PROFILE" --headless --norestore \
-    --convert-to ofd:calc_ofd_export --outdir "$WORK/cli" "$SAMPLE" \
-    >>"$WORK/cli.log" 2>&1 || STATUS=1
-"$PROGRAM/soffice" -env:UserInstallation="$PROFILE" --headless --norestore \
-    --convert-to ofd:calc_ofd_export --outdir "$WORK/cli-again" "$SAMPLE" \
-    >>"$WORK/cli.log" 2>&1 || STATUS=1
-
 CLI_OFD="$WORK/cli/sample.ofd"
 CLI_PDF="$WORK/cli/sample.pdf"
 CLI_AGAIN="$WORK/cli-again/sample.ofd"
-if [ ! -f "$CLI_OFD" ]; then
-    echo "FAILED: --convert-to ofd:calc_ofd_export produced no package"
-    tail -20 "$WORK/cli.log"
-    STATUS=1
-fi
-if [ ! -f "$CLI_PDF" ]; then
-    echo "FAILED: --convert-to pdf:calc_pdf_Export produced no reference"
-    tail -20 "$WORK/cli.log"
-    STATUS=1
-fi
-if [ -f "$CLI_OFD" ] && [ -f "$CLI_AGAIN" ]; then
-    echo
-    echo "=== command line rerun ==="
-    if cmp -s "$CLI_OFD" "$CLI_AGAIN"; then
-        echo "the second --convert-to ofd:calc_ofd_export produced identical bytes"
-    else
-        echo "the second --convert-to ofd:calc_ofd_export differs in bytes, comparing pages"
-        python3 "$HERE/check-calc-ofd.py" "$CLI_AGAIN" "$CLI_PDF" "$WORK/check-again" \
-            || STATUS=1
-    fi
+# The files of this run; a package of an earlier run in the same work directory
+# must not satisfy the comparisons below.
+accept_expect "$CLI_OFD" "$CLI_PDF" "$CLI_AGAIN"
+
+accept_soffice "--convert-to pdf:calc_pdf_Export" \
+    "$PROGRAM/soffice" -env:UserInstallation="$PROFILE" --headless --norestore \
+    --convert-to pdf:calc_pdf_Export --outdir "$WORK/cli" "$SAMPLE"
+accept_soffice "--convert-to ofd:calc_ofd_export" \
+    "$PROGRAM/soffice" -env:UserInstallation="$PROFILE" --headless --norestore \
+    --convert-to ofd:calc_ofd_export --outdir "$WORK/cli" "$SAMPLE"
+accept_soffice "the second --convert-to ofd:calc_ofd_export" \
+    "$PROGRAM/soffice" -env:UserInstallation="$PROFILE" --headless --norestore \
+    --convert-to ofd:calc_ofd_export --outdir "$WORK/cli-again" "$SAMPLE"
+
+# An export may return 0 without writing its target, so both sides of every
+# comparison are required explicitly (accept_require fails the run otherwise).
+accept_require "--convert-to ofd:calc_ofd_export" "$CLI_OFD"
+accept_require "--convert-to pdf:calc_pdf_Export" "$CLI_PDF"
+accept_require "the second --convert-to" "$CLI_AGAIN"
+accept_note ""
+accept_note "=== command line rerun ==="
+if cmp -s "$CLI_OFD" "$CLI_AGAIN"; then
+    accept_note "the second --convert-to ofd:calc_ofd_export produced identical bytes"
+else
+    accept_note "the second --convert-to ofd:calc_ofd_export differs in bytes, comparing pages"
+    accept_check "the second export" python3 "$HERE/check-calc-ofd.py" "$CLI_AGAIN" \
+        "$CLI_PDF" "$WORK/check-again"
 fi
 
 # --- comparisons ----------------------------------------------------------
-if [ -f "$CLI_OFD" ] && [ -f "$CLI_PDF" ]; then
-    echo
-    echo "=== command line OFD against the native PDF ==="
-    python3 "$HERE/check-calc-ofd.py" "$CLI_OFD" "$CLI_PDF" "$WORK/check-cli" \
-        --render || STATUS=1
-fi
+# Every comparison requires both of its files: a missing reference PDF fails the
+# acceptance instead of skipping the page by page comparison.
+run_check() { # name label ofd pdf [checker options...]
+    local name=$1
+    local label=$2
+    local ofd=$3
+    local pdf=$4
+    shift 4
+    accept_require "$label" "$ofd" "$pdf"
+    accept_note ""
+    accept_note "=== $label ==="
+    accept_check "$label" python3 "$HERE/check-calc-ofd.py" "$ofd" "$pdf" \
+        "$WORK/check-$name" "$@"
+}
 
-if [ -f "$WORK/calc-store.ofd" ] && [ -f "$WORK/calc-reference.pdf" ]; then
-    echo
-    echo "=== storeToURL OFD against the native PDF ==="
-    python3 "$HERE/check-calc-ofd.py" "$WORK/calc-store.ofd" \
-        "$WORK/calc-reference.pdf" "$WORK/check-store" || STATUS=1
-fi
-
-if [ -f "$WORK/calc-store-filterdata.ofd" ] && [ -f "$WORK/calc-reference.pdf" ]; then
-    echo
-    echo "=== storeToURL OFD with FilterData against the native PDF ==="
-    python3 "$HERE/check-calc-ofd.py" "$WORK/calc-store-filterdata.ofd" \
-        "$WORK/calc-reference.pdf" "$WORK/check-filterdata" || STATUS=1
-fi
-
-if [ -f "$WORK/calc-hidden.ofd" ] && [ -f "$WORK/calc-reference.pdf" ]; then
-    echo
-    echo "=== storeToURL OFD of the hidden sheet selection ==="
-    python3 "$HERE/check-calc-ofd.py" "$WORK/calc-hidden.ofd" \
-        "$WORK/calc-reference.pdf" "$WORK/check-hidden" --selection-hidden \
-        || STATUS=1
-fi
-
-if [ -f "$WORK/calc-hiddenarea.ofd" ] && [ -f "$WORK/calc-hiddenarea.pdf" ]; then
-    echo
-    echo "=== hidden sheet with a print area against the native PDF ==="
-    python3 "$HERE/check-calc-ofd.py" "$WORK/calc-hiddenarea.ofd" \
-        "$WORK/calc-hiddenarea.pdf" "$WORK/check-hiddenarea" --expect-hidden \
-        || STATUS=1
-fi
+run_check cli "command line OFD against the native PDF" "$CLI_OFD" "$CLI_PDF" \
+    --render
+run_check store "storeToURL OFD against the native PDF" "$WORK/calc-store.ofd" \
+    "$WORK/calc-reference.pdf"
+run_check filterdata "storeToURL OFD with FilterData against the native PDF" \
+    "$WORK/calc-store-filterdata.ofd" "$WORK/calc-reference.pdf"
+run_check hidden "storeToURL OFD of the hidden sheet selection" "$WORK/calc-hidden.ofd" \
+    "$WORK/calc-reference.pdf" --selection-hidden
+run_check hiddenarea "hidden sheet with a print area against the native PDF" \
+    "$WORK/calc-hiddenarea.ofd" "$WORK/calc-hiddenarea.pdf" --expect-hidden
 
 # --- print options of the Calc print dialog -------------------------------
 # PageRange and SinglePageSheets are read by the PDF export as well, so both
 # sides got the same FilterData and have to agree page by page.
-if [ -f "$WORK/calc-pagerange.ofd" ] && [ -f "$WORK/calc-pagerange.pdf" ]; then
-    echo
-    echo "=== page range 2-3 against the native PDF with the same FilterData ==="
-    python3 "$HERE/check-calc-ofd.py" "$WORK/calc-pagerange.ofd" \
-        "$WORK/calc-pagerange.pdf" "$WORK/check-pagerange" \
-        --subset --expect-pages 2 --render || STATUS=1
-fi
+run_check pagerange "page range 2-3 against the native PDF with the same FilterData" \
+    "$WORK/calc-pagerange.ofd" "$WORK/calc-pagerange.pdf" \
+    --subset --expect-pages 2 --render
 
-if [ -f "$WORK/calc-singlepage.ofd" ] && [ -f "$WORK/calc-singlepage.pdf" ]; then
-    echo
-    echo "=== one page per sheet against the native PDF with the same FilterData ==="
-    # "One page per sheet" prints every sheet of the workbook, a hidden sheet
-    # included (Calc returns the sheet count as the page count), on both sides.
-    python3 "$HERE/check-calc-ofd.py" "$WORK/calc-singlepage.ofd" \
-        "$WORK/calc-singlepage.pdf" "$WORK/check-singlepage" \
-        --subset --expect-pages 6 --expect-hidden || STATUS=1
-fi
+# "One page per sheet" prints every sheet of the workbook, a hidden sheet
+# included (Calc returns the sheet count as the page count), on both sides.
+run_check singlepage "one page per sheet against the native PDF with the same FilterData" \
+    "$WORK/calc-singlepage.ofd" "$WORK/calc-singlepage.pdf" \
+    --subset --expect-pages 6 --expect-hidden
 
 # EvenOdd and PrintContent are print dialog options the PDF export ignores; the
 # pages of the OFD export are compared with the matching pages of the default
 # PDF export.
-if [ -f "$WORK/calc-evenodd.ofd" ] && [ -f "$WORK/calc-reference.pdf" ]; then
-    echo
-    echo "=== odd pages against pages 1,3,5,7,9,11 of the native PDF ==="
-    python3 "$HERE/check-calc-ofd.py" "$WORK/calc-evenodd.ofd" \
-        "$WORK/calc-reference.pdf" "$WORK/check-evenodd" \
-        --pages 1,3,5,7,9,11 --expect-pages 6 || STATUS=1
-fi
+run_check evenodd "odd pages against pages 1,3,5,7,9,11 of the native PDF" \
+    "$WORK/calc-evenodd.ofd" "$WORK/calc-reference.pdf" \
+    --pages 1,3,5,7,9,11 --expect-pages 6
 
-if [ -f "$WORK/calc-printcells.ofd" ] && [ -f "$WORK/calc-printcells.pdf" ]; then
-    echo
-    echo "=== selected cells (PrintContent=2) against the PDF of the selection ==="
-    python3 "$HERE/check-calc-ofd.py" "$WORK/calc-printcells.ofd" \
-        "$WORK/calc-printcells.pdf" "$WORK/check-printcells" \
-        --subset --expect-pages 1 || STATUS=1
-fi
+run_check printcells "selected cells (PrintContent=2) against the PDF of the selection" \
+    "$WORK/calc-printcells.ofd" "$WORK/calc-printcells.pdf" \
+    --subset --expect-pages 1
 
-if [ -f "$WORK/calc-printsheets.ofd" ] && [ -f "$WORK/calc-reference.pdf" ]; then
-    echo
-    echo "=== selected sheets (PrintContent=1, View=controller) against PDF pages 5-8 ==="
-    # The exported sheets are numbered from 1 again, so the footer page number
-    # of a selected-sheets export differs from the one of the whole document.
-    python3 "$HERE/check-calc-ofd.py" "$WORK/calc-printsheets.ofd" \
-        "$WORK/calc-reference.pdf" "$WORK/check-printsheets" \
-        --pages 5-8 --expect-pages 4 --ignore-tokens footer || STATUS=1
-fi
+# The exported sheets are numbered from 1 again, so the footer page number of a
+# selected-sheets export differs from the one of the whole document.
+run_check printsheets "selected sheets (PrintContent=1, View=controller) against PDF pages 5-8" \
+    "$WORK/calc-printsheets.ofd" "$WORK/calc-reference.pdf" \
+    --pages 5-8 --expect-pages 4 --ignore-tokens footer
 
-if [ -f "$WORK/calc-printarea.ofd" ] && [ -f "$WORK/calc-printarea.pdf" ]; then
-    echo
-    echo "=== print area on a visible sheet against the native PDF ==="
-    python3 "$HERE/check-calc-ofd.py" "$WORK/calc-printarea.ofd" \
-        "$WORK/calc-printarea.pdf" "$WORK/check-printarea" \
-        --subset --expect-pages 9 || STATUS=1
-fi
+run_check printarea "print area on a visible sheet against the native PDF" \
+    "$WORK/calc-printarea.ofd" "$WORK/calc-printarea.pdf" \
+    --subset --expect-pages 9
 
 # --- independent reader ---------------------------------------------------
-if [ -f "$CLI_OFD" ]; then
-    echo
-    echo "=== independent reader (ofdrw) ==="
-    "$HERE/ofdcheck/run.sh" inspect "$CLI_OFD" || STATUS=1
-    "$HERE/ofdcheck/run.sh" text "$CLI_OFD" 11 || STATUS=1
-    "$HERE/ofdcheck/run.sh" render "$CLI_OFD" 0 96 "$WORK/ofd-page-1.png" \
-        || STATUS=1
-    ls -la "$WORK/ofd-page-1.png" || STATUS=1
-fi
+accept_require "the independent reader (ofdrw)" "$CLI_OFD"
+accept_note ""
+accept_note "=== independent reader (ofdrw) ==="
+accept_run "ofdrw inspect" "$HERE/ofdcheck/run.sh" inspect "$CLI_OFD"
+accept_run "ofdrw text" "$HERE/ofdcheck/run.sh" text "$CLI_OFD" 11
+accept_run "ofdrw render" "$HERE/ofdcheck/run.sh" render "$CLI_OFD" 0 96 \
+    "$WORK/ofd-page-1.png"
 
-echo
-if [ "$STATUS" -eq 0 ]; then
-    echo "Calc OFD export acceptance passed"
-else
-    echo "Calc OFD export acceptance FAILED"
-fi
-exit $STATUS
+accept_note ""
+accept_note "Calc OFD export acceptance passed"
+exit 0

@@ -420,13 +420,28 @@ CollectedNavigation PDFExtOutDevData::GetCollectedNavigation() const
         {
             auto const it = aLinkById.find(pSetURL->mnLinkId);
             if (it != aLinkById.end())
-                aNavigation.links[it->second].url = pSetURL->maLinkURL;
+            {
+                CollectedLink& rLink = aNavigation.links[it->second];
+                rLink.url = pSetURL->maLinkURL;
+                // A URL replaces a destination of the same link:
+                // PDFWriterImpl::setLinkURL() clears the destination for the same
+                // reason, so playback writes the address.
+                rLink.destId = -1;
+            }
         }
         else if (auto const* pSetDest = std::get_if<vcl::SetLinkDest>(&rAction))
         {
             auto const it = aLinkById.find(pSetDest->mnLinkId);
             if (it != aLinkById.end())
-                aNavigation.links[it->second].destId = pSetDest->mnDestId;
+            {
+                CollectedLink& rLink = aNavigation.links[it->second];
+                rLink.destId = pSetDest->mnDestId;
+                // A destination replaces an address of the same link:
+                // PDFWriterImpl::emitLinkAnnotations() writes the destination
+                // whenever one is set and ignores the address then, so playback
+                // jumps into the document.
+                rLink.url.clear();
+            }
         }
         if (lcl_takesRecordedId(rAction))
             ++nId;

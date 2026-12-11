@@ -14,6 +14,10 @@
 #include <basegfx/polygon/b2dpolypolygon.hxx>
 #include <basegfx/polygon/b2dpolypolygontools.hxx>
 #include <basegfx/range/b2drange.hxx>
+#include <com/sun/star/drawing/LineCap.hpp>
+#include <com/sun/star/i18n/CharacterIteratorMode.hpp>
+#include <com/sun/star/i18n/XBreakIterator.hpp>
+#include <com/sun/star/lang/Locale.hpp>
 #include <o3tl/unit_conversion.hxx>
 #include <rtl/math.hxx>
 #include <sal/log.hxx>
@@ -35,6 +39,7 @@
 #include <vcl/virdev.hxx>
 #include <vcl/graph.hxx>
 #include <vcl/metric.hxx>
+#include <vcl/unohelp.hxx>
 #include <vcl/wall.hxx>
 
 #include <algorithm>
@@ -81,6 +86,21 @@ double toMMLength(double nValue, const MapMode& rMapMode, bool bVertical)
     return toMM(basegfx::fround<tools::Long>(nValue), rMapMode, bVertical);
 }
 
+/** Millimetres per logical unit of a map mode in one direction.
+
+    toMMLength() rounds the value to a whole logical unit before converting,
+    which is right for widths (VCL records integral ones) but not for dash
+    lengths: a line recorded in 1/100 mm units can have dash and gap lengths
+    below one unit (0.4 and 0.45), which used to collapse to zero and turned
+    the dashed line into a solid one.  The transform between two map modes is
+    exact, so take its scale and convert the fractional length directly. */
+double mmPerUnit(const MapMode& rMapMode, bool bVertical)
+{
+    const basegfx::B2DHomMatrix aTransform
+        = OutputDevice::LogicToLogic(rMapMode, MapMode(MapUnit::Map100thMM));
+    return (bVertical ? aTransform.get(1, 1) : aTransform.get(0, 0)) * constMMPerLogical;
+}
+
 /** OFD dash pattern of a VCL line.  The lengths stored in LineInfo are
     logical coordinates along the path; convert them with the map mode of the
     action so the pattern keeps the proportions VCL recorded. */
@@ -92,10 +112,11 @@ std::vector<double> lineDashPattern(const LineInfo& rLineInfo, const MapMode& rM
     const std::vector<double> aSource = rLineInfo.GetDotDashArray();
     std::vector<double> aDashes;
     aDashes.reserve(aSource.size());
+    const double nMMPerUnit = mmPerUnit(rMapMode, false);
     double nTotal = 0.0;
     for (const double nValue : aSource)
     {
-        const double nMM = std::max(0.0, toMMLength(nValue, rMapMode, false));
+        const double nMM = std::max(0.0, nValue * nMMPerUnit);
         aDashes.push_back(nMM);
         nTotal += nMM;
     }
@@ -105,6 +126,169 @@ std::vector<double> lineDashPattern(const LineInfo& rLineInfo, const MapMode& rM
     if (!(nTotal > 0.0))
         return {};
     return aDashes;
+}
+
+/** OFD line cap of a VCL line.
+
+    VCL keeps the end style of a line in its LineInfo and paints fat lines
+    (the dashed ones among them) with that cap, so a dotted border with round
+    ends must not become a butt capped dash pattern.  The line join is left at
+    its default: LineInfo defaults to B2DLineJoin::Round, and mapping it would
+    change every plain line of every document. */
+LineCap lineCapOf(const LineInfo& rLineInfo)
+{
+    switch (rLineInfo.GetLineCap())
+    {
+        case css::drawing::LineCap_ROUND:
+            return LineCap::Round;
+        case css::drawing::LineCap_SQUARE:
+            return LineCap::Square;
+        case css::drawing::LineCap_BUTT:
+        default:
+            break;
+    }
+    return LineCap::Butt;
+}
+
+/** Device pixels per logical unit of a map mode on a device with rDPI.
+
+    VCL converts a logical length to device pixels with the resolution of the
+    device it draws on (ImplCalcMapResolution(): Map100thMM to inches, then the
+    device DPI), so the same number of logical units is a different number of
+    pixels at the recording resolution and at the 300 dpi replay buffer.  A
+    MapPixel map mode is the exception: its pixels per unit is just the scale,
+    because the unit itself is one device pixel. */
+bool pixelsPerUnit(const MapMode& rMapMode, tools::Long nDPI, bool bVertical,
+                   double& rPixelsPerUnit)
+{
+    if (nDPI <= 0)
+        return false;
+    const Fraction& rScale = bVertical ? rMapMode.GetScaleY() : rMapMode.GetScaleX();
+    if (rScale.GetNumerator() == 0 || rScale.GetDenominator() == 0)
+        return false;
+    const double nScale
+        = double(rScale.GetNumerator()) / double(rScale.GetDenominator());
+    if (rMapMode.GetMapUnit() == MapUnit::MapPixel)
+    {
+        rPixelsPerUnit = nScale;
+        return rPixelsPerUnit != 0.0;
+    }
+    const o3tl::Length eLength = MapToO3tlLength(rMapMode.GetMapUnit());
+    if (eLength == o3tl::Length::invalid)
+        return false;
+    const auto [nMul, nDiv] = o3tl::getConversionMulDiv(eLength, o3tl::Length::in);
+    if (nMul == 0 || nDiv == 0)
+        return false;
+    rPixelsPerUnit = double(nDPI) * double(nMul) / double(nDiv) * nScale;
+    return rPixelsPerUnit != 0.0;
+}
+
+/** Rounds the way VCL's ImplLogicToPixel()/ImplPixelToLogic() do: half away
+    from zero. */
+tools::Long roundedLength(double nValue)
+{
+    return tools::Long(std::llround(nValue));
+}
+
+/** Destination size of an original-size MASK action, in the logical units of
+    its recording map mode.
+
+    MetaMaskAction stores the bitmap and its point but no size: VCL derives the
+    size with OutputDevice::DrawMask(Point, Bitmap, Color), which converts the
+    bitmap pixel size through the map mode of the device it is executed on
+    (PixelToLogic()).  Replaying that action on the 300 dpi fallback buffer
+    therefore uses the buffer resolution instead of the recording resolution
+    and paints the mask several times too large.  The recorded DPI gives the
+    size the recording device used; false means the resolution is unknown and
+    the action has to keep its historical one-pixel-per-unit interpretation. */
+bool maskLogicalSize(const Size& rPixelSize, const MapMode& rMapMode, tools::Long nDPIX,
+                     tools::Long nDPIY, Size& rLogicalSize)
+{
+    double nPixelsX = 0.0;
+    double nPixelsY = 0.0;
+    if (!pixelsPerUnit(rMapMode, nDPIX, false, nPixelsX)
+        || !pixelsPerUnit(rMapMode, nDPIY, true, nPixelsY))
+        return false;
+    rLogicalSize = Size(roundedLength(double(rPixelSize.Width()) / nPixelsX),
+                        roundedLength(double(rPixelSize.Height()) / nPixelsY));
+    return rLogicalSize.Width() > 0 && rLogicalSize.Height() > 0;
+}
+
+/** Source crop and visible destination fractions of a BMPSCALEPART action.
+
+    OutputDevice::AdjustTwoRect() does not scale the destination box linearly
+    when the source rectangle reaches beyond the bitmap.  It works in device
+    pixels, keeps the source pixels that the bitmap covers, and recomputes the
+    destination box with the factor (dest - 1) / (src - 1) because the pixel
+    ranges are inclusive.  Mirroring first maps the source to the mirrored
+    coordinate system, so the same formula gives the visible part of a flipped
+    image.  The fractions are relative to the destination box the action
+    records (left to right for a mirrored box too). */
+struct ScalePartCrop
+{
+    /// Pixels of the original (unmirrored) bitmap that stay visible.
+    tools::Rectangle source;
+    double startX = 0.0;
+    double endX = 1.0;
+    double startY = 0.0;
+    double endY = 1.0;
+};
+
+bool adjustScalePartCrop(const Size& rBitmapSize, const Point& rSrcPoint, const Size& rSrcSize,
+                         double nDestWidthPixels, double nDestHeightPixels, bool bFlipX,
+                         bool bFlipY, ScalePartCrop& rCrop)
+{
+    if (nDestWidthPixels <= 0.0 || nDestHeightPixels <= 0.0)
+        return false;
+
+    tools::Long nSrcX = rSrcPoint.X();
+    tools::Long nSrcY = rSrcPoint.Y();
+    const tools::Long nSrcWidth = rSrcSize.Width();
+    const tools::Long nSrcHeight = rSrcSize.Height();
+    if (bFlipX)
+        nSrcX = rBitmapSize.Width() - nSrcX - nSrcWidth;
+    if (bFlipY)
+        nSrcY = rBitmapSize.Height() - nSrcY - nSrcHeight;
+
+    tools::Rectangle aCrop(Point(nSrcX, nSrcY), Size(nSrcWidth, nSrcHeight));
+    aCrop.Intersection(tools::Rectangle(Point(0, 0), rBitmapSize));
+    if (aCrop.IsEmpty())
+        return false;
+
+    // AdjustTwoRect recomputes both axes when any side is outside the bitmap.
+    const double fFactorX
+        = nSrcWidth > 1 ? (nDestWidthPixels - 1.0) / (nSrcWidth - 1.0) : 0.0;
+    const double fFactorY
+        = nSrcHeight > 1 ? (nDestHeightPixels - 1.0) / (nSrcHeight - 1.0) : 0.0;
+    const double nDstX1 = std::round(fFactorX * (aCrop.Left() - nSrcX));
+    const double nDstX2 = std::round(fFactorX * (aCrop.Right() - nSrcX));
+    const double nDstY1 = std::round(fFactorY * (aCrop.Top() - nSrcY));
+    const double nDstY2 = std::round(fFactorY * (aCrop.Bottom() - nSrcY));
+
+    rCrop.startX = std::clamp(nDstX1 / nDestWidthPixels, 0.0, 1.0);
+    rCrop.endX = std::clamp((nDstX2 + 1.0) / nDestWidthPixels, 0.0, 1.0);
+    rCrop.startY = std::clamp(nDstY1 / nDestHeightPixels, 0.0, 1.0);
+    rCrop.endY = std::clamp((nDstY2 + 1.0) / nDestHeightPixels, 0.0, 1.0);
+
+    tools::Long nLeft = aCrop.Left();
+    tools::Long nTop = aCrop.Top();
+    tools::Long nRight = aCrop.Right();
+    tools::Long nBottom = aCrop.Bottom();
+    if (bFlipX)
+    {
+        const tools::Long nMirroredLeft = rBitmapSize.Width() - 1 - nRight;
+        nRight = rBitmapSize.Width() - 1 - nLeft;
+        nLeft = nMirroredLeft;
+    }
+    if (bFlipY)
+    {
+        const tools::Long nMirroredTop = rBitmapSize.Height() - 1 - nBottom;
+        nBottom = rBitmapSize.Height() - 1 - nTop;
+        nTop = nMirroredTop;
+    }
+    rCrop.source = tools::Rectangle(Point(nLeft, nTop),
+                                    Size(nRight - nLeft + 1, nBottom - nTop + 1));
+    return true;
 }
 
 /** Fonts whose characters live in the private use area of a symbol encoding.
@@ -351,16 +535,61 @@ bool isZeroWidthCharacter(sal_uInt32 nCodePoint)
     }
 }
 
-/** Splits the advance of a ligature cluster over the characters of the cluster.
+/** Start index of every grapheme cluster of a run, in characters.
 
-    VCL reports the advance of a ligature such as fi or ffi on the first
-    character only and 0 for the rest, because they are one glyph.  An OFD
-    reader positions each TextCode character on its own, so a zero advance makes
-    the characters overlap or disappear.  The cluster advance is distributed in
-    proportion to the widths of the characters measured individually, which
-    keeps the total width of the run unchanged. */
-void distributeLigatureAdvances(const std::vector<OUString>& rCharacters,
-                                std::vector<double>& rAdvances, const OutputDevice& rDevice)
+    rCharacters holds one entry per code point (surrogate pairs are merged), so
+    the UTF-16 offsets the break iterator returns are mapped back to character
+    indices.  The same grapheme cell segmentation VCL uses for a DX array
+    (CommonSalLayout::GetCharWidths(), CharacterIteratorMode::SKIPCELL) is used,
+    so that a character sequence the recording shaped as one cluster stays one
+    cluster here. */
+std::vector<size_t>
+graphemeClusterStarts(const OUString& rText, const std::vector<OUString>& rCharacters,
+                      const css::uno::Reference<css::i18n::XBreakIterator>& rBreakIterator)
+{
+    std::vector<size_t> aStarts;
+    if (!rBreakIterator.is() || rCharacters.empty())
+        return aStarts;
+    const css::lang::Locale aLocale;
+    sal_Int32 nOffset = 0;
+    sal_Int32 nBoundary = 0;
+    sal_Int32 nDone = 0;
+    for (size_t i = 0; i < rCharacters.size(); ++i)
+    {
+        if (nOffset >= nBoundary)
+        {
+            aStarts.push_back(i);
+            nBoundary = rBreakIterator->nextCharacters(
+                rText, nOffset, aLocale, css::i18n::CharacterIteratorMode::SKIPCELL, 1, nDone);
+            if (nBoundary <= nOffset)
+                nBoundary = rText.getLength();
+        }
+        nOffset += rCharacters[i].getLength();
+    }
+    return aStarts;
+}
+
+/** Splits the advance of a ligature glyph over the grapheme clusters it covers.
+
+    VCL reports the advance of a shaped glyph once: CommonSalLayout::GetCharWidths()
+    distributes a ligature such as ffi over the grapheme clusters it covers with
+    HarfBuzz ligature carets, so a recorded DX array normally already has one
+    advance per grapheme cluster.  Only when several zero-advance grapheme
+    clusters follow one recorded advance is the glyph still a whole ligature in
+    the metafile; its advance is then shared between those clusters in
+    proportion to their measured widths.
+
+    Characters of one grapheme cluster (a decomposed Hangul syllable, an emoji
+    with a skin tone modifier, a base character with combining marks) keep the
+    advances VCL recorded: the first character carries the advance of the glyph
+    and the rest stay 0, so the reader can shape the cluster together.  A zero
+    advance at the very start of a run stays 0 as well: no width is invented, so
+    the recorded total width and the position of every following cluster are
+    preserved. */
+void distributeLigatureAdvances(
+    const OUString& rText, const std::vector<OUString>& rCharacters,
+    std::vector<double>& rAdvances, const OutputDevice& rDevice,
+    const css::uno::Reference<css::i18n::XBreakIterator>& rBreakIterator)
 {
     // A right-to-left run can have negative advances; its glyph order is not
     // handled here, so leave such a run exactly as VCL recorded it.
@@ -369,66 +598,118 @@ void distributeLigatureAdvances(const std::vector<OUString>& rCharacters,
         return;
 
     const size_t nCount = std::min(rCharacters.size(), rAdvances.size());
-    size_t i = 0;
-    while (i < nCount)
+    if (!nCount)
+        return;
+
+    // Without a break iterator every character is a cluster of its own, which
+    // keeps the ligature branch below working for callers outside of an office
+    // process.
+    std::vector<size_t> aStarts = graphemeClusterStarts(rText, rCharacters, rBreakIterator);
+    // Ignore boundaries of characters the caller has no advance for, and fall
+    // back to one character per cluster when the segmentation does not start at
+    // the beginning of the run.
+    while (!aStarts.empty() && aStarts.back() >= nCount)
+        aStarts.pop_back();
+    if (aStarts.empty() || aStarts.front() != 0)
     {
-        if (rAdvances[i] <= 0.0 || isZeroWidthCharacter(firstCodePoint(rCharacters[i])))
+        aStarts.resize(nCount);
+        for (size_t i = 0; i < nCount; ++i)
+            aStarts[i] = i;
+    }
+    aStarts.push_back(nCount);
+    const size_t nClusters = aStarts.size() - 1;
+
+    std::vector<sal_Int32> aOffsets(rCharacters.size(), 0);
+    sal_Int32 nOffset = 0;
+    for (size_t i = 0; i < rCharacters.size(); ++i)
+    {
+        aOffsets[i] = nOffset;
+        nOffset += rCharacters[i].getLength();
+    }
+
+    std::vector<double> aClusterAdvances(nClusters, 0.0);
+    std::vector<bool> aSpacingCluster(nClusters, false);
+    for (size_t c = 0; c < nClusters; ++c)
+    {
+        for (size_t i = aStarts[c]; i < aStarts[c + 1]; ++i)
         {
-            ++i;
+            aClusterAdvances[c] += rAdvances[i];
+            if (!isZeroWidthCharacter(firstCodePoint(rCharacters[i])))
+                aSpacingCluster[c] = true;
+        }
+    }
+
+    for (size_t c = 0; c < nClusters; ++c)
+    {
+        if (aClusterAdvances[c] <= 0.0)
             continue;
-        }
 
-        // The cluster starts at this character.  Following characters with a
-        // zero advance belong to the same glyph; real zero-width characters
-        // keep their zero advance and do not become part of the cluster.
-        std::vector<size_t> aCluster{ i };
-        size_t j = i + 1;
-        while (j < nCount)
+        // The following clusters without an advance of their own are the rest
+        // of the same glyph.  Clusters of zero width characters (combining
+        // marks, joiners, zero width spaces) are not spacings and never take a
+        // share of the glyph.
+        std::vector<size_t> aParts{ c };
+        size_t nNext = c + 1;
+        while (nNext < nClusters)
         {
-            if (isZeroWidthCharacter(firstCodePoint(rCharacters[j])))
-            {
-                ++j;
-                continue;
-            }
-            if (rAdvances[j] != 0.0)
+            if (aClusterAdvances[nNext] != 0.0)
                 break;
-            aCluster.push_back(j);
-            ++j;
+            if (aSpacingCluster[nNext])
+                aParts.push_back(nNext);
+            ++nNext;
         }
 
-        if (aCluster.size() > 1)
+        if (aParts.size() > 1)
         {
-            std::vector<double> aWidths(aCluster.size(), 0.0);
+            std::vector<double> aWidths(aParts.size(), 0.0);
             double nWidthSum = 0.0;
-            for (size_t k = 0; k < aCluster.size(); ++k)
+            for (size_t k = 0; k < aParts.size(); ++k)
             {
-                aWidths[k] = rDevice.GetTextWidth(rCharacters[aCluster[k]]) * constMMPerLogical;
+                const size_t nFirst = aStarts[aParts[k]];
+                const size_t nLast = aStarts[aParts[k] + 1];
+                const sal_Int32 nFrom = aOffsets[nFirst];
+                const sal_Int32 nTo = nLast < aOffsets.size() ? aOffsets[nLast]
+                                                              : rText.getLength();
+                if (nTo > nFrom)
+                    aWidths[k] = rDevice.GetTextWidth(rText.copy(nFrom, nTo - nFrom))
+                                 * constMMPerLogical;
                 nWidthSum += aWidths[k];
             }
-            const double nClusterWidth = rAdvances[i];
-            for (size_t k = 0; k < aCluster.size(); ++k)
+            const double nGlyphWidth = aClusterAdvances[c];
+            for (size_t k = 0; k < aParts.size(); ++k)
             {
-                // Without usable glyph widths split evenly, so that no
-                // character is left with a zero advance.
-                rAdvances[aCluster[k]] = nWidthSum > 0.0
-                                             ? nClusterWidth * aWidths[k] / nWidthSum
-                                             : nClusterWidth / aCluster.size();
+                const size_t nFirst = aStarts[aParts[k]];
+                const size_t nLast = aStarts[aParts[k] + 1];
+                // The advance sits on the first character of the cluster so
+                // that the cluster keeps its recorded position; the rest of
+                // the cluster stays part of the same glyph.
+                rAdvances[nFirst] = nWidthSum > 0.0
+                                        ? nGlyphWidth * aWidths[k] / nWidthSum
+                                        : nGlyphWidth / aParts.size();
+                for (size_t i = nFirst + 1; i < nLast; ++i)
+                    rAdvances[i] = 0.0;
             }
         }
-        i = j;
+        c = nNext - 1;
     }
+}
 
-    // A spacing character must never keep a zero advance; this also covers a
-    // ligature at the very start of the run.  Leave characters alone whose
-    // width cannot be measured, and keep negative advances untouched.
-    for (size_t k = 0; k < nCount; ++k)
+/** Per UTF-16 unit advances of a run from the advances of its merged characters.
+
+    A surrogate pair carries its advance on its first unit and 0 on the second
+    one, which is the shape VCL records for a DX array of the same run. */
+std::vector<double> toCodeUnitAdvances(const std::vector<OUString>& rCharacters,
+                                       const std::vector<double>& rAdvances)
+{
+    std::vector<double> aResult;
+    const size_t nCount = std::min(rCharacters.size(), rAdvances.size());
+    for (size_t i = 0; i < nCount; ++i)
     {
-        if (rAdvances[k] != 0.0 || isZeroWidthCharacter(firstCodePoint(rCharacters[k])))
-            continue;
-        const double nWidth = rDevice.GetTextWidth(rCharacters[k]) * constMMPerLogical;
-        if (nWidth > 0.0)
-            rAdvances[k] = nWidth;
+        aResult.push_back(rAdvances[i]);
+        for (sal_Int32 j = 1; j < rCharacters[i].getLength(); ++j)
+            aResult.push_back(0.0);
     }
+    return aResult;
 }
 
 basegfx::B2DRange toMM(const tools::Rectangle& rRect, const MapMode& rMapMode)
@@ -523,7 +804,8 @@ basegfx::B2DPolyPolygon toMM(const vcl::Region& rRegion, const MapMode& rMapMode
     it is not the filled area.  Replaying the operation into an image has to use
     the geometry of the action, otherwise the image covers the whole clip (for
     example the complete chart area of a Calc chart). */
-basegfx::B2DRange actionTargetRange(const MetaAction& rAction, const MapMode& rMapMode)
+basegfx::B2DRange actionTargetRange(const MetaAction& rAction, const MapMode& rMapMode,
+                                   tools::Long nDPIX = 0, tools::Long nDPIY = 0)
 {
     switch (rAction.GetType())
     {
@@ -539,8 +821,11 @@ basegfx::B2DRange actionTargetRange(const MetaAction& rAction, const MapMode& rM
         case MetaActionType::MASK:
         {
             const auto& rMask = static_cast<const MetaMaskAction&>(rAction);
-            return toMM(tools::Rectangle(rMask.GetPoint(), rMask.GetBitmap().GetSizePixel()),
-                        rMapMode);
+            Size aSize = rMask.GetBitmap().GetSizePixel();
+            Size aLogicalSize;
+            if (maskLogicalSize(aSize, rMapMode, nDPIX, nDPIY, aLogicalSize))
+                aSize = aLogicalSize;
+            return toMMBox(rMask.GetPoint(), aSize, rMapMode);
         }
         case MetaActionType::MASKSCALE:
         {
@@ -653,8 +938,17 @@ Rgb gradientStopColor(const ::Color& rColor, sal_uInt16 nIntensity)
 
 /** Shading of a rectangular VCL gradient, in page millimetres.
 
-    The rectangle is the one of the recorded action and the geometry follows
-    what VCL paints into it:
+    The rectangle is the one of the recorded action, converted to page
+    millimetres before the geometry is derived.  VCL computes a gradient in
+    device pixels: OutputDevice::DrawGradient() converts the recorded rectangle
+    with ImplLogicToDevicePixel() before Gradient::GetBoundRect() and
+    Gradient::DrawComplexGradient() see it.  An anisotropic map mode therefore
+    scales the rectangle before its diagonal (the radial radius) or its axis
+    (the linear/axial rotation) is derived.  Keeping the arithmetic in the
+    logical units of the recording gave the radial radius only the X scale and
+    rotated the axis in the wrong space; one unit below is 1/100 mm.
+
+    The geometry follows what VCL paints into the converted rectangle:
 
     - LINEAR and AXIAL rotate the extent of the rectangle onto the gradient
       axis, so the ends of that axis are the rotated centre points of the top
@@ -684,7 +978,8 @@ bool toGradient(const ::Gradient& rGradient, const tools::Rectangle& rRect,
     if (rGradient.GetSteps() != 0)
         return false;
 
-    tools::Rectangle aRect(rRect);
+    tools::Rectangle aRect(
+        OutputDevice::LogicToLogic(rRect, rMapMode, MapMode(MapUnit::Map100thMM)));
     aRect.Normalize();
     if (aRect.IsEmpty())
         return false;
@@ -705,17 +1000,16 @@ bool toGradient(const ::Gradient& rGradient, const tools::Rectangle& rRect,
         const Point aCenter(
             aRect.Left() + aRect.GetWidth() * tools::Long(rGradient.GetOfsX()) / 100,
             aRect.Top() + aRect.GetHeight() * tools::Long(rGradient.GetOfsY()) / 100);
-        const basegfx::B2DPoint aCenterMM = toMM(aCenter, rMapMode);
         rResult.kind = Gradient::Kind::Radial;
-        rResult.startX = aCenterMM.getX();
-        rResult.startY = aCenterMM.getY();
-        rResult.endX = aCenterMM.getX();
-        rResult.endY = aCenterMM.getY();
+        rResult.startX = aCenter.X() * constMMPerLogical;
+        rResult.startY = aCenter.Y() * constMMPerLogical;
+        rResult.endX = rResult.startX;
+        rResult.endY = rResult.startY;
         rResult.startRadius = 0.0;
-        // The circle is painted in logical units, so the radius follows the X
-        // scale of the recording; a non-uniform map mode would make it an
-        // ellipse that a radial shading cannot express.
-        rResult.endRadius = toMMLength(nRadius, rMapMode, false);
+        // The diameter is the diagonal of the already scaled page rectangle, so
+        // a non-uniform map mode gets the circle VCL paints, not one stretched
+        // by the X scale alone.
+        rResult.endRadius = nRadius * constMMPerLogical;
         if (!(rResult.endRadius > 0.0))
             return false;
         rResult.stops = { { 0.0, aEndColor, 1.0 }, { 1.0, aStartColor, 1.0 } };
@@ -754,7 +1048,8 @@ bool toGradient(const ::Gradient& rGradient, const tools::Rectangle& rRect,
         const double fY = nY - aCenter.Y();
         const Point aPoint(basegfx::fround<tools::Long>(fCos * fX + fSin * fY + aCenter.X()),
                            basegfx::fround<tools::Long>(-(fSin * fX - fCos * fY) + aCenter.Y()));
-        return toMM(aPoint, rMapMode);
+        return basegfx::B2DPoint(aPoint.X() * constMMPerLogical,
+                                 aPoint.Y() * constMMPerLogical);
     };
     const basegfx::B2DPoint aTop = rotated(aCenter.X(), aBound.Top());
     const basegfx::B2DPoint aBottom = rotated(aCenter.X(), aBound.Bottom());
@@ -934,6 +1229,8 @@ struct TextLineMetrics
     double doubleUnderlineOffset2 = 0.0;
     double waveSize = 0.0;
     double waveOffset = 0.0;
+    /// Thickness of a wave line, in millimetres.
+    double waveLineWidth = constTextLinePixelMM;
 
     double aboveUnderlineSize = 0.0;
     double aboveUnderlineOffset = 0.0;
@@ -976,7 +1273,13 @@ TextLineMetrics textLineMetrics(const FontMetric& rMetric, const vcl::Font& rFon
     }
     aMetrics.ascent = nAscent;
     aMetrics.descent = nDescent;
-    aMetrics.leading = std::max(0.0, rMetric.GetInternalLeading() * constMMPerLogical);
+    // ImplNewFont() also adds the emphasis area to the internal leading of a
+    // mark above the text; the decoration offsets use the real leading.
+    double nLeading = rMetric.GetInternalLeading() * constMMPerLogical;
+    if ((eEmphasis & FontEmphasisMark::Style) != FontEmphasisMark::NONE
+        && !(eEmphasis & FontEmphasisMark::PosBelow))
+        nLeading = std::max(0.0, nLeading - aMetrics.emphasisHeight);
+    aMetrics.leading = nLeading;
 
     // The descent the decoration metrics are derived from: VCL falls back to a
     // tenth of the ascent for fonts without a descent and clamps fonts whose
@@ -1018,6 +1321,9 @@ TextLineMetrics textLineMetrics(const FontMetric& rMetric, const vcl::Font& rFon
         }
         const tools::Long nAscentPixels = tools::Long(std::lround(nAscentPx));
         tools::Long nDescentPixels = tools::Long(std::lround(nDescentPx));
+        // ImplInitTextLineSize() uses the descent of the font instance as it is
+        // for the underline offset, while the line thicknesses clamp it.
+        const tools::Long nRawDescentPixels = nDescentPixels;
         if (nDescentPixels <= 0)
         {
             nDescentPixels = nAscentPixels / 10;
@@ -1047,7 +1353,10 @@ TextLineMetrics textLineMetrics(const FontMetric& rMetric, const vcl::Font& rFon
         nDoubleLineGap = nDoubleLineGapPixels * nPixelMM;
         nDoubleLineGapHalf = std::max<tools::Long>(nDoubleLineGapPixels / 2, 1) * nPixelMM;
 
-        nUnderlinePos = ((rPixels.descent / 2) + 1) * nPixelMM;
+        // VCL derives the underline offset from the descent of the font
+        // without the emphasis area (ImplInitTextLineSize() uses mnDescent),
+        // so a mark below the text does not move the underline down.
+        nUnderlinePos = ((nRawDescentPixels / 2) + 1) * nPixelMM;
     }
     else
     {
@@ -1101,10 +1410,40 @@ TextLineMetrics textLineMetrics(const FontMetric& rMetric, const vcl::Font& rFon
         = aMetrics.doubleUnderlineOffset1 + nDoubleLineGap + nDoubleLineHeight;
     aMetrics.doubleStrikeoutOffset2
         = aMetrics.doubleStrikeoutOffset1 + nDoubleLineGap + nDoubleLineHeight;
-    // The wave geometry is not part of the device pixel metrics: it keeps the
-    // historical position below the baseline.
-    aMetrics.waveSize = std::max(nDescentLines * 0.5, 3.0 * constTextLinePixelMM);
-    aMetrics.waveOffset = nDescentLines / 2.0 + constTextLinePixelMM;
+    // Wave lines of OutputDevice::ImplDrawWaveTextLine():
+    // GetWavelineUnderlineSize() is a whole number of device pixels derived from
+    // the raw descent (the HarfBuzz OS/2 metrics it prefers over that formula are
+    // not exposed by FontMetric), the band is centred on the underline offset and
+    // the line is DPI/300 pixels wide.
+    if (rPixels.valid())
+    {
+        const double nPixelMM = rPixels.pixelMMY();
+        // GetWavelineUnderlineSize() uses the raw descent of the font instance,
+        // which does not include the emphasis area of a mark below the text.
+        double nWaveDescent = rPixels.descent;
+        if ((eEmphasis & FontEmphasisMark::Style) != FontEmphasisMark::NONE
+            && (eEmphasis & FontEmphasisMark::PosBelow))
+            nWaveDescent = std::max(0.0, (nWaveDescent - 0.25 * rPixels.ascent) / 1.25);
+        const tools::Long nWaveDescentPixels = std::lround(nWaveDescent);
+        tools::Long nWavePixels;
+        if (nWaveDescentPixels < 6)
+            nWavePixels = (nWaveDescentPixels == 1 || nWaveDescentPixels == 2)
+                              ? nWaveDescentPixels
+                              : 3;
+        else
+            nWavePixels = ((nWaveDescentPixels * 50) + 50) / 100;
+        aMetrics.waveSize = std::max<tools::Long>(nWavePixels, 1) * nPixelMM;
+        aMetrics.waveOffset = nUnderlinePos;
+        aMetrics.waveLineWidth
+            = std::max<tools::Long>(1, rPixels.dpiX / 300) * (25.4 / rPixels.dpiX);
+    }
+    else
+    {
+        // The historical millimetre path with the 1/300 inch pixel.
+        aMetrics.waveSize = std::max(nDescentLines * 0.5, 3.0 * constTextLinePixelMM);
+        aMetrics.waveOffset = nDescentLines / 2.0 + constTextLinePixelMM;
+        aMetrics.waveLineWidth = constTextLinePixelMM;
+    }
 
     // FontMetricData::ImplInitAboveTextLineSize(), expressed in millimetres.
     const double nAboveLeading = aMetrics.leading > 0.0
@@ -1162,7 +1501,8 @@ struct TextLineSpec
 };
 
 /** Underline or overline geometry of one FontLineStyle. */
-TextLineSpec textLineSpec(FontLineStyle eStyle, const TextLineMetrics& rMetrics, bool bAbove)
+TextLineSpec textLineSpec(FontLineStyle eStyle, const TextLineMetrics& rMetrics, bool bAbove,
+                          const PixelMetrics& rPixels = PixelMetrics())
 {
     TextLineSpec aSpec;
     switch (eStyle)
@@ -1207,25 +1547,59 @@ TextLineSpec textLineSpec(FontLineStyle eStyle, const TextLineMetrics& rMetrics,
         case LINESTYLE_DOUBLEWAVE:
         {
             aSpec.kind = TextLineSpec::Kind::Wave;
-            // VCL draws the wave with a hard coded 1/300 inch line (twice as
-            // wide for the bold wave) and a height taken from the metrics.
-            aSpec.size = (eStyle == LINESTYLE_BOLDWAVE ? 2.0 : 1.0) * constTextLinePixelMM;
-            aSpec.height = bAbove ? rMetrics.aboveWaveSize : rMetrics.waveSize;
-            if (eStyle == LINESTYLE_SMALLWAVE)
-                aSpec.height = std::min(aSpec.height, 3.0 * constTextLinePixelMM);
-            // VCL centres the wave on the underline position, then offsets the
-            // two waves of a double wave by a third of the height.
-            const double nCentre = (bAbove ? rMetrics.aboveWaveOffset : rMetrics.waveOffset)
-                                   - aSpec.size / 2.0;
-            if (eStyle == LINESTYLE_DOUBLEWAVE)
+            // OutputDevice::ImplDrawWaveTextLine() works in whole device pixels:
+            // the wave height is GetWavelineUnderlineSize(), the line width is
+            // DPI/300 pixels and the two waves of a double wave are placed by
+            // the integer arithmetic below.  A device without a known
+            // resolution keeps the historical 1/300 inch pixel.
+            const bool bDouble = eStyle == LINESTYLE_DOUBLEWAVE;
+            const bool bBold = eStyle == LINESTYLE_BOLDWAVE;
+            const double nPixel = rPixels.valid() ? rPixels.pixelMMY() : constTextLinePixelMM;
+            const double nLineWidth
+                = (bBold ? 2.0 : 1.0) * std::max(rMetrics.waveLineWidth / nPixel, 1.0);
+            aSpec.size = nLineWidth * nPixel;
+            double nWave
+                = (bAbove ? rMetrics.aboveWaveSize : rMetrics.waveSize) / nPixel;
+            nWave = std::max(nWave, 1.0);
+            if (eStyle == LINESTYLE_SMALLWAVE && nWave > 3.0)
+                nWave = 3.0;
+            // The line width as a height in pixels; the horizontal and vertical
+            // resolutions of a device can differ.  ImplDrawWaveTextLine() divides
+            // with whole pixels.
+            const double nLineWidthHeight
+                = rPixels.valid()
+                      ? std::floor(((nLineWidth * rPixels.dpiX) + (rPixels.dpiY / 2))
+                                   / rPixels.dpiY)
+                      : nLineWidth;
+            const double nOffset = bAbove ? rMetrics.aboveWaveOffset : rMetrics.waveOffset;
+            if (bDouble)
             {
-                const double nHalf = aSpec.height / 3.0;
-                aSpec.height = nHalf;
-                aSpec.offsets.push_back(nCentre - nHalf);
-                aSpec.offsets.push_back(nCentre + nHalf);
+                const double nOrg = nWave;
+                nWave = std::floor(nOrg / 3.0);
+                if (nWave < 2.0)
+                    nWave = nOrg > 1.0 ? 2.0 : 1.0;
+                double nDY = nOrg - 2.0 * nWave;
+                if (nDY < nLineWidthHeight)
+                    nDY = nLineWidthHeight;
+                double nDY2 = std::floor(nDY / 2.0);
+                if (nDY2 < 1.0)
+                    nDY2 = 1.0;
+                // The two bands start at the top edge of the first wave and are
+                // separated by the line width plus the remaining space.
+                const double nTop = nOffset - (nOrg / 2.0 + nLineWidthHeight - nDY2) * nPixel;
+                aSpec.height = nWave * nPixel;
+                aSpec.offsets.push_back(nTop + aSpec.height / 2.0);
+                aSpec.offsets.push_back(nTop + (nLineWidthHeight + nDY + nWave / 2.0) * nPixel);
             }
             else
-                aSpec.offsets.push_back(nCentre);
+            {
+                // A bold wave is not moved by half of its line width (VCL keeps
+                // its centre).
+                const double nTop
+                    = nOffset - (nWave / 2.0 + (bBold ? 0.0 : nLineWidthHeight / 2.0)) * nPixel;
+                aSpec.height = nWave * nPixel;
+                aSpec.offsets.push_back(nTop + aSpec.height / 2.0);
+            }
             break;
         }
         default:
@@ -1319,10 +1693,15 @@ basegfx::B2DPolygon straightTextLine(double nFrom, double nTo, double nY)
 /** Triangle wave as VCL draws it: a diagonal over the wave height, a short
     plateau, the opposite diagonal and another plateau.  nY is the centre of
     the wave. */
-basegfx::B2DPolygon waveTextLine(double nFrom, double nTo, double nY, double nHeight)
+/** Triangle wave as VCL draws it: a diagonal over the wave height, a short
+    plateau, the opposite diagonal and another plateau.  nY is the centre of
+    the wave, nPixel the size of one device pixel of the recording, which the
+    wave lengths are counted in. */
+basegfx::B2DPolygon waveTextLine(double nFrom, double nTo, double nY, double nHeight,
+                                 double nPixel)
 {
-    const double nPlateau = 2.0 * constTextLinePixelMM;
-    if (nHeight < 2.0 * constTextLinePixelMM)
+    const double nPlateau = 2.0 * nPixel;
+    if (nHeight + 1e-9 < 2.0 * nPixel)
         return straightTextLine(nFrom, nTo, nY);
     const double nTop = nY - nHeight / 2.0;
     const double nBottom = nY + nHeight / 2.0;
@@ -1613,6 +1992,9 @@ struct MetaFileMapper::Impl
     /// Device with the resolution of the recording device, used for the
     /// decoration metrics in whole device pixels (see PixelMetrics).
     ScopedVclPtr<VirtualDevice> metricsDevice;
+    /// Grapheme cell segmentation of the text runs, shared by every run of the
+    /// page (see distributeLigatureAdvances()).
+    css::uno::Reference<css::i18n::XBreakIterator> breakIterator;
     sal_Int32 mapped = 0;
     sal_Int32 skipped = 0;
     std::vector<MapperState> stateStack;
@@ -1624,9 +2006,11 @@ struct MetaFileMapper::Impl
     /// Set when the map mode of a probed group cannot be resolved, so that the
     /// group is replayed as a whole instead of mapping its objects.
     bool groupUnmappable = false;
-    /// Set when a polygon gradient became a vector object, so that the caller
+    /// Set when a polygon gradient was handled completely, so that the caller
     /// drops the rest of its XGRAD sequence (see processActions()).
-    bool gradientExMapped = false;
+    bool consumedXgradSequence = false;
+    /// Set after the first attempt to create the break iterator.
+    bool breakIteratorTried = false;
 
     Impl(Package& rPackage, sal_Int32 nPageIndex, double nWidth, double nHeight,
          sal_Int32 nDPIX, sal_Int32 nDPIY)
@@ -1637,6 +2021,26 @@ struct MetaFileMapper::Impl
         , recordedDPIX(nDPIX > 0 ? nDPIX : 0)
         , recordedDPIY(nDPIY > 0 ? nDPIY : 0)
     {
+    }
+
+    /** Grapheme cell segmentation of the text runs, created on first use.  A
+        process without a component context (a plain metafile replay) has none
+        and falls back to one cluster per character. */
+    const css::uno::Reference<css::i18n::XBreakIterator>& getBreakIterator()
+    {
+        if (!breakIterator.is() && !breakIteratorTried)
+        {
+            breakIteratorTried = true;
+            try
+            {
+                breakIterator = vcl::unohelper::CreateBreakIterator();
+            }
+            catch (...)
+            {
+                breakIterator.clear();
+            }
+        }
+        return breakIterator;
     }
 
     void degrade(const OUString& rKind, const OUString& rDetail)
@@ -1710,13 +2114,21 @@ struct MetaFileMapper::Impl
         return std::vector<sal_uInt8>(pData, pData + aStream.Tell());
     }
 
-    /** In a dry run the object is not emitted, only its page range is recorded.
-        Returns true when the caller must not emit the object. */
-    bool collectOnly(const basegfx::B2DRange& rRange)
+    /** In a dry run the object is not emitted, only its visible page range is
+        recorded.  Returns true when the caller must not emit the object. */
+    bool collectOnly(basegfx::B2DRange aRange, const MapperState& rState)
     {
         if (!dryRun)
             return false;
-        objectRanges.push_back(rRange);
+        // Only the part of an object that its clip leaves visible can overlap
+        // another object of the transparency group.  Without the clip a
+        // gradient that extends far outside its clip would still be treated as
+        // overlapping a sibling that it no longer covers, and the whole group
+        // would be rasterised for nothing.
+        const basegfx::B2DRange aClip = clipRange(rState);
+        if (isUsable(aClip) && !aClip.isEmpty())
+            aRange.intersect(aClip);
+        objectRanges.push_back(aRange);
         ++mapped;
         return true;
     }
@@ -1738,7 +2150,7 @@ struct MetaFileMapper::Impl
             degrade(OUString(rKind), u"the affected area is empty"_ustr);
             return;
         }
-        if (collectOnly(aTarget))
+        if (collectOnly(aTarget, rState))
             return;
 
         // Keep a single fallback bounded, so that an unexpected effect cannot
@@ -1841,7 +2253,8 @@ struct MetaFileMapper::Impl
         produce a huge image that covers the title, the axes and the legend. */
     void rasterizeGradient(const MetaAction& rAction, const MapperState& rState)
     {
-        const basegfx::B2DRange aRange = actionTargetRange(rAction, rState.mapMode);
+        const basegfx::B2DRange aRange
+            = actionTargetRange(rAction, rState.mapMode, recordedDPIX, recordedDPIY);
         if (!isUsable(aRange) || aRange.isEmpty())
         {
             degrade(u"gradient-fill"_ustr, u"the gradient has no target area"_ustr);
@@ -1882,7 +2295,7 @@ struct MetaFileMapper::Impl
         if (bStroke)
             aRange.grow(std::max(0.0, nLineWidth) / 2.0 + 0.05);
 
-        if (collectOnly(aRange))
+        if (collectOnly(aRange, rState))
             return;
 
         PathObject aObject;
@@ -1951,6 +2364,17 @@ struct MetaFileMapper::Impl
         return true;
     }
 
+    /// What became of the gradient of a recorded poly-polygon.
+    enum class PolygonGradient
+    {
+        /// The polygon became a path filled with a shading.
+        Mapped,
+        /// OFD has no shading for this gradient: replay the action into an image.
+        Rasterise,
+        /// The action paints nothing: no geometry, or nothing inside the clip.
+        Empty
+    };
+
     /** Maps a gradient of a recorded poly-polygon to a path filled with an OFD
         shading.
 
@@ -1961,16 +2385,20 @@ struct MetaFileMapper::Impl
         object is therefore the polygon, while the shading axis comes from its
         bounding box, which is the rectangle toGradient() expects.
 
-        Returns false when the gradient has no shading counterpart, so that the
-        caller replays it into an image instead. */
-    bool addGradientPoly(const MetaGradientExAction& rAction, const MapperState& rState)
+        Only the clip of the recording is visible here: the polygon clip of the
+        repeated shading is recorded behind the action (Push, ClipRegion,
+        GRADIENT, Pop) and processActions() drops it with the rest of the XGRAD
+        sequence.  The clip of the recording is a real clip, so it limits the
+        visible area of the object like it does for every other object. */
+    PolygonGradient addGradientPoly(const MetaGradientExAction& rAction,
+                                    const MapperState& rState)
     {
         const tools::PolyPolygon& rPolyPoly(rAction.GetPolyPolygon());
         const tools::Rectangle aBoundRect(rPolyPoly.GetBoundRect());
         if (aBoundRect.IsEmpty())
         {
             degrade(u"gradient-fill"_ustr, u"the gradient polygon has no area"_ustr);
-            return true;
+            return PolygonGradient::Empty;
         }
 
         const basegfx::B2DPolyPolygon aGeometry = toMM(rPolyPoly, rState.mapMode);
@@ -1978,24 +2406,25 @@ struct MetaFileMapper::Impl
         if (!aGeometry.count() || !isUsable(aRange) || aRange.isEmpty())
         {
             degrade(u"gradient-fill"_ustr, u"the gradient polygon has no usable geometry"_ustr);
-            return true;
+            return PolygonGradient::Empty;
         }
+
+        // The clip of the recording limits what of the polygon is visible; a
+        // polygon it excludes completely paints nothing.  A mask that hides an
+        // object is not a degradation, so nothing is reported.
+        basegfx::B2DRange aVisible(aRange);
+        const basegfx::B2DRange aClip = clipRange(rState);
+        if (isUsable(aClip) && !aClip.isEmpty())
+            aVisible.intersect(aClip);
+        if (!isUsable(aVisible) || aVisible.isEmpty())
+        {
+            ++skipped;
+            return PolygonGradient::Empty;
+        }
+
         Gradient aGradient;
         if (!toGradient(rAction.GetGradient(), aBoundRect, rState.mapMode, aGradient))
-            return false;
-
-        // VCL records the shading of a polygon gradient twice: this action, which
-        // paints the polygon inside the clip of the recording, and right behind it
-        // the same shading on the bounding box of the polygon with the clip
-        // *replaced* by the polygon (OutputDevice::ClipAndDrawGradientMetafile()).
-        // The union of both paintings is the polygon itself, so the state clip
-        // neither limits the painted area nor can it drop the gradient: writing it
-        // would cut a chart wall whose polygon reaches into the margin of the page
-        // (the PDF export, which does not replay the metafile, paints it as well).
-        // Leaving the clip out also keeps the shape for reading applications that
-        // do not implement Clips.
-        MapperState aPolyState(rState);
-        aPolyState.clip.clear();
+            return PolygonGradient::Rasterise;
 
         // A polygon gradient is painted through the region of its poly-polygon,
         // which fills even-odd: a sub-path inside another one punches a hole.
@@ -2004,9 +2433,12 @@ struct MetaFileMapper::Impl
         // reading application to close it.
         basegfx::B2DPolyPolygon aClosed(aGeometry);
         aClosed.setClosed(true);
-        addPath(aClosed, aPolyState, true, false, 0.0, {}, LineCap::Butt, LineJoin::Miter, true,
+        // The geometry and the shading stay the polygon; addPath() writes the
+        // clip of the recording as Clips of the object, so a reader cuts the
+        // visible part and a reader without Clips still shows the polygon.
+        addPath(aClosed, rState, true, false, 0.0, {}, LineCap::Butt, LineJoin::Miter, true,
                 &aGradient);
-        return true;
+        return PolygonGradient::Mapped;
     }
 
     void addImage(Bitmap aBitmap, const basegfx::B2DRange& rTarget, const MapperState& rState,
@@ -2085,7 +2517,7 @@ struct MetaFileMapper::Impl
         if (bFlipY)
             aBitmap.Mirror(BmpMirrorFlags::Vertical);
 
-        if (collectOnly(aTarget))
+        if (collectOnly(aTarget, rState))
             return;
         ImageObject aObject;
         aObject.placement.set(aTarget.getMinX(), aTarget.getMinY(), aTarget.getMaxX(),
@@ -2123,13 +2555,65 @@ struct MetaFileMapper::Impl
         bitmap.  VCL clips the source to the bitmap and shrinks the destination
         with it (AdjustTwoRect()), so the visible pixels keep their place
         instead of being stretched over the whole destination.  A negative
-        destination width or height mirrors the part, see addImage(). */
+        destination width or height mirrors the part, see addImage().
+
+        When the recording resolution is known the shrink follows
+        AdjustTwoRect() in whole recording device pixels, including the
+        inclusive (dest - 1) / (src - 1) factor.  Without it the historical
+        proportional shrink is kept, because the pixel counts are unknown. */
     void addScalePart(Bitmap aBitmap, const Point& rSrcPoint, const Size& rSrcSize,
                       const Point& rDestPoint, const Size& rDestSize, const MapperState& rState)
     {
         if (aBitmap.IsEmpty() || rSrcSize.Width() <= 0 || rSrcSize.Height() <= 0)
             return;
         const Size aBitmapSize = aBitmap.GetSizePixel();
+        const bool bFlipX = rDestSize.Width() < 0;
+        const bool bFlipY = rDestSize.Height() < 0;
+        basegfx::B2DRange aTarget = toMMBox(rDestPoint, rDestSize, rState.mapMode);
+
+        double nPixelsX = 0.0;
+        double nPixelsY = 0.0;
+        if (pixelsPerUnit(rState.mapMode, recordedDPIX, false, nPixelsX)
+            && pixelsPerUnit(rState.mapMode, recordedDPIY, true, nPixelsY))
+        {
+            const double nDestWidthPixels
+                = std::abs(double(roundedLength(double(rDestSize.Width()) * nPixelsX)));
+            const double nDestHeightPixels
+                = std::abs(double(roundedLength(double(rDestSize.Height()) * nPixelsY)));
+            const tools::Long nSrcX = bFlipX
+                                          ? aBitmapSize.Width() - rSrcPoint.X()
+                                                - rSrcSize.Width()
+                                          : rSrcPoint.X();
+            const tools::Long nSrcY = bFlipY
+                                          ? aBitmapSize.Height() - rSrcPoint.Y()
+                                                - rSrcSize.Height()
+                                          : rSrcPoint.Y();
+            // The same condition AdjustTwoRect() uses to start cropping.
+            const bool bOutside = nSrcX < 0 || nSrcX >= aBitmapSize.Width() || nSrcY < 0
+                                  || nSrcY >= aBitmapSize.Height()
+                                  || nSrcX + rSrcSize.Width() > aBitmapSize.Width()
+                                  || nSrcY + rSrcSize.Height() > aBitmapSize.Height();
+            if (bOutside)
+            {
+                ScalePartCrop aCrop;
+                if (!adjustScalePartCrop(aBitmapSize, rSrcPoint, rSrcSize, nDestWidthPixels,
+                                         nDestHeightPixels, bFlipX, bFlipY, aCrop))
+                {
+                    ++skipped;
+                    return;
+                }
+                const double nWidth = aTarget.getWidth();
+                const double nHeight = aTarget.getHeight();
+                aTarget = basegfx::B2DRange(aTarget.getMinX() + aCrop.startX * nWidth,
+                                            aTarget.getMinY() + aCrop.startY * nHeight,
+                                            aTarget.getMinX() + aCrop.endX * nWidth,
+                                            aTarget.getMinY() + aCrop.endY * nHeight);
+                aBitmap.Crop(aCrop.source);
+                addImage(std::move(aBitmap), aTarget, rState, bFlipX, bFlipY);
+                return;
+            }
+        }
+
         const tools::Long nLeft = std::max<tools::Long>(0, rSrcPoint.X());
         const tools::Long nTop = std::max<tools::Long>(0, rSrcPoint.Y());
         const tools::Long nRight = std::min(aBitmapSize.Width(), rSrcPoint.X() + rSrcSize.Width());
@@ -2150,9 +2634,6 @@ struct MetaFileMapper::Impl
         const double nCutBottom
             = double(rSrcPoint.Y() + rSrcSize.Height() - nBottom) / rSrcSize.Height();
 
-        basegfx::B2DRange aTarget = toMMBox(rDestPoint, rDestSize, rState.mapMode);
-        const bool bFlipX = rDestSize.Width() < 0;
-        const bool bFlipY = rDestSize.Height() < 0;
         // A mirrored destination shows the source in reverse order, so the part
         // that is cut from the start of the source is cut from the end of the
         // destination box.
@@ -2172,7 +2653,7 @@ struct MetaFileMapper::Impl
     }
 
     /// Glyph outlines of a text run in page millimetres around the baseline.
-    /// rAdvances optionally gives the per character advances of the run; they
+    /// rAdvances optionally gives the advances of the run per UTF-16 unit; they
     /// place the glyphs the way the recording laid the run out instead of using
     /// the natural advances of the font.
     bool glyphOutlines(const OUString& rText, const basegfx::B2DPoint& rBaseline,
@@ -2242,12 +2723,14 @@ struct MetaFileMapper::Impl
                                double nSize, double nCharScale, const ::Color& rTextColor,
                                const vcl::Font& rFont, const MapperState& rState);
     void addGlyphOutlines(const OUString& rText, const basegfx::B2DPoint& rBaseline,
-                          const MapperState& rState);
+                          const MapperState& rState,
+                          const std::vector<double>* pAdvances = nullptr);
     /** Filled glyph outlines of a run of private use symbol characters (the
-        bullets of Writer and Impress, Wingdings/Webdings text).  Returns false
-        when the recorded font has no real glyphs for the code points of the run;
-        the caller then keeps the text object. */
-    bool addSymbolOutlines(const OUString& rText, const std::vector<double>& rCharacterAdvances,
+        bullets of Writer and Impress, Wingdings/Webdings text).  rAdvances holds
+        one advance per UTF-16 unit of the run.  Returns false when the recorded
+        font has no real glyphs for the code points of the run; the caller then
+        keeps the text object. */
+    bool addSymbolOutlines(const OUString& rText, const std::vector<double>& rAdvances,
                            const basegfx::B2DPoint& rBaseline, const MapperState& rState);
     /** Underline, overline and strikeout of one run.  rSegments holds the ranges
         of the run that carry the lines (one range per word in the word line
@@ -2256,10 +2739,15 @@ struct MetaFileMapper::Impl
                       FontLineStyle eUnderline, FontLineStyle eOverline,
                       FontStrikeout eStrikeout, const TextLineMetrics& rMetrics,
                       const basegfx::B2DHomMatrix& rRotation, const basegfx::B2DPoint& rBaseline,
-                      const MapperState& rState, bool bUnderlineAbove);
-    /** Emphasis marks of one run, as filled or ring shaped vector geometry. */
-    void addEmphasisMarks(const OUString& rText, const std::vector<double>& rCharacterAdvances,
-                          const TextLineMetrics& rMetrics, const vcl::Font& rFont,
+                      const MapperState& rState, bool bUnderlineAbove,
+                      const PixelMetrics& rPixels = PixelMetrics());
+    /** Emphasis marks of one run, as filled or ring shaped vector geometry.
+        rCharacters holds the characters of the run (surrogate pairs merged)
+        together with their advances, so that a logical character index never
+        splits a surrogate pair. */
+    void addEmphasisMarks(const std::vector<OUString>& rCharacters,
+                          const std::vector<double>& rAdvances, const TextLineMetrics& rMetrics,
+                          const vcl::Font& rFont, const PixelMetrics& rPixels,
                           const basegfx::B2DHomMatrix& rRotation, const basegfx::B2DPoint& rBaseline,
                           const MapperState& rState);
     /** Decorations recorded as their own MetaTextLineAction. */
@@ -2380,9 +2868,11 @@ bool MetaFileMapper::Impl::glyphOutlineGlyphs(
     aFont.SetAlignment(ALIGN_BASELINE);
     aDevice->SetFont(aFont);
     // The device works in 1/100 mm, so the advances of the run (millimetres)
-    // become the cumulative DX array the layout expects.
+    // become the cumulative DX array the layout expects.  pAdvances holds one
+    // advance per UTF-16 unit, like a DX array; a vector that does not describe
+    // the whole run is ignored instead of placing the glyphs wrongly.
     KernArray aPositions;
-    if (pAdvances && !pAdvances->empty())
+    if (pAdvances && pAdvances->size() == size_t(rText.getLength()))
     {
         aPositions.resize(pAdvances->size());
         double nPosition = 0.0;
@@ -2437,10 +2927,11 @@ bool MetaFileMapper::Impl::glyphOutlines(const OUString& rText,
 
 void MetaFileMapper::Impl::addGlyphOutlines(const OUString& rText,
                                             const basegfx::B2DPoint& rBaseline,
-                                            const MapperState& rState)
+                                            const MapperState& rState,
+                                            const std::vector<double>* pAdvances)
 {
     basegfx::B2DPolyPolygon aGeometry;
-    if (!glyphOutlines(rText, rBaseline, rState, aGeometry))
+    if (!glyphOutlines(rText, rBaseline, rState, aGeometry, pAdvances))
     {
         degrade(u"text-outline"_ustr, u"glyph outlines are not available"_ustr);
         return;
@@ -2456,12 +2947,12 @@ void MetaFileMapper::Impl::addGlyphOutlines(const OUString& rText,
 }
 
 bool MetaFileMapper::Impl::addSymbolOutlines(const OUString& rText,
-                                             const std::vector<double>& rCharacterAdvances,
+                                             const std::vector<double>& rAdvances,
                                              const basegfx::B2DPoint& rBaseline,
                                              const MapperState& rState)
 {
     std::vector<basegfx::B2DPolyPolygon> aGlyphs;
-    if (!glyphOutlineGlyphs(rText, rState, &rCharacterAdvances, aGlyphs))
+    if (!glyphOutlineGlyphs(rText, rState, &rAdvances, aGlyphs))
     {
         degrade(u"text-symbol"_ustr,
                 u"the glyph outlines of a symbol font are not available"_ustr);
@@ -2516,7 +3007,8 @@ void MetaFileMapper::Impl::addTextLines(const std::vector<std::pair<double, doub
                                         const TextLineMetrics& rMetrics,
                                         const basegfx::B2DHomMatrix& rRotation,
                                         const basegfx::B2DPoint& rBaseline,
-                                        const MapperState& rState, bool bUnderlineAbove)
+                                        const MapperState& rState, bool bUnderlineAbove,
+                                        const PixelMetrics& rPixels)
 {
     if (rSegments.empty())
         return;
@@ -2539,7 +3031,9 @@ void MetaFileMapper::Impl::addTextLines(const std::vector<std::pair<double, doub
                 if (nTo <= nFrom)
                     continue;
                 if (rSpec.kind == TextLineSpec::Kind::Wave)
-                    aLocal.append(waveTextLine(nFrom, nTo, nOffset, rSpec.height));
+                    aLocal.append(waveTextLine(nFrom, nTo, nOffset, rSpec.height,
+                                               rPixels.valid() ? rPixels.pixelMMY()
+                                                               : constTextLinePixelMM));
                 else if (rSpec.kind == TextLineSpec::Kind::StrikeoutChar)
                     appendStrikeoutChars(aLocal, nFrom, nTo, nOffset, rSpec);
                 else
@@ -2562,15 +3056,16 @@ void MetaFileMapper::Impl::addTextLines(const std::vector<std::pair<double, doub
         }
     };
 
-    emit(textLineSpec(eUnderline, rMetrics, bUnderlineAbove), aUnderlineColor);
-    emit(textLineSpec(eOverline, rMetrics, true), aOverlineColor);
+    emit(textLineSpec(eUnderline, rMetrics, bUnderlineAbove, rPixels), aUnderlineColor);
+    emit(textLineSpec(eOverline, rMetrics, true, rPixels), aOverlineColor);
     emit(strikeoutSpec(eStrikeout, rMetrics), rState.textColor);
 }
 
-void MetaFileMapper::Impl::addEmphasisMarks(const OUString& rText,
-                                            const std::vector<double>& rCharacterAdvances,
+void MetaFileMapper::Impl::addEmphasisMarks(const std::vector<OUString>& rCharacters,
+                                            const std::vector<double>& rAdvances,
                                             const TextLineMetrics& rMetrics,
                                             const vcl::Font& rFont,
+                                            const PixelMetrics& rPixels,
                                             const basegfx::B2DHomMatrix& rRotation,
                                             const basegfx::B2DPoint& rBaseline,
                                             const MapperState& rState)
@@ -2581,26 +3076,36 @@ void MetaFileMapper::Impl::addEmphasisMarks(const OUString& rText,
         return;
     // vcl::font::EmphasisMark sizes the mark from the emphasis area: 55 % of it
     // for a dot, 80 % for circle, disc and accent.
-    const double nHeight = std::max(rMetrics.emphasisHeight, 3.0 * constTextLinePixelMM);
-    const double nSize
-        = (eStyle == FontEmphasisMark::Dot ? 0.55 : 0.8) * nHeight;
-    const double nGap = 2.0 * constTextLinePixelMM;
+    const double nPixel = rPixels.valid() ? rPixels.pixelMMY() : constTextLinePixelMM;
+    const double nHeight = std::max(rMetrics.emphasisHeight, 3.0 * nPixel);
+    const double nSize = (eStyle == FontEmphasisMark::Dot ? 0.55 : 0.8) * nHeight;
+    // `nOffY = 1 + DPIY / 300` whole device pixels is the visible pixel space of
+    // vcl::font::EmphasisMark.  It is only added when the mark leaves it free
+    // (nSpaceY = height - mark size >= 2 * nOffY), and the historical 1/300 inch
+    // pixel assumes the two pixels of a 300 dpi device.
+    const double nGapPixels = rPixels.valid() ? 1.0 + double(rPixels.dpiY / 300) : 2.0;
     const bool bBelow = bool(eMark & FontEmphasisMark::PosBelow);
-    // OutputDevice::ImplDrawEmphasisMarks() places the mark one visible device
-    // pixel away from the ascent (or descent); a dot is centred in its cell.
-    const double nTop = bBelow ? rMetrics.descent + nGap
-                               : -(rMetrics.ascent + nGap + nSize
-                                   + (eStyle == FontEmphasisMark::Dot ? 0.125 * nHeight : 0.0));
+    double nYOffset = eStyle == FontEmphasisMark::Dot ? 0.125 * nHeight : 0.0;
+    if ((nHeight - nSize) / nPixel >= 2.0 * nGapPixels)
+        nYOffset += nGapPixels * nPixel;
+    // Above the text the mark is placed with its own height in front of the
+    // ascent (vcl::font::EmphasisMark adds nDotSize for that direction only).
+    if (!bBelow)
+        nYOffset += nSize;
+    const double nTop = bBelow ? rMetrics.descent + nYOffset : -(rMetrics.ascent + nYOffset);
 
     basegfx::B2DPolyPolygon aMarks;
     double nX = 0.0;
-    const sal_Int32 nLength = static_cast<sal_Int32>(
-        std::min<size_t>(size_t(rText.getLength()), rCharacterAdvances.size()));
-    for (sal_Int32 i = 0; i < nLength; ++i)
+    const size_t nLength = std::min(rCharacters.size(), rAdvances.size());
+    for (size_t i = 0; i < nLength; ++i)
     {
-        const double nAdvance = rCharacterAdvances[size_t(i)];
-        const sal_Unicode cChar = rText[i];
-        if (cChar != u' ' && cChar != u'\t' && cChar != u'\n' && nAdvance > 0.0)
+        const double nAdvance = rAdvances[i];
+        const OUString& rCharacter = rCharacters[i];
+        // A surrogate pair is one character and gets one mark, centred in the
+        // advance of the pair; spaces and line breaks get none.
+        const bool bSeparator
+            = rCharacter == u" " || rCharacter == u"\t" || rCharacter == u"\n";
+        if (!bSeparator && nAdvance > 0.0)
         {
             basegfx::B2DPolyPolygon aShape = emphasisMarkShape(eStyle, nSize);
             aShape.transform(basegfx::utils::createTranslateB2DHomMatrix(
@@ -2636,12 +3141,13 @@ void MetaFileMapper::Impl::addTextLineAction(const Point& rStart, double nWidth,
     vcl::Font aFontMM;
     if (!fontMetrics(rState, aMetric, aFontMM))
         return;
-    const TextLineMetrics aLineMetrics
-        = textLineMetrics(aMetric, rState.font, decorationPixels(aFontMM));
+    const PixelMetrics aPixels = decorationPixels(aFontMM);
+    const TextLineMetrics aLineMetrics = textLineMetrics(aMetric, rState.font, aPixels);
     const double nOrientation = rState.font.GetOrientation().get() * 0.1 * M_PI / 180.0;
     // OutputDevice::DrawTextLine() always passes bUnderlineAbove = false.
     addTextLines({ { 0.0, nWidth } }, eUnderline, eOverline, eStrikeout, aLineMetrics,
-                 rotationMatrix(nOrientation), toMM(rStart, rState.mapMode), rState, false);
+                 rotationMatrix(nOrientation), toMM(rStart, rState.mapMode), rState, false,
+                 aPixels);
 }
 
 bool MetaFileMapper::Impl::addVerticalTextObject(
@@ -2703,7 +3209,8 @@ bool MetaFileMapper::Impl::addVerticalTextObject(
         // still have to be visited, so this is not a reason to stop.
         if (collectOnly(basegfx::B2DRange(aObject.placement.x, aObject.placement.y,
                                           aObject.placement.x + aObject.placement.width,
-                                          aObject.placement.y + aObject.placement.height)))
+                                          aObject.placement.y + aObject.placement.height),
+                        rState))
         {
             nCumulative += nLength;
             nIndex = nEnd;
@@ -2819,7 +3326,15 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
     if (aText.isEmpty())
         return;
 
-    distributeLigatureAdvances(aCharacters, aCharacterAdvances, *aDevice);
+    distributeLigatureAdvances(aText, aCharacters, aCharacterAdvances, *aDevice,
+                               getBreakIterator());
+    // The glyph outline paths of the shadow, relief and outline effects are
+    // placed with the advances of the run as well; a surrogate pair carries its
+    // advance on its first UTF-16 unit.  Without that the copy used the natural
+    // advances of the font and drifted away from text laid out with a recorded
+    // DX array or STRETCHTEXT.
+    const std::vector<double> aCodeUnitAdvances
+        = toCodeUnitAdvances(aCharacters, aCharacterAdvances);
     double nTextWidth = 0.0;
     for (double nAdvance : aCharacterAdvances)
         nTextWidth += nAdvance;
@@ -2881,7 +3396,7 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
     {
         basegfx::B2DPolyPolygon aCopy;
         const basegfx::B2DPoint aCopyBaseline = rBaseline + aCopyOffset;
-        if (glyphOutlines(rText, aCopyBaseline, rState, aCopy))
+        if (glyphOutlines(rText, aCopyBaseline, rState, aCopy, &aCodeUnitAdvances))
         {
             MapperState aCopyState(rState);
             aCopyState.textColor = aCopyColor;
@@ -2890,7 +3405,7 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
             if (bOutline)
             {
                 // The copy of an outlined run is an outline again, not a fill.
-                addGlyphOutlines(rText, aCopyBaseline, aCopyState);
+                addGlyphOutlines(rText, aCopyBaseline, aCopyState, &aCodeUnitAdvances);
             }
             else
             {
@@ -2909,10 +3424,10 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
     {
         MapperState aOutlineState(rState);
         aOutlineState.textColor = aTextColor;
-        addGlyphOutlines(rText, rBaseline, aOutlineState);
+        addGlyphOutlines(rText, rBaseline, aOutlineState, &aCodeUnitAdvances);
     }
     else if (isSymbolGlyphRun(rFont, aText)
-             && addSymbolOutlines(aText, aCharacterAdvances, rBaseline, aTextState))
+             && addSymbolOutlines(aText, aCodeUnitAdvances, rBaseline, aTextState))
     {
         // The run is a private use symbol glyph (Writer/Impress bullet,
         // Wingdings text) and is now a filled path; see isSymbolGlyphRun().
@@ -2950,12 +3465,12 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
             nMaxX = std::max(nMaxX, aMapped.getX());
             nMaxY = std::max(nMaxY, aMapped.getY());
         }
-        // Shift the local box so that the rotated box starts at the anchor; readers
-        // that clip in local space and readers that clip in page space then both
-        // keep the whole text.  The shift moves the rotated box in page space, so
-        // it has to be rotated back into the local space of the object: the local
-        // geometry has to stay inside [0, width] x [0, height] for readers that
-        // clip before applying the CTM.
+        // Shift the local box so that its rotated page box starts at the
+        // anchor and is exactly the Boundary: page = Boundary.topLeft + CTM *
+        // local then maps the whole run into the Boundary, so a reader that
+        // draws the object inside its Boundary keeps the text.  The shift is
+        // expressed in the local coordinates of the object; the resulting local
+        // box is the pre-image of the Boundary under the CTM.
         const basegfx::B2DPoint aPageShift(nMinX, nMinY);
         const basegfx::B2DPoint aLocalShift = rotationMatrix(-nOrientation) * aPageShift;
 
@@ -3001,7 +3516,8 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
         TextObject aObject;
         aObject.placement = aPlacement;
         if (collectOnly(basegfx::B2DRange(aPlacement.x, aPlacement.y, aPlacement.x + aPlacement.width,
-                                          aPlacement.y + aPlacement.height)))
+                                          aPlacement.y + aPlacement.height),
+                        rState))
             return;
         if (bRtl)
         {
@@ -3049,13 +3565,19 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
     std::vector<std::pair<double, double>> aSegments;
     if (rFont.IsWordLineMode())
     {
-        // VCL underlines every word of the run instead of the whole run.
+        // VCL underlines every word of the run instead of the whole run.  The
+        // words are walked over the merged characters, so a surrogate pair or a
+        // ligature cluster is never split at one of its UTF-16 units and the
+        // space between two words is skipped exactly once.
         double nStart = 0.0;
         double nWidth = 0.0;
-        for (size_t i = 0; i < aCharacterAdvances.size(); ++i)
+        const size_t nLength = std::min(aCharacters.size(), aCharacterAdvances.size());
+        for (size_t i = 0; i < nLength; ++i)
         {
-            const sal_Unicode cChar = aText[i];
-            if (cChar == u' ' || cChar == u'\t')
+            const OUString& rCharacter = aCharacters[i];
+            const bool bSeparator
+                = rCharacter == u" " || rCharacter == u"\t" || rCharacter == u"\n";
+            if (bSeparator)
             {
                 if (nWidth > 0.0)
                     aSegments.emplace_back(nStart, nStart + nWidth);
@@ -3073,11 +3595,12 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
 
     if (!aSegments.empty())
         addTextLines(aSegments, rFont.GetUnderline(), rFont.GetOverline(), rFont.GetStrikeout(),
-                     aLineMetrics, aRotation, rBaseline, aTextState, rFont.IsUnderlineAbove());
+                     aLineMetrics, aRotation, rBaseline, aTextState, rFont.IsUnderlineAbove(),
+                     aPixelMetrics);
 
     if ((rFont.GetEmphasisMark() & FontEmphasisMark::Style) != FontEmphasisMark::NONE)
-        addEmphasisMarks(aText, aCharacterAdvances, aLineMetrics, rFont, aRotation, rBaseline,
-                         aTextState);
+        addEmphasisMarks(aCharacters, aCharacterAdvances, aLineMetrics, rFont, aPixelMetrics,
+                         aRotation, rBaseline, aTextState);
 }
 
 void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState& rState,
@@ -3236,7 +3759,7 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
             const bool bStroke = rLineInfo.GetStyle() != LineStyle::NONE;
             addPath(aGeometry, rState, false, bStroke,
                     toMMLength(rLineInfo.GetWidth(), rState.mapMode, true),
-                    lineDashPattern(rLineInfo, rState.mapMode));
+                    lineDashPattern(rLineInfo, rState.mapMode), lineCapOf(rLineInfo));
             return;
         }
         case MetaActionType::POLYGON:
@@ -3316,7 +3839,7 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
             const bool bStroke = rLineInfo.GetStyle() != LineStyle::NONE;
             addPath(aGeometry, rState, false, bStroke,
                     toMMLength(std::max<double>(1.0, rLineInfo.GetWidth()), rState.mapMode, true),
-                    lineDashPattern(rLineInfo, rState.mapMode));
+                    lineDashPattern(rLineInfo, rState.mapMode), lineCapOf(rLineInfo));
             return;
         }
         case MetaActionType::TEXT:
@@ -3425,14 +3948,43 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
                 rasterizeGradient(rAction, rState);
             return;
         case MetaActionType::GRADIENTEX:
+        {
             // A gradient of its own polygon becomes a path of that polygon with
             // the same shading as a rectangular one.  A stepped or unsupported
             // style keeps the raster fallback, like the rectangular branch.
-            if (addGradientPoly(static_cast<const MetaGradientExAction&>(rAction), rState))
-                gradientExMapped = true;
-            else
-                rasterizeGradient(rAction, rState);
+            switch (addGradientPoly(static_cast<const MetaGradientExAction&>(rAction), rState))
+            {
+                case PolygonGradient::Mapped:
+                    // The path carries the shading, so the rest of the recorded
+                    // sequence (the same shading again, clipped to the polygon)
+                    // must not become a second object.
+                    consumedXgradSequence = true;
+                    return;
+                case PolygonGradient::Empty:
+                    // Nothing of the action is visible.  The repeated shading
+                    // behind it paints the same area, so the whole sequence is
+                    // dropped instead of painting what the clip excludes.
+                    consumedXgradSequence = true;
+                    return;
+                case PolygonGradient::Rasterise:
+                {
+                    // One replay of the action.  The rectangular gradient
+                    // behind it paints the same pixels a second time, so the
+                    // rest of the sequence is dropped when the replay really
+                    // produced an object.
+                    const sal_Int32 nMappedBefore = mapped;
+                    rasterizeGradient(rAction, rState);
+                    if (mapped != nMappedBefore)
+                        consumedXgradSequence = true;
+                    // A replay without an object had nothing drawable of its
+                    // own, so the rest of the recorded sequence stays and its
+                    // rectangular gradient can still paint what the action could
+                    // not.
+                    return;
+                }
+            }
             return;
+        }
         case MetaActionType::HATCH:
         case MetaActionType::MASK:
         case MetaActionType::MASKSCALE:
@@ -3441,7 +3993,8 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
         {
             // The same applies to a hatch, a mask and an embedded EPS: the
             // operation knows the area it affects, the clip only limits it.
-            basegfx::B2DRange aRange = actionTargetRange(rAction, rState.mapMode);
+            basegfx::B2DRange aRange
+                = actionTargetRange(rAction, rState.mapMode, recordedDPIX, recordedDPIY);
             if (!isUsable(aRange) || aRange.isEmpty())
             {
                 if (rAction.GetType() == MetaActionType::EPS)
@@ -3454,7 +4007,25 @@ void MetaFileMapper::Impl::processAction(const MetaAction& rAction, MapperState&
                 }
             }
             GDIMetaFile aSub;
-            aSub.AddAction(rAction.Clone());
+            if (rAction.GetType() == MetaActionType::MASK)
+            {
+                // MetaMaskAction::Execute() derives the destination size from
+                // the bitmap pixels with the DPI of the device it runs on.  On
+                // the 300 dpi replay buffer that is not the recording DPI, so
+                // replay the mask with the size its recording device used.
+                const auto& rMask = static_cast<const MetaMaskAction&>(rAction);
+                Size aLogicalSize;
+                if (maskLogicalSize(rMask.GetBitmap().GetSizePixel(), rState.mapMode,
+                                    recordedDPIX, recordedDPIY, aLogicalSize))
+                {
+                    aSub.AddAction(new MetaMaskScaleAction(rMask.GetPoint(), aLogicalSize,
+                                                           rMask.GetBitmap(), rMask.GetColor()));
+                }
+                else
+                    aSub.AddAction(rAction.Clone());
+            }
+            else
+                aSub.AddAction(rAction.Clone());
             aSub.SetPrefMapMode(rState.mapMode);
             rasterize(aSub, aRange, rState, u"unsupported-action"_ustr);
             return;
@@ -3606,6 +4177,9 @@ void MetaFileMapper::Impl::processActions(const GDIMetaFile& rMetaFile, MapperSt
         return;
     }
     const size_t nStackDepth = stateStack.size();
+    // A nested metafile has its own XGRAD sequences: the flag of the caller must
+    // survive the actions of the nested file.
+    const bool bConsumedBefore = consumedXgradSequence;
     const size_t nCount = rMetaFile.GetActionSize();
     for (size_t i = 0; i < nCount; ++i)
     {
@@ -3615,11 +4189,11 @@ void MetaFileMapper::Impl::processActions(const GDIMetaFile& rMetaFile, MapperSt
         // A gradient of a polygon is handled by its own action; the flag is
         // cleared for every action so that a nested metafile cannot consume the
         // sequence of its parent.
-        gradientExMapped = false;
+        consumedXgradSequence = false;
         processAction(*pAction, rState, nDepth);
-        if (!gradientExMapped)
+        if (!consumedXgradSequence)
             continue;
-        gradientExMapped = false;
+        consumedXgradSequence = false;
         // VCL repeats the shading of a polygon gradient right behind the
         // GRADIENTEX action: a rectangular gradient on the bounding box of the
         // polygon, clipped to the polygon (ClipAndDrawGradientMetafile()).  The
@@ -3639,6 +4213,7 @@ void MetaFileMapper::Impl::processActions(const GDIMetaFile& rMetaFile, MapperSt
         if (nEnd < nCount)
             i = nEnd;
     }
+    consumedXgradSequence = bConsumedBefore;
     stateStack.resize(nStackDepth);
 }
 

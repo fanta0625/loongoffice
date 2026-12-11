@@ -45,14 +45,14 @@ using namespace css;
 
 namespace
 {
-std::string storePage(const GDIMetaFile& rPage)
+std::string storePage(const GDIMetaFile& rPage, sal_Int32 nDPI = 0)
 {
     utl::TempFileNamed aTarget;
     aTarget.EnableKillingFile();
 
     filter::ofd::Package aPackage;
     aPackage.startPage(100.0, 100.0);
-    filter::ofd::MetaFileMapper aMapper(aPackage, 0, 100.0, 100.0);
+    filter::ofd::MetaFileMapper aMapper(aPackage, 0, 100.0, 100.0, nDPI, nDPI);
     aMapper.map(rPage);
     aPackage.endPage();
 
@@ -277,6 +277,31 @@ Bitmap alphaBitmap()
     return Bitmap(aColors, aMask);
 }
 
+/** Eight columns of colour with a per-column alpha channel, so a crop can be
+    checked against the alpha of the column that stays visible. */
+Bitmap alphaStripBitmap()
+{
+    Bitmap aColors(Size(8, 4), vcl::PixelFormat::N24_BPP);
+    {
+        BitmapScopedWriteAccess aAccess(aColors);
+        for (tools::Long y = 0; y < 4; ++y)
+            for (tools::Long x = 0; x < 8; ++x)
+                aAccess->SetPixel(y, x, stripColor(x));
+    }
+    AlphaMask aMask(Size(8, 4));
+    {
+        BitmapScopedWriteAccess aAccess(aMask);
+        for (tools::Long y = 0; y < 4; ++y)
+        {
+            aAccess->SetPixel(y, 0, BitmapColor(sal_uInt8(96)));
+            for (tools::Long x = 1; x < 7; ++x)
+                aAccess->SetPixel(y, x, BitmapColor(sal_uInt8(255)));
+            aAccess->SetPixel(y, 7, BitmapColor(sal_uInt8(160)));
+        }
+    }
+    return Bitmap(aColors, aMask);
+}
+
 void checkPixel(Bitmap aBitmap, tools::Long nX, tools::Long nY, const Color& rExpected, int nLine,
                 const char* pWhat)
 {
@@ -297,10 +322,13 @@ void checkPixel(Bitmap aBitmap, tools::Long nX, tools::Long nY, const Color& rEx
 #define CHECK_PIXEL(bmp, x, y, expected) checkPixel((bmp), (x), (y), (expected), __LINE__, #expected)
 
 GDIMetaFile recordPage(const std::function<void(VirtualDevice&)>& rDraw,
-                       const MapMode& rMapMode = MapMode(MapUnit::Map100thMM))
+                       const MapMode& rMapMode = MapMode(MapUnit::Map100thMM),
+                       sal_Int32 nDPI = 0)
 {
     ScopedVclPtrInstance<VirtualDevice> aDevice;
     aDevice->SetOutputSizePixel(Size(400, 400));
+    if (nDPI > 0)
+        aDevice->SetReferenceDevice(nDPI, nDPI);
 
     GDIMetaFile aPage;
     aPage.Record(aDevice.get());
@@ -395,6 +423,10 @@ public:
     void testScalePartNegativeDestVertical();
     void testScalePartSourceOutsideBitmap();
     void testScalePartNegativeDestSourceOutsideBitmap();
+    void testScalePartSourceOutsideAtRecordingDpi();
+    void testScalePartSourceOutsideMirroredAtRecordingDpi();
+    void testScalePartOtherAxisOutsideAtRecordingDpi();
+    void testScalePartAlphaSourceOutsideAtRecordingDpi();
     void testBitmapWithMapModeOrigin();
     void testRotatedBitmap();
     void testRotatedClippedBitmap();
@@ -413,6 +445,10 @@ public:
     CPPUNIT_TEST(testScalePartNegativeDestVertical);
     CPPUNIT_TEST(testScalePartSourceOutsideBitmap);
     CPPUNIT_TEST(testScalePartNegativeDestSourceOutsideBitmap);
+    CPPUNIT_TEST(testScalePartSourceOutsideAtRecordingDpi);
+    CPPUNIT_TEST(testScalePartSourceOutsideMirroredAtRecordingDpi);
+    CPPUNIT_TEST(testScalePartOtherAxisOutsideAtRecordingDpi);
+    CPPUNIT_TEST(testScalePartAlphaSourceOutsideAtRecordingDpi);
     CPPUNIT_TEST(testBitmapWithMapModeOrigin);
     CPPUNIT_TEST(testRotatedBitmap);
     CPPUNIT_TEST(testRotatedClippedBitmap);
@@ -684,6 +720,153 @@ void ImageMappingTest::testScalePartNegativeDestSourceOutsideBitmap()
     // Mirrored: the right edge of the box shows the first column.
     CHECK_PIXEL(aResource, 0, 0, stripColor(7));
     CHECK_PIXEL(aResource, 7, 0, stripColor(0));
+}
+
+/** The DPI of the recording device decides where a source rectangle that
+    reaches beyond the bitmap stays visible.  VCL computes the destination box
+    in whole device pixels with (dest - 1) / (src - 1), so a 2 px wide source
+    at x = -1 keeps only its first column and that column lands on the last of
+    the 100 destination pixels, not on half of the box.  Otherwise the rest of
+    the action is identical to the BMPSCALEPART case above. */
+void ImageMappingTest::testScalePartSourceOutsideAtRecordingDpi()
+{
+    constexpr sal_Int32 constDPI = 720;
+    constexpr double constTargetMM = 3.53; // 353 units, 100 px at 720 dpi
+    const std::string aPackage = storePage(
+        recordPage(
+            [&](VirtualDevice& rDevice) {
+                rDevice.DrawBitmap(Point(5000, 2000), Size(353, 353), Point(-1, 0), Size(2, 4),
+                                   stripBitmap());
+            },
+            MapMode(MapUnit::Map100thMM), constDPI),
+        constDPI);
+    CPPUNIT_ASSERT(!aPackage.empty());
+
+    // VCL ground truth: the same call painted at the recording resolution.  The
+    // source column outside the bitmap is discarded and the remaining column is
+    // drawn on the last of the 100 destination pixels.
+    {
+        ScopedVclPtrInstance<VirtualDevice> aReference;
+        aReference->SetReferenceDevice(constDPI, constDPI);
+        aReference->SetOutputSizePixel(Size(1600, 1600));
+        aReference->EnableOutput(true);
+        aReference->SetMapMode(MapMode(MapUnit::Map100thMM));
+        aReference->DrawBitmap(Point(5000, 2000), Size(353, 353), Point(-1, 0), Size(2, 4),
+                               stripBitmap());
+        // Read the device pixels, not page units.
+        aReference->SetMapMode(MapMode(MapUnit::MapPixel));
+        Bitmap aPainted = aReference->GetBitmap(Point(0, 0), Size(1600, 1600));
+        CPPUNIT_ASSERT(!aPainted.IsEmpty());
+        const tools::Long nDestX = basegfx::fround<tools::Long>(5000.0 * constDPI / 2540.0);
+        const tools::Long nDestY = basegfx::fround<tools::Long>(2000.0 * constDPI / 2540.0);
+        {
+            BitmapScopedReadAccess aAccess(aPainted);
+            const Color aUnpainted = aAccess->GetPixel(nDestY, nDestX);
+            CPPUNIT_ASSERT(aUnpainted != stripColor(0));
+        }
+        CHECK_PIXEL(aPainted, nDestX + 99, nDestY, stripColor(0));
+        CHECK_PIXEL(aPainted, nDestX + 99, nDestY + 99, stripColor(0));
+    }
+
+    const ImageObject aObject = singleImage(aPackage);
+    CHECK_BOUNDARY(aObject, 50.0 + 0.99 * constTargetMM, 20.0, 0.01 * constTargetMM,
+                   constTargetMM);
+    CHECK_CTM(aObject, 0.01 * constTargetMM, 0.0, 0.0, constTargetMM);
+
+    Bitmap aResource = imageResource(aPackage, aObject.resourceId);
+    CHECK_RESOURCE_SIZE(aResource, 1, 4);
+    CHECK_PIXEL(aResource, 0, 0, stripColor(0));
+    CHECK_PIXEL(aResource, 0, 3, stripColor(0));
+}
+
+/** Mirrored destination with the same source: the visible column is the first
+    one of the source, and it stays at the left edge of the expanded box.  The
+    outer box must not lose the 1/100 mm that the old inclusive rectangle
+    conversion dropped. */
+void ImageMappingTest::testScalePartSourceOutsideMirroredAtRecordingDpi()
+{
+    constexpr sal_Int32 constDPI = 720;
+    constexpr double constTargetMM = 3.53;
+    const std::string aPackage = storePage(
+        recordPage(
+            [&](VirtualDevice& rDevice) {
+                rDevice.DrawBitmap(Point(5000, 2000), Size(-353, 353), Point(-1, 0), Size(2, 4),
+                                   stripBitmap());
+            },
+            MapMode(MapUnit::Map100thMM), constDPI),
+        constDPI);
+    CPPUNIT_ASSERT(!aPackage.empty());
+
+    const ImageObject aObject = singleImage(aPackage);
+    CHECK_BOUNDARY(aObject, 50.0 - constTargetMM, 20.0, 0.01 * constTargetMM, constTargetMM);
+    CHECK_CTM(aObject, 0.01 * constTargetMM, 0.0, 0.0, constTargetMM);
+    // The visible column sits at the left edge of the expanded box; the box
+    // itself still ends at the recorded point without the former one-unit bias.
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(50.0 - constTargetMM + 0.01 * constTargetMM,
+                                 aObject.x + aObject.width, 0.005);
+
+    Bitmap aResource = imageResource(aPackage, aObject.resourceId);
+    CHECK_RESOURCE_SIZE(aResource, 1, 4);
+    CHECK_PIXEL(aResource, 0, 0, stripColor(0));
+}
+
+/** A source rectangle that reaches above the bitmap: the cropped row stays on
+    the last destination row and the same (dest - 1) / (src - 1) factor shrinks
+    the height to the one visible pixel. */
+void ImageMappingTest::testScalePartOtherAxisOutsideAtRecordingDpi()
+{
+    constexpr sal_Int32 constDPI = 720;
+    constexpr double constTargetMM = 3.53;
+    const std::string aPackage = storePage(
+        recordPage(
+            [&](VirtualDevice& rDevice) {
+                rDevice.DrawBitmap(Point(5000, 2000), Size(353, 353), Point(0, -1), Size(4, 2),
+                                   verticalStripBitmap());
+            },
+            MapMode(MapUnit::Map100thMM), constDPI),
+        constDPI);
+    CPPUNIT_ASSERT(!aPackage.empty());
+
+    const ImageObject aObject = singleImage(aPackage);
+    CHECK_BOUNDARY(aObject, 50.0, 20.0 + 0.99 * constTargetMM, constTargetMM,
+                   0.01 * constTargetMM);
+    CHECK_CTM(aObject, constTargetMM, 0.0, 0.0, 0.01 * constTargetMM);
+
+    Bitmap aResource = imageResource(aPackage, aObject.resourceId);
+    CHECK_RESOURCE_SIZE(aResource, 4, 1);
+    CHECK_PIXEL(aResource, 0, 0, stripColor(0));
+    CHECK_PIXEL(aResource, 3, 0, stripColor(0));
+}
+
+/** The cropped column keeps its alpha channel; the source rectangle discards
+    the opaque columns and leaves the first one with its 96/255 alpha. */
+void ImageMappingTest::testScalePartAlphaSourceOutsideAtRecordingDpi()
+{
+    constexpr sal_Int32 constDPI = 720;
+    constexpr double constTargetMM = 3.53;
+    const std::string aPackage = storePage(
+        recordPage(
+            [&](VirtualDevice& rDevice) {
+                rDevice.DrawBitmap(Point(5000, 2000), Size(353, 353), Point(-1, 0), Size(2, 4),
+                                   alphaStripBitmap());
+            },
+            MapMode(MapUnit::Map100thMM), constDPI),
+        constDPI);
+    CPPUNIT_ASSERT(!aPackage.empty());
+
+    const ImageObject aObject = singleImage(aPackage);
+    CHECK_BOUNDARY(aObject, 50.0 + 0.99 * constTargetMM, 20.0, 0.01 * constTargetMM,
+                   constTargetMM);
+
+    Bitmap aResource = imageResource(aPackage, aObject.resourceId);
+    CHECK_RESOURCE_SIZE(aResource, 1, 4);
+    CPPUNIT_ASSERT(aResource.HasAlpha());
+    CHECK_PIXEL(aResource, 0, 0, stripColor(0));
+    AlphaMask aMask = aResource.CreateAlphaMask();
+    CPPUNIT_ASSERT(!aMask.IsEmpty());
+    BitmapScopedReadAccess aAccess(aMask.GetBitmap());
+    CPPUNIT_ASSERT_EQUAL(sal_uInt8(96), aAccess->GetPixel(0, 0).GetBlue());
+    CPPUNIT_ASSERT_EQUAL(sal_uInt8(96), aAccess->GetPixel(0, 3).GetBlue());
 }
 
 /** A rotated bitmap is not recorded as a rotation: VCL pre-rotates the pixels

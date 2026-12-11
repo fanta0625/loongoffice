@@ -245,14 +245,16 @@ struct LinkAnnot
 
 /** Writes an OFD package (OFD.xml, document part, page content and resources).
 
-    The package is assembled in memory and written to the target in one step, so
-    an existing target file stays intact when writing fails or is cancelled.
+    The package is written to a temporary file in one step: the parts are
+    streamed out while they are built, and the target is only replaced after the
+    whole container was written, so an existing target file stays intact when
+    writing fails or is cancelled.
 
     The DocInfo of OFD.xml carries the metadata of the document.  A property that
     is empty (or only whitespace) is not written at all, because an empty
     element would make readers show an empty value instead of none.  The DocID
-    is derived from the content of the package, see the comment of the
-    implementation. */
+    is a content derived version 3 UUID in the 32 character text form the
+    standard asks for, see the comment of the implementation. */
 class SAL_DLLPUBLIC Package
 {
 public:
@@ -272,10 +274,14 @@ public:
     void setCreator(const OUString& rCreator);
     void setAuthor(const OUString& rAuthor);
     void setSubject(const OUString& rSubject);
-    /** Keywords of the document as one string; OFD.xml keeps them in a single
-        text node, so a caller joins its keyword list the way the PDF export
-        does. */
-    void setKeywords(const OUString& rKeywords);
+    /** Keywords of the document, one OFD Keyword element each.
+
+        The standard keeps the keywords as a list of Keyword nodes, so a caller
+        passes its keyword list as it is: a comma inside one keyword stays part
+        of that keyword and does not separate two of them.  An empty keyword (or
+        one that is only whitespace) is dropped, an empty list writes no element
+        at all. */
+    void setKeywords(std::vector<OUString> aKeywords);
 
     /** Starts a new page whose PhysicalBox is widthMM x heightMM. */
     void startPage(double widthMM, double heightMM);

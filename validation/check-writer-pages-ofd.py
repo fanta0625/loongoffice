@@ -14,18 +14,28 @@ page and verifies the structure the sample asks for:
   has the same pages as the OFD, so the checker accepts both: pages are compared
   one to one when the PDF has the empty page as well,
 * the paper size and orientation of every page (``PhysicalBox`` against the PDF
-  ``MediaBox``) and the size of the empty page (Writer reports the size of the
-  *next* page for an empty page, because that is what
-  ``SwViewShell::GetPageSize()`` does),
+  ``MediaBox``; a PDF page without a ``MediaBox`` fails) and the size of the
+  empty page (Writer reports the size of the *next* page for an empty page,
+  because that is what ``SwViewShell::GetPageSize()`` does),
 * the header and the footer of every page: the page style's first page, left
-  page and right page variants, their position against the PDF word boxes and
-  the page number field of the footer,
+  page and right page variants (including a plain right page that is neither
+  the first page of the style run nor a right-only page style), their position
+  against the PDF word boxes and the page number field of the footer,
 * the left text edge of every page, which follows the margins of the page style
   and the mirrored left/right margins of the main page style,
+* the page of every body marker (``MARKER_PAGES``): the marker is on its page
+  and on no other page, and the reference PDF carries the same marker on the
+  page the exports are mapped to,
 * the two column section: the column break that starts the second column, the
   column pitch of the page, the vertical column separator and the order of the
   section paragraphs,
-* that the empty page carries no object at all.
+* that the empty page carries no object at all,
+* the first/last page flags the export passes to the module's ``render()``.  The
+  acceptance run exports with ``LO_OFD_DEBUG=1`` and passes the debug log with
+  ``--export-log``; the checker then requires one ``render page`` line per page,
+  the first page with ``first=true`` and ``last=false``, the last page with
+  ``first=false`` and ``last=true`` and every other page with both false.  An
+  export with a wrong flag (for example ``IsLastPage`` never set) fails.
 
 When ``render-dir`` is given it must contain ``ofd/page-N.png`` and
 ``pdf/page-N.png`` (96 dpi renders of the same pages); the checker then reports
@@ -35,6 +45,7 @@ the page box and the glyph positions differently), so a missing header, a
 shifted column or a wrong paper size shows up while antialiasing differences do
 not.
 """
+import argparse
 import re
 import subprocess
 import sys
@@ -54,11 +65,32 @@ EXPECTED_PAGES = [
     ('A5 portrait', 148.0, 210.0, 'HEADER-LEFTONLY', 'FOOTER-LEFTONLY', 12.0, False),
     ('A4 portrait', 210.0, 297.0, 'HEADER-COL2', 'FOOTER-COL2', 25.0, False),
     ('A4 portrait', 210.0, 297.0, 'HEADER-FIRST', 'FOOTER-FIRST', 20.0, False),
+    # A plain right page of the main mirrored page style: not the first page of
+    # the style run and not a right-only page style, so the header/footer are
+    # the right variants and the mirrored margins put the body at 2.5 cm.
+    ('A4 portrait', 210.0, 297.0, 'HEADER-R', 'FOOTER-R', 25.0, False),
 ]
 
 # The single word markers of the body, in the order they appear in the document.
 BODY_MARKERS = ['MARK-P1', 'MARK-P2', 'MARK-LAND', 'LAND-FILLER', 'MARK-A5',
-                'MARK-A3', 'MARK-RIGHTONLY', 'MARK-LEFTONLY', 'MARK-COLS', 'MARK-END']
+                'MARK-A3', 'MARK-RIGHTONLY', 'MARK-LEFTONLY', 'MARK-COLS', 'MARK-END',
+                'MARK-RIGHT']
+
+# The page every body marker belongs to (1 based, the page list above).  A
+# marker that moves to another page fails, even when the page count is right.
+MARKER_PAGES = {
+    'MARK-P1': 1,
+    'MARK-P2': 2,
+    'MARK-LAND': 3,
+    'LAND-FILLER': 3,
+    'MARK-A5': 4,
+    'MARK-A3': 5,
+    'MARK-RIGHTONLY': 7,
+    'MARK-LEFTONLY': 8,
+    'MARK-COLS': 9,
+    'MARK-END': 10,
+    'MARK-RIGHT': 11,
+}
 
 # The two column pages: page index (1 based), paragraph marker, number of
 # paragraphs, column gap in mm, left text edge in mm, text width in mm.  The
@@ -166,6 +198,56 @@ def pdf_word(words, token):
     return None
 
 
+def check_export_flags(path, pages):
+    """Checks the first/last page flags the export passed to render().
+
+    The export writes one line per rendered page when ``LO_OFD_DEBUG`` is set:
+
+        ofd-export: render page 1/11 (renderer 0), first=true, last=false
+
+    The notes pass of a presentation appends `` (notes)`` and is ignored: the
+    sample is a text document and has no notes pass.
+    """
+    failures = []
+    try:
+        with open(path, encoding='utf-8', errors='replace') as stream:
+            lines = stream.readlines()
+    except OSError as error:
+        return [f'export log {path} is not readable ({error})']
+    calls = []
+    pattern = re.compile(r'^ofd-export: render page (\d+)/(\d+) '
+                         r'\(renderer \d+\), first=(true|false), last=(true|false)')
+    for line in lines:
+        line = line.rstrip('\n')
+        if '(notes)' in line:
+            continue
+        match = pattern.match(line)
+        if match:
+            calls.append((int(match.group(1)), int(match.group(2)),
+                          match.group(3) == 'true', match.group(4) == 'true'))
+    print(f'export render flags: {len(calls)} call(s) in {path}')
+    if len(calls) != pages:
+        failures.append(f'export log: {len(calls)} render call(s) for {pages} page(s)')
+        return failures
+    if calls[0][1] != pages:
+        failures.append(f'export log: the render calls announce {calls[0][1]} page(s) '
+                        f'instead of {pages}')
+    for index, (page, count, first, last) in enumerate(calls, start=1):
+        expected_first = page == 1
+        expected_last = page == pages
+        print(f'  render {page}/{count}: first={str(first).lower()} '
+              f'last={str(last).lower()}')
+        if page != index:
+            failures.append(f'export log: render call {index} is for page {page}')
+        if first != expected_first:
+            failures.append(f'export log: page {page} has first={str(first).lower()}, '
+                            f'expected {str(expected_first).lower()}')
+        if last != expected_last:
+            failures.append(f'export log: page {page} has last={str(last).lower()}, '
+                            f'expected {str(expected_last).lower()}')
+    return failures
+
+
 def compare_render(directory, mapping):
     try:
         import numpy as np
@@ -188,7 +270,8 @@ def compare_render(directory, mapping):
             continue
         a = np.asarray(ofd).astype(int) < 200
         b = np.asarray(pdf).astype(int) < 200
-        kernel = ImageFilter.MaxFilter(5)
+        # One device pixel of movement is the rounding of the two renderers.
+        kernel = ImageFilter.MaxFilter(3)
         grown_a = np.asarray(Image.fromarray((a * 255).astype('uint8')).filter(kernel)) > 0
         grown_b = np.asarray(Image.fromarray((b * 255).astype('uint8')).filter(kernel)) > 0
         total = ofd.size[0] * ofd.size[1]
@@ -200,9 +283,56 @@ def compare_render(directory, mapping):
     return worst
 
 
+def check_marker_pages(page_texts, ofd_to_pdf, reference_pages):
+    """The page of every body marker, in the OFD and in the reference PDF.
+
+    ``page_texts`` is the list of ``(text, boundary)`` lists of the OFD pages,
+    ``ofd_to_pdf`` maps an OFD page to the PDF page (1 based) and
+    ``reference_pages`` holds the PDF words per page.  Returns the failures, the
+    markers in document order and the pages every marker was found on.
+    """
+    failures = []
+    seen = []
+    marker_pages = {}
+    for page_index, texts in enumerate(page_texts, start=1):
+        for text, _ in texts:
+            for token in BODY_MARKERS:
+                # A whole word match: MARK-RIGHT must not match MARK-RIGHTONLY.
+                if re.search(r'(?<![\w-])' + re.escape(token) + r'(?![\w-])', text):
+                    marker_pages.setdefault(token, []).append(page_index)
+                    if token not in seen:
+                        seen.append(token)
+    if seen != BODY_MARKERS:
+        failures.append(f'body marker order {seen} != {BODY_MARKERS}')
+    for token, page in MARKER_PAGES.items():
+        pages = marker_pages.get(token, [])
+        if not pages:
+            failures.append(f'body marker {token} missing')
+        elif pages != [page]:
+            failures.append(f'body marker {token} on page(s) {pages} instead of {page}')
+    # The reference PDF has to carry the same marker on the mapped page, so a
+    # marker that only exists in the OFD (or a lost paragraph in the PDF) fails.
+    for token, page in MARKER_PAGES.items():
+        if page not in ofd_to_pdf or ofd_to_pdf[page] > len(reference_pages):
+            continue
+        words = reference_pages[ofd_to_pdf[page] - 1]
+        if not pdf_word(words, token):
+            failures.append(f'the PDF page {ofd_to_pdf[page]} does not carry the '
+                            f'marker {token}')
+    return failures, seen, marker_pages
+
+
 def main():
-    exported, reference = sys.argv[1:3]
-    render = sys.argv[3] if len(sys.argv) > 3 else None
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('ofd')
+    parser.add_argument('pdf')
+    parser.add_argument('render', nargs='?',
+                        help='directory with ofd/page-N.png and pdf/page-N.png')
+    parser.add_argument('--export-log',
+                        help='LO_OFD_DEBUG=1 log of the export, to check the '
+                             'first/last page flags of the render calls')
+    args = parser.parse_args()
+    exported, reference, render = args.ofd, args.pdf, args.render
     contents = page_contents(exported)
     reference_pages = pdf_pages(reference)
     failures = []
@@ -257,6 +387,8 @@ def main():
                         or abs(box[3] - pdf_height) > SIZE_TOLERANCE):
                     failures.append(f'page {index}: OFD {box[2]:.2f} x {box[3]:.2f} mm, '
                                     f'PDF {pdf_width:.2f} x {pdf_height:.2f} mm')
+            else:
+                failures.append(f'page {index}: the PDF page has no MediaBox')
 
         if is_empty:
             if texts or paths or objects(content, 'ImageObject'):
@@ -294,6 +426,12 @@ def main():
                 print(f'      {kind}: "{token}" at {boundary[0]:.2f}/'
                       f'{ofd_centre:.2f} mm, PDF {expected_box[0]:.2f}/'
                       f'{pdf_centre:.2f} mm')
+            elif index in ofd_to_pdf:
+                # The reference PDF draws the same header/footer; a missing one
+                # means the page style (or the sample) is wrong.
+                failures.append(f'page {index}: the PDF page '
+                                f'{ofd_to_pdf[index]} does not carry the {kind} '
+                                f'"{token}"')
 
         # The page number field of the footer counts the physical pages, so it is
         # the page index of the OFD page.
@@ -326,15 +464,15 @@ def main():
                       f'(page style margin {margin} mm)')
 
     # The order of the body markers has to be the document order.
-    seen = []
-    for texts in page_texts:
-        for text, _ in texts:
-            for token in BODY_MARKERS:
-                if text.strip().startswith(token) and token not in seen:
-                    seen.append(token)
-    print('body markers:', ', '.join(seen))
-    if seen != BODY_MARKERS:
-        failures.append(f'body marker order {seen} != {BODY_MARKERS}')
+    marker_failures, seen, marker_pages = check_marker_pages(page_texts, ofd_to_pdf,
+                                                             reference_pages)
+    print('body markers:', ', '.join(f'{token} on page {marker_pages[token][0]}'
+                                     for token in seen))
+    failures.extend(marker_failures)
+
+    # The first/last page flags the export passed to the module's render().
+    if args.export_log:
+        failures.extend(check_export_flags(args.export_log, len(contents)))
 
     # The two column pages: the column break starts the second column at the top,
     # the column pitch follows from the text width and the column gap, and the

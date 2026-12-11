@@ -58,6 +58,8 @@ GUI 有两个入口，都走上面同一个过滤器：
 4. 在同一个 `VirtualDevice` 上 `GDIMetaFile::Record()` 后再 `render(i)`。模块实际绘制到该设备，`VclMetafileProcessor2D` 把 drawinglayer 图元记录为 VCL metafile 动作，单位跟随模块设置的 `MapUnit::Map100thMM`（Writer 走 `SwViewShell::InitPrt()`，单位是 twip，映射器按 metafile 里的 `MAPMODE` 动作换算）。
 5. 逐页把 metafile 动作映射为 OFD 对象，交给 `filter::ofd::Package`。
 
+调用方给了 `PageRange` 时，谁选页取决于模块：Calc 在 `FillRenderMarkData()` 里自己按范围分页（过滤器不再二次筛选，否则会丢掉模块已经选好的页）；Writer 的分页不读这个选项（PDF 导出也是自己按范围取页），所以过滤器按同一套 1 起页号枚举出要渲染的 renderer 列表，并拿这个“输出页序号”而不是 renderer 下标去读模块记录的导航数据（见「PDF 导出数据的接线」）。
+
 除 `RenderDevice` 外，渲染选项按模块补齐，通用映射仍留在共享后端：
 
 | 选项 | 值 | 原因 |
@@ -84,7 +86,7 @@ GUI 有两个入口，都走上面同一个过滤器：
 | `PrintContent` | 不传（= `0`） | `0` 全部工作表、`1` 选中的工作表、`2` 选中的单元格（与打印对话框的“打印内容”下拉框一致，Calc 在 `FillRenderMarkData()` 里读）。`2` 需要同时给 `Selection`；`1` 需要 `View`（见下），否则按全部工作表导出。 |
 | `IsOnlySelectedSheets` | 不传（= `false`） | 只打印选中的工作表（`PrintContent=1` 的旧写法）；同样需要 `View`。`PrintContent` 优先。 |
 | `PrintRange` | 不传（= `0`） | 打印对话框“打印范围”的单选：`0` 全部页、`1` 指定页。缺省 `0`。 |
-| `PageRange` | 不传（= 全部页） | “页”编辑框的内容，如 `2-3`、`1,3-5`，1 起的物理页号（跨工作表连续编号）。给了 `PageRange` 而没给 `PrintRange` 时，过滤器自己补 `PrintRange=1`，否则 Calc 会忽略页范围（见下）。 |
+| `PageRange` | 不传（= 全部页） | “页”编辑框的内容，如 `2-3`、`1,3-5`，1 起的页号。Calc 用它作为跨工作表连续编号的物理页号；给了 `PageRange` 而没给 `PrintRange` 时，过滤器自己补 `PrintRange=1`，否则 Calc 会忽略页范围（见下）。**Writer** 的分页不读它（PDF 导出也是自己按页范围取页），所以过滤器按同一套页号（1 起、与 PDF 导出相同）在本层选页：只渲染并写出范围内的页，`IsFirstPage`/`IsLastPage` 按输出页而不是文档页标记；范围选不到任何页时以 `page-count` 阶段失败。 |
 | `EvenOdd` | 不传（= `0`） | `0` 不分奇偶、`1` 只打奇数页、`2` 只打偶数页。与页范围同时给出时 Calc 只按奇偶取页（打印对话框同样如此）。 |
 | `SinglePageSheets` | 不传（= `false`） | 每张表一张页：`getRendererCount()` 返回工作表数，页尺寸是该表打印区域的大小，页眉页脚不打印。隐藏工作表也**会**被打印（与 PDF 导出相同）。 |
 | `IsSuppressEmptyPages` | 不传（= `true`） | 是否跳过完全空白的打印页（`SkipEmpty`）。 |
@@ -97,6 +99,8 @@ GUI 有两个入口，都走上面同一个过滤器：
 ### Impress 的分页器属性
 
 sd 的 `getRenderer()` 除了 `PageSize` 还报告 `IsExcluded`（该页是否为隐藏幻灯片，`getRendererCount()` 的页数包含隐藏页）。过滤器只对同时报告 `IsExcluded` 与 `ExportHiddenSlides` 的模块做跳页，其他模块没有这个属性，行为不变。sd 的 `render()` 收到 `ExportHiddenSlides = true` 时才会绘制隐藏页（PDF 导出把同一决定放在 `PDFExtOutDevData::GetIsExportHiddenSlides()` 里）。
+
+**选区的 renderer 序号不是页码。** 选区的 `getRendererCount()` 是 1，这个 0 号 renderer 不是文档的第 1 页：`sd` 把选中的形状按它们所在页的坐标画成输出的一页（`DrawMarkedObj()`，不平移），所以 `getRenderer(0)` 的 `PageSize` 取**承载这些形状的那页**的纸张（`PerPageSize=true` 时），并且**不报告 `IsExcluded`**（选区不是隐藏页）；`render()` 也不拿第 1 页的隐藏状态去跳过一个选区。文档本身的导出不变：序号仍是页号（`IsExcluded`、纸张都按该页）。
 
 ### 演示文稿的备注页
 
@@ -182,17 +186,17 @@ Calc 的原生打印语义因此原样保留（与 PDF 导出走同一条路径�
 | 阴影 / 浮雕（`Font::IsShadow`、`GetRelief`） | 偏移的字形轮廓 `PathObject` | 用 `GetTextOutlines()` 画偏移副本并填充，正文仍是可选中的 `TextObject`，不重复选中的文字 |
 | `TEXTLINE`（`OutputDevice::DrawTextLine()`） | `PathObject` | 动作自带位置和宽度，装饰几何与字体属性走同一条路径 |
 | `TEXTFILLCOLOR`（文字背景） | `PathObject`（填充） | 文字背景有两个来源，VCL 只用其中一个：`MetaTextFillColorAction` 的设置态（`SetTextFillColor()` 带参）和 `FONT` 动作里的字体填充色（`Font::IsTransparent()` 为假时的 `GetFillColor()`，Calc/Impress 的字符背景就走这条）。两者都在文字之前画升部到降部的背景矩形，每个 run 只画一次；未设置或 `SetTextFillColor()` 无参数时不画。Writer 的字符高亮/底纹由 `SwTextPaintInfo::DrawBackBrush()` 自己 `DrawRect`、字体填充色保持透明，因此不会重复 |
-| `POLYLINE` / `POLYGON` / `POLYPOLYGON` / `RECT` / `ROUNDRECT` / `ELLIPSE` / `LINE` | `PathObject` | 贝塞尔段写 `B`，闭合写 `C`；线宽 0 视为 hairline |
-| `BMPSCALE` / `BMPEXSCALE` / `BMPSCALEPART` / `BMPEXSCALEPART` / `BMP` / `BMPEX` | `ImageObject` | 图片按 PNG 写入资源；`CTM` 为单位方块到目标框的缩放；交集裁剪先按裁剪区裁切位图再定位。VCL 用负的目标宽高表示镜像（`AdjustTwoRect`），映射时按同一翻转换算裁剪区并把位图翻转，OFD 侧不使用负 `CTM`；目标框由记录的点与尺寸直接构成（`toMMBox()`，负宽高向点的左侧/上方展开），不走 `tools::Rectangle(point, size)` 的闭区间右边界，否则镜像图片的框会窄两个逻辑单位。`BMP*SCALEPART` 的源矩形按 `AdjustTwoRect()` 的语义处理：源超出位图时裁到位图，并把目标框按裁掉的**比例**缩小（镜像时左右互换），否则可见像素会被拉伸铺满整个目标框。旋转不写进 `CTM`：VCL 记录旋转图片时已经把它栅格化成旋转后的位图（`OutputDevice::DrawTransformedBitmapEx()`），所以 OFD 里是一张轴对齐的 PNG（四周透明），任意角度的清晰度由记录时的源像素分辨率决定，90/180/270 度与镜像在像素上是无损的 |
+| `POLYLINE` / `POLYGON` / `POLYPOLYGON` / `RECT` / `ROUNDRECT` / `ELLIPSE` / `LINE` | `PathObject` | 贝塞尔段写 `B`，闭合写 `C`；线宽 0 视为 hairline。`POLYLINE` 与 `LINE` 的 `LineInfo` 线型写成 `DashPattern`：虚线/点线的段长按 map mode 的**精确比例**换算成毫米，不先把小数逻辑单位取整（1/100 mm 录制里 0.4 与 0.45 的段长是 0.004 与 0.0045 mm，取整会让整条线变成实线）；`LineInfo::GetLineCap()` 写成 `Cap="Butt"/"Round"/"Square"`，因为 VCL 画粗虚线时也按记录在 `LineInfo` 里的线帽收尾。`LineInfo` 的 Join 不映射（见「已知限制」） |
+| `BMPSCALE` / `BMPEXSCALE` / `BMPSCALEPART` / `BMPEXSCALEPART` / `BMP` / `BMPEX` | `ImageObject` | 图片按 PNG 写入资源；`CTM` 为单位方块到目标框的缩放；交集裁剪先按裁剪区裁切位图再定位。VCL 用负的目标宽高表示镜像（`AdjustTwoRect`），映射时按同一翻转换算裁剪区并把位图翻转，OFD 侧不使用负 `CTM`；目标框由记录的点与尺寸直接构成（`toMMBox()`，负宽高向点的左侧/上方展开），不走 `tools::Rectangle(point, size)` 的闭区间右边界，否则镜像图片的框会窄两个逻辑单位。`BMP*SCALEPART` 的源矩形按 `AdjustTwoRect()` 的语义处理：源超出位图时裁到位图，并按 VCL 的**设备像素**重算目标框（源/目标像素区间是闭区间，用 `(dest-1)/(src-1)`；镜像时先按镜像坐标取源、再把裁出的像素翻转），因此可见像素落在 VCL 实际绘制的位置，而不是按比例拉伸；记录 DPI 未知时保留早期的比例换算。旋转不写进 `CTM`：VCL 记录旋转图片时已经把它栅格化成旋转后的位图（`OutputDevice::DrawTransformedBitmapEx()`），所以 OFD 里是一张轴对齐的 PNG（四周透明），任意角度的清晰度由记录时的源像素分辨率决定，90/180/270 度与镜像在像素上是无损的 |
 | `WALLPAPER`（纯色） | `PathObject` | 页面底色 |
 | `CLIPREGION` / `ISECTRECTCLIPREGION` / `ISECTREGIONCLIPREGION` / `MOVECLIPREGION` | `Clips` | 裁剪在页面坐标维护，写对象时反变换到对象局部坐标；覆盖整个对象或整页的裁剪不写出 |
 | `Transparent`（单多边形 + 百分比） | `PathObject` + `Alpha` | 透明度可表达 |
-| `FLOATTRANSPARENT` + 均匀遮罩 | 子对象 + `Alpha` | 遮罩按 VCL 语义取灰度的亮度（亮度×强度 = 透明度）。组的坐标按 `GDIMetaFile::Play(rOut, rPos, rSize)` 的语义换算：内部 metafile 的首选原点落到外层目标矩形左上角，首选尺寸缩放到目标矩形（首选 scale 不参与，`GDIMetaFile::Play()` 缩放的是整个首选尺寸）。该映射写成组内 `MAPMODE`，因此文字大小、线宽、内部裁剪与几何一起换算，重叠判定与实际写出使用同一套状态，外层裁剪仍在页面坐标下应用。组的可见范围取 VCL 组缓冲区（目标矩形 ∩ 页面 ∩ 外层裁剪），组内对象按它裁剪。组内另录制的 `MAPMODE` 按 `OutputDevice::SetMapMode()` 的语义叠加（见“已知限制”）。对象互不重叠时逐对象写 `Alpha`，合成结果与组一致 |
+| `FLOATTRANSPARENT` + 均匀遮罩 | 子对象 + `Alpha` | 遮罩按 VCL 语义取灰度的亮度（亮度×强度 = 透明度）。组的坐标按 `GDIMetaFile::Play(rOut, rPos, rSize)` 的语义换算：内部 metafile 的首选原点落到外层目标矩形左上角，首选尺寸缩放到目标矩形（首选 scale 不参与，`GDIMetaFile::Play()` 缩放的是整个首选尺寸）。该映射写成组内 `MAPMODE`，因此文字大小、线宽、内部裁剪与几何一起换算，重叠判定与实际写出使用同一套状态，外层裁剪仍在页面坐标下应用。组的可见范围取 VCL 组缓冲区（目标矩形 ∩ 页面 ∩ 外层裁剪），组内对象按它裁剪。对象的重叠判定用**裁剪后的可见范围**：对象自身或组内 clip 挡掉的部分不参与相交，否则被裁掉大半的渐变会让本来互不覆盖的同组对象误判重叠、把整组栅格化。组内另录制的 `MAPMODE` 按 `OutputDevice::SetMapMode()` 的语义叠加（见“已知限制”）。对象互不重叠时逐对象写 `Alpha`，合成结果与组一致 |
 | `FLOATTRANSPARENT` + 对象重叠 | 组级合成的 `ImageObject` | 重叠对象逐对象混合会多叠加一次，因此先把整组按 VCL 绘制到带 alpha 的设备再写出，`Alpha` 直接取自实际渲染 |
 | `FLOATTRANSPARENT` + 非均匀遮罩（渐变） | 重放整条动作的 `ImageObject` | 用 `MetaFloatTransparentAction::Execute()` 在 300 dpi 的 alpha 设备上重放内部 metafile、外层遮罩、位置与尺寸，像素 alpha 即 VCL 的遮罩结果 |
-| `GRADIENT`（连续 `LINEAR`/`AXIAL`/`RADIAL`） | `PathObject` + `AxialShd`/`RadialShd` | 动作矩形成为路径的几何，渐变是它的填充，坐标写对象局部坐标（`Boundary` 左上为原点），`placement` 用页面 mm，不写 `CTM`。`GetSteps()==0` 时 VCL 的渐变是连续的，可以直接写成 shading；`LINEAR` 的起点在矩形上边、终点在下边，`AXIAL` 镜像（两端是结束色、中间是起始色），`RADIAL` 的圆心由 `OfsX`/`OfsY` 给出、半径是矩形对角线的一半，`Border` 变成首/末 stop 的 offset，`StartIntensity`/`EndIntensity` 按 VCL 的整数折算缩放 stop 颜色，角度按 `Gradient::GetBoundRect()` 与 `Polygon::Rotate()` 的语义换算（0° 上→下、90° 左→右、180° 下→上、270° 右→左）。裁剪只限制可见范围（写 `Clips`），不改变渐变的坐标；与 clip 求交为空时不写对象并记录 `gradient-fill` 降级 |
-| `GRADIENTEX`（连续 `LINEAR`/`AXIAL`/`RADIAL`） | `PathObject` + `AxialShd`/`RadialShd`，`Rule="Even-Odd"` | 多边形渐变（Draw/Impress/Calc 图表里的非矩形填充、曲线填充也是这一种：drawinglayer 记录 `PolyPolygonGradientPrimitive2D`）与矩形渐变共用同一套 `toGradient()` 换算，区别只在几何：动作的 poly-polygon 成为路径，`Boundary` 是它的包围盒，几何写“页面坐标 − 包围盒原点”，shading 的起终点也换算到同一局部坐标。渐变轴按 VCL 的语义取自 poly-polygon 的包围盒（`ClipAndDrawGradientMetafile()` 把 shading 画在包围盒上），所以非矩形形状的渐变方向是包围盒的方向。子路径一律显式闭合（`C`），填充规则写 `Even-Odd`（VCL 的 `vcl::Region(polyPoly)` 是奇偶填充），带孔的多边形因此正确地透出底色。与矩形渐变不同，这里不写 `Clips`：VCL 把多边形渐变录制了两遍（`GRADIENTEX` 动作，以及紧随其后、把 clip **替换**成多边形的同一个包围盒渐变），两者的并集就是多边形本身，写状态 clip 会切掉伸进页边的图表墙（PDF 导出也不裁）。`GetSteps()>0`、`ELLIPSE`/`SQUARE`/`RECT` 等没有对应 shading 的情况仍走栅格化 |
-| `GRADIENT`（`ELLIPSE`/`SQUARE`/`RECT`、`GetSteps()>0`）/ `GRADIENTEX`（同样不支持的样式）/ `HATCH` / `MASK*` / `EPS` / `ARC` / `PIE` / `CHORD` | 局部栅格化 `ImageObject` | 只把**动作自身的几何范围**（`GRADIENT` 用 `GetRect()`，`GRADIENTEX`/`HATCH` 用 `GetPolyPolygon()` 的包围盒，`MASK*` 用目标点/尺寸或目标矩形/源矩形，`EPS` 用点位尺寸）与当前裁剪求交的结果在 300 dpi（上限 2048×2048 像素）栅格化，原样执行记录的动作，不影响页面其余部分。裁剪只限制范围，不作为填充形状。重放时图像的页面原点同时使用记录 map mode 的单位、缩放和 origin（例如 Calc 图表以图表左上角为 origin 记录内部坐标），否则重放的内容会整体偏移到图表外。离散（`GetSteps()>0`）渐变保持栅格化，因为色带本身是它的外观；OFD 没有椭圆/方形/矩形渐变 |
+| `GRADIENT`（连续 `LINEAR`/`AXIAL`/`RADIAL`） | `PathObject` + `AxialShd`/`RadialShd` | 动作矩形成为路径的几何，渐变是它的填充，坐标写对象局部坐标（`Boundary` 左上为原点），`placement` 用页面 mm，不写 `CTM`。矩形先按 map mode 换算到页面 1/100 mm，再在页面坐标里求渐变的几何：VCL 在 `OutputDevice::DrawGradient()` 里先把它转成设备像素再调用 `Gradient::GetBoundRect()`，所以非等比 map mode 会先缩放矩形，半径是**页面矩形**对角线的一半、轴向也在页面坐标里旋转。`GetSteps()==0` 时 VCL 的渐变是连续的，可以直接写成 shading；`LINEAR` 的起点在矩形上边、终点在下边，`AXIAL` 镜像（两端是结束色、中间是起始色），`RADIAL` 的圆心由 `OfsX`/`OfsY` 给出、半径是矩形对角线的一半，`Border` 变成首/末 stop 的 offset，`StartIntensity`/`EndIntensity` 按 VCL 的整数折算缩放 stop 颜色，角度按 `Gradient::GetBoundRect()` 与 `Polygon::Rotate()` 的语义换算（0° 上→下、90° 左→右、180° 下→上、270° 右→左）。裁剪只限制可见范围（写 `Clips`），不改变渐变的坐标；与 clip 求交为空时不写对象并记录 `gradient-fill` 降级 |
+| `GRADIENTEX`（连续 `LINEAR`/`AXIAL`/`RADIAL`） | `PathObject` + `AxialShd`/`RadialShd`，`Rule="Even-Odd"` | 多边形渐变（Draw/Impress/Calc 图表里的非矩形填充、曲线填充也是这一种：drawinglayer 记录 `PolyPolygonGradientPrimitive2D`）与矩形渐变共用同一套 `toGradient()` 换算，区别只在几何：动作的 poly-polygon 成为路径，`Boundary` 是它的包围盒，几何写“页面坐标 − 包围盒原点”，shading 的起终点也换算到同一局部坐标。渐变轴按 VCL 的语义取自 poly-polygon 的包围盒（`ClipAndDrawGradientMetafile()` 把 shading 画在包围盒上），所以非矩形形状的渐变方向是包围盒的方向。子路径一律显式闭合（`C`），填充规则写 `Even-Odd`（VCL 的 `vcl::Region(polyPoly)` 是奇偶填充），带孔的多边形因此正确地透出底色。裁剪与矩形渐变一致：`GRADIENTEX` 动作上生效的是**记录的裁剪**（`Clips` 只限制可见范围，几何与 shading 仍是整个多边形），全部落在裁剪外时不写对象；VCL 为重放同一个 shading 而录在 `GRADIENTEX` **之后**的多边形裁剪（`Push`/`ClipRegion(多边形)`/`GRADIENT`/`Pop`）不是对象的裁剪，它随整个 `XGRAD` 序列一起去掉。`GetSteps()>0`、`ELLIPSE`/`SQUARE`/`RECT` 等没有对应 shading 的情况仍走栅格化，且只重放一次（紧随其后的包围盒渐变属于同一块像素，一并去掉；只有重放没有产出对象时才保留后续动作） |
+| `GRADIENT`（`ELLIPSE`/`SQUARE`/`RECT`、`GetSteps()>0`）/ `GRADIENTEX`（同样不支持的样式）/ `HATCH` / `MASK*` / `EPS` / `ARC` / `PIE` / `CHORD` | 局部栅格化 `ImageObject` | 只把**动作自身的几何范围**（`GRADIENT` 用 `GetRect()`，`GRADIENTEX`/`HATCH` 用 `GetPolyPolygon()` 的包围盒，`MASK*` 用目标点/尺寸或目标矩形/源矩形，`EPS` 用点位尺寸）与当前裁剪求交的结果在 300 dpi（上限 2048×2048 像素）栅格化，原样执行记录的动作，不影响页面其余部分。裁剪只限制范围，不作为填充形状。重放时图像的页面原点同时使用记录 map mode 的单位、缩放和 origin（例如 Calc 图表以图表左上角为 origin 记录内部坐标），否则重放的内容会整体偏移到图表外。原尺寸 `MASK` 的动作只记录位图和点，VCL 用记录设备的 DPI 把像素换成逻辑尺寸；导出时按同一 DPI 先算出尺寸再以 `MASKSCALE` 语义重放，否则 300 dpi 缓冲区会把蒙版画得过大而只剩左上角（记录 DPI 未知时退回历史的一像素一逻辑单位）。离散（`GetSteps()>0`）渐变保持栅格化，因为色带本身是它的外观；OFD 没有椭圆/方形/矩形渐变 |
 | `LINECOLOR` / `FILLCOLOR` | 状态 | `OutputDevice::SetLineColor()` / `SetFillColor()` 不带颜色时记录的是黑色占位值，必须看动作的 `IsSetting()`：非设置态表示“无线条/无填充”，否则 Writer 的页面背景会被写成整页黑矩形 |
 | `TEXTLINECOLOR` / `OVERLINECOLOR` / `TEXTCOLOR` / `TEXTFILLCOLOR` / `FONT` | 状态 | 文本颜色、装饰线颜色、文字背景色和字体属性都是后续文字动作的状态；`FONT` 会像 `OutputDevice::SetFont()` 一样整体替换字体（含文字背景的填充色） |
 | `COMMENT` / `TEXTALIGN` / `TEXTLANGUAGE` / `REFPOINT` / `PIXEL` / `POINT` | 忽略 | 无 OFD 对应或仅为设备状态 |
@@ -200,7 +204,7 @@ Calc 的原生打印语义因此原样保留（与 PDF 导出走同一条路径�
 
 字体高度和 dx 数组都是录制时的 map mode 逻辑单位（Writer 为 twip，Draw/Calc/Impress 通常为 1/100 mm），映射时统一换算为毫米。VCL 的 dx 数组是字符的**累积位置**，不是逐字宽度，`DeltaX` 必须写相邻位置之差；最后一个字符的宽度由最后一个位置减前一个位置得到。
 
-HarfBuzz 会把 `fi`、`ffi` 等连字排版成一个字形，VCL 因此只在连字簇的第一个字符上给出整簇宽度，后续字符的 advance 为 0。OFD 阅读器按 `TextCode` 的 `DeltaX` 逐字符定位，0 会让字符重叠或消失，所以映射器把连字簇的宽度按单字符测量的比例分摊到簇内各字符，整段文字的总宽度保持不变。组合标记、零宽空格/连接符、双向控制符等真正的零宽字符（Unicode 类别 `Mn`/`Me`/`Cf`/`Cc`）保留 0 advance；代理对在分摊前已合并为一个字符。含负 advance 的 RTL run 不做分摊，保持 VCL 记录的原始顺序。
+HarfBuzz 会把 `fi`、`ffi` 等连字排版成一个字形，VCL 的 `CommonSalLayout::GetCharWidths()` 按**字素簇**（`BreakIterator` 的 `SKIPCELL` 单元）分摊连字宽度，所以真实录制出的 dx 数组通常已经是逐字素簇的 advance。映射器沿用同一个字素簇划分：一个字形没被录制侧拆开时（相邻的若干字素簇 advance 都是 0），才把首簇的宽度按各簇测量宽度分摊，整段文字的总宽度保持不变。一个**字素簇内部**的多个码位（分解的韩文 한、带肤色修饰符的 emoji、基字符 + 组合重音）保留 VCL 记录的 advance：首码位带宽度、其余为 0，阅读器会把它们作为一个字形簇一起排版；组合标记、零宽空格/连接符、双向控制符等真正的零宽字符（Unicode 类别 `Mn`/`Me`/`Cf`/`Cc`）也保留 0。段首的 0 advance 不会补出测量宽度，因此录制总宽和后续字素簇的位置都不变。代理对在分摊前已合并为一个字符；含负 advance 的 RTL run 不做分摊，保持 VCL 记录的原始顺序。逐词下划线、着重号的逻辑下标同样作用在合并后的字符上，不再按 UTF-16 码元切片。
 
 字符缩放（Writer 的「字符缩放」「缩小字体填充」、EditEngine 的比例宽度）也是字体状态：VCL 把请求的平均字宽写进字号宽度（`Font::GetAverageFontWidth()` 就是 `Font::GetFontSize().Width()`），Writer 的 `SwFntObj::CreatePrtFont()` 和 `ImpEditEngine::SeekAndSetFonte()` 在记录字体时写入缩放后的字宽。非 Windows 平台上字宽就是水平字号，VCL 按 `字宽 / 字高` 拉伸字形（`LogicalFontInstance::GetScale()`，`m_nAveWidthFactor` 为 1），drawinglayer 的 `getVclFontFromFontAttribute()` 也把同一比值叫 `FontScaleX`；映射器因此用毫米字号的 `字宽 / 字高` 作为 `TextObject` 的 `HScale`。字号的两个分量都经过 map mode 换算，所以各向异性 map mode 的 `ScaleX / ScaleY` 也一并包含在内。Windows 的字宽以字体的平均字符宽度为单位，那里按同字体在平均字宽为 0 时的度量取自然字宽再求比值（与 PDF 导出同一算法）。`HScale` 只作用于字形轮廓：`DeltaX` 已经是缩放后字体的逐字宽度，不能再乘一次；`Size` 仍是垂直字号。比例与 1 的差小于 1e-4 时视为普通文本，不写 `HScale`。实测 Writer/Impress 的 50 % 缩放记录为字宽 247、字高 494，`HScale` 为 0.5，与 PDF 导出的文本矩阵 `0.5 0 0 1` 和 `DeltaX` 总宽度（7.39 mm）一致。
 
@@ -259,14 +263,14 @@ VCL 在 `OutputDevice::ImplDrawTextLines()` 里把下划线、删除线、上划
 - 线厚、偏移、双线间距来自 `FontMetricData::ImplInitTextLineSize()` / `ImplInitAboveTextLineSize()` 的公式。公式里的单位是**录制设备的整数像素**，所以映射器额外用一个与录制设备同分辨率的 `VirtualDevice`（`SetReferenceDevice(GetDPIX(), GetDPIY())`）+ `MapMode(MapPixel)` 取整数字体度量，算出整数 `nLineHeight=((descent*25)+50)/100`、`nBLineHeight=((descent*50)+50)/100`（与单线相等时 +1）、`n2LineHeight=((descent*16)+50)/100`、`nMin2LineDY=1+DPIY/150`、`underlineOffset=descent/2+1`，再乘 `25.4/DPI` 换算成毫米。`ofdexport` 传录制设备的 `GetDPIX()/GetDPIY()`（W1 之后是 720 dpi 参考设备），因此 6 pt 这类小字号的双下划线间距是 VCL 在 720 dpi 下的 5 像素（0.1764 mm），而不是把 1 个像素当成 1/300 英寸得到的 0.169 mm。
 - 没有录制分辨率时（只重放 metafile 的调用方、单元测试的默认构造）保留历史上的毫米公式：`FontMetric`（1/100 mm）的升部、降部、内部行距直接参与运算，“1 个设备像素”取 1/300 英寸，输出与引入本能力之前逐字节相同。
 - OFD 画的是描边线，VCL 画的是一条从 `underlineOffset` 往下的矩形：线画在矩形的**中线**上（与 PDF 导出 `PDFWriterImpl::drawStraightTextLine()` 加半个线厚一致）。只在拿到录制分辨率时这样放置，历史路径仍把线画在矩形上边缘。
-- 波浪线不参与像素度量：它的线厚固定 1/300 英寸（VCL 用 `DPI/300` 像素）、峰谷高度取毫米度量，位置沿用历史值。
+- 波浪线同样使用录制设备的整数像素：峰谷高度取 `GetWavelineUnderlineSize()` 的回退公式（降部小于 6 像素时取 1/2/3 像素，否则取 `(descent*50+50)/100`），线厚取 `DPI/300` 像素，双波浪线按 `ImplDrawWaveTextLine()` 的整数算法分成两段（每段至少 2 像素，两段间至少一条线厚）。没有录制分辨率时仍用 1/300 英寸像素和历史毫米位置。
 - 线的横向范围来自本次 run 的实际 advance（`TEXTARRAY` 的 dx 数组，缺失时用同字体度量），`IsWordLineMode()` 时按空格切分为每个单词一段。
 - 下划线在 `Font::IsUnderlineAbove()`（竖排日文）时改用“上方”的一组度量，画在基线以上，与 `ImplDrawTextLines()` 传给 `ImplDrawTextLine()` 的 `bUnderlineAbove` 一致；其余情况画在基线以下。
 - 装饰几何先在文字局部坐标（基线为原点、Y 向下）生成，再用字体 `Orientation` 旋转并平移到基线，旋转文字的装饰与文字保持同一方向。
 - 装饰与文字共用同一套字体度量，所以 `Font::IsOutline()` 的 run（字形轮廓 `PathObject`）也输出装饰线和着重号。
 - 点线为“线厚实、线厚空”，虚线为 1 mm / 0.5 mm，长虚线为 2 mm / 1 mm，点划线、双点划线按 VCL 的段序；实线/粗线/双线用直线（双线两条 `PathObject`），波浪线用与 VCL 同形的三角波折线（峰谷高度取度量值）。
 - 颜色：下划线用 `TEXTLINECOLOR`（未设置时用文字颜色），上划线用 `OVERLINECOLOR`（未设置时用文字颜色），删除线始终用文字颜色，与 `ImplDrawTextLine()` 的规则一致。
-- 着重号按 `FontEmphasisMark::Style`（圆点/圆圈/圆片/重音）与 `PosAbove`/`PosBelow` 生成填充几何；圆圈用两个同心圆 + `Rule="Even-Odd"` 得到圆环。
+- 着重号按 `FontEmphasisMark::Style`（圆点/圆圈/圆片/重音）与 `PosAbove`/`PosBelow` 生成填充几何；圆圈用两个同心圆 + `Rule="Even-Odd"` 得到圆环。与 `vcl::font::EmphasisMark` 一样，与文字之间的空隙取 `1 + DPIY/300` 个录制设备像素，只在剩余空间足够（`height - markSize >= 2 * gap`）时加入；圆点另有半个 emphasis 行高的偏移，`PosBelow` 时同样生效。
 - 阴影/浮雕用偏移的字形轮廓填充几何（颜色规则同 `ImplDrawSpecialText()`：黑字用亮灰阴影、浮雕黑字改画白色），正文仍是 `TextObject`，文字保持可选、不重复。
 
 对象顺序即记录顺序，图层顺序因此与页面绘制顺序一致。
@@ -307,7 +311,7 @@ Doc_0/Res/image_N.png
 
 | 模块 | 目录 | 链接 | 说明 |
 |---|---|---|---|
-| Impress / Draw | 每个导出的页一个顶层项，标题取页名（`LinkDisplayName`），指向该页 | 形状的 `Hyperlink` 属性（`com.sun.star.drawing.Shape::Hyperlink`） | 通过 `XDrawPagesSupplier` 读，不需要版式；隐藏页不导出，页码映射用渲染页号 → 导出页号，后面的项不会因跳过的页而错位；内部链接 `#页名` 按页名解析成 `Goto`，解析不到就不写；形状区域是轴对齐外接框（旋转/剪切按形状中心变换四个角再取包围盒，镜像不改变外接框）；组合形状递归到子形状 |
+| Impress / Draw | 每个导出的页一个顶层项，标题取页名（`LinkDisplayName`），指向该页；**导出选区时不写目录**（选区不是文档的页，包内没有可跳的页） | 形状的 `Hyperlink` 属性（`com.sun.star.drawing.Shape::Hyperlink`） | 通过 `XDrawPagesSupplier` 读，不需要版式；隐藏页不导出，页码映射用渲染页号 → 导出页号，后面的项不会因跳过的页而错位；内部链接 `#页名` 按页名解析成 `Goto`，解析不到就不写；形状区域是轴对齐外接框（旋转/剪切按形状中心变换四个角再取包围盒，镜像不改变外接框）；组合形状自身与子形状的超链接都取（组合对象的 `Hyperlink` 让它整块区域可点，子形状各自可点）；**导出选区时只取选区里的形状**，放在输出第 1 页（选区按形状所在页的坐标绘制，所以热区就是该页坐标），内部链接因包内无文档页而丢弃 |
 | Writer | 标题树（`OutlineEntry`，按父项重建层级），目标是对应标题所在的页 | 文字超链接、书签链接、交叉引用、文本框/图形里的 URL 字段 | 来自渲染设备的 `PDFExtOutDevData`（见下）；`IsFirstPage` 时 `SwEnhancedPDFExportHelper` 遍历 `getIDocumentOutlineNodesAccess()` + `GotoOutline()`/`GetCharRect()` 生成目录与文档内链接，`IsLastPage` 时补齐 EditEngine（文本框、图形文字）的 URL 字段 |
 | Calc | 不取 | 单元格里的 URL 字段 | 电子表格也实现 `XDrawPagesSupplier`（每张表一个 draw page，用于表单控件），所以页/表列表不算目录；页号与区域来自 `PDFExtOutDevData`（`ScModelObj` 的 PDF 链接请求与 drawinglayer 的 URL 字段） |
 
@@ -315,13 +319,13 @@ Doc_0/Res/image_N.png
 
 Writer 的标题树、书签、交叉引用和 URL 字段，以及任何带 EditEngine 的模块（Impress/Calc 的文本范围链接），只有排版后才知道页号与矩形。这份数据本来就存在：`SwXTextDocument::render()` 在 `bIsPDFExport` 时（OFD 导出没有传 `IsPrinter`，因此成立）构造 `SwEnhancedPDFExportHelper`，把标题/书签/链接写进**渲染设备上的** `vcl::PDFExtOutDevData`；`drawinglayer` 的 `VclMetafileProcessor2D` 为 `FIELD_TYPE_URL` 调 `CreateLink()`。导出过滤器现在按 PDF 导出的做法挂上这个对象：
 
-- `ofdexport`：渲染前 `pDevice->SetExtOutDevData(pData)`，`SetIsExportBookmarks(true)`（标题树），`SetIsExportNotes(false)`/`SetIsExportTransitionEffects(false)`（PDF 的注释与换页效果在 OFD 里没有对应物）；每页 `SetCurrentPageNumber(渲染页号)`（sd 记录形状点击动作用它）。只加 `IsFirstPage`/`IsLastPage`，**不加** `HasPDFExtOutDevData`：后者会让 helper 在每一页都跑一遍，PDF 导出自己也不传。渲染结束后先 `SetExtOutDevData(nullptr)` 再销毁对象（设备比它活得久）。
+- `ofdexport`：渲染前 `pDevice->SetExtOutDevData(pData)`，`SetIsExportBookmarks(true)`（标题树），`SetIsExportNotes(false)`/`SetIsExportTransitionEffects(false)`（PDF 的注释与换页效果在 OFD 里没有对应物）；每页 `SetCurrentPageNumber(输出页序号)`（sd 记录形状点击动作用它，Writer 的记录本来就按输出页序号编号）。只加 `IsFirstPage`/`IsLastPage`，**不加** `HasPDFExtOutDevData`：后者会让 helper 在每一页都跑一遍，PDF 导出自己也不传。渲染结束后先 `SetExtOutDevData(nullptr)` 再销毁对象（设备比它活得久）。
 - 备注页那一趟不挂数据：备注页属于第二套页，里面的链接会指向幻灯片页。
 - `vcl::PDFExtOutDevData::GetCollectedNavigation()`：只读访问器，返回中立的 `CollectedLink`/`CollectedDest`/`CollectedOutlineItem`（各自的记录 id、页号、`MapMode`、矩形、URL/目标）。记录 id 是 `Create*()` 当时返回的号，按“取号的动作品类”重放一遍即可还原，因此 `SetLinkURL()`/`SetLinkDest()` 能对上自己的链接；未解析的书签（EditEngine 的 `#名称`）不猜页而是留空，消费端丢弃。
 - `appendPdfExportNavigation()`（`ofdnavigation.cxx`）做三件事：
-  - **页号**：记录里的页号是模块自己分页的序号，导出逐页渲染同一套分页，所以它就是渲染页号；用 `渲染页号 → 导出页号` 的映射换算（跳过页得到 -1，目标随之丢弃，不写错页）。
+  - **页号**：记录里的页号是**输出页集合里的位置**，不是 renderer 序号：`SwEnhancedPDFExportHelper` 按 `PageRange` 的枚举（`CalcOutputPageNum()`）编号，而 Writer 的分页本身不读 `PageRange`（PDF 导出也是自己按范围取页），所以带页范围时两者不同。导出因此维护 `记录页号 → 导出页号` 的映射（`aRecordedPages`，按每趟实际渲染的顺序填充；跳过页得到 -1，目标随之丢弃，不写错页），不拿记录页号当 renderer 下标用。不带页范围时它与 `renderer 序号 → 导出页号` 相同。
   - **坐标**：记录带的 `MapMode` 就是记录当时的单位与原点（Writer 在记录前把原点移到页面左上角），用 `OutputDevice::LogicToLogic(矩形, 记录MapMode, 1/100 mm)` 换算成页面 mm——X 向右、Y 向下，与 OFD 的 `Boundary` 同向，**不需要翻转**（PDF 的 `PDFPage::convertRect()` 之所以翻转，是因为 PDF 用户空间 Y 向上）。换算到 1/100 mm 保留 0.01 mm 精度：`LogicToLogic` 的整毫米目标会让矩形粗糙到 1 mm。
-  - **树与去重**：目录按父项重建（深度 = 父项深度 + 1，空白标题丢弃，无有效目标就只写标题）；外部链接写 `URI`，文档内链接写 `Goto`；重复的（同页、同目标、同区域，容差 0.1 mm）只保留先出现的一个，与 Impress/Draw 已有的形状链接冲突时形状链接优先（旋转形状的 `Hyperlink` 是外接框、`OnClick` 是未变换矩形，两者包住同一块区域，只写前者）。目录只对文本文档取：演示文稿的幻灯片列表由 `XDrawPagesSupplier` 提供，电子表格的表名列表不是文档目录，取它会给每一份 Calc 导出凭空加一个 `Outlines`。
+  - **树与去重**：目录按父项重建（深度 = 父项深度 + 1，空白标题丢弃，无有效目标就只写标题）；**空白标题是透明的**：`A → 空白标题 → B` 里 `B` 保留在 `A` 下面（深度 1），不会因为父项没有节点而跳到顶层。外部链接写 `URI`，文档内链接写 `Goto`；**同页同目标的两个区域相互包含时只写大的那个**（小区域是大区域的一部分，保留大的才不丢可点击范围；容差 0.1 mm），区域相同时保留先出现的，与 Impress/Draw 已有的形状链接冲突时形状链接优先（旋转形状的 `Hyperlink` 是外接框、`OnClick` 是未变换矩形，外接框包住矩形，写的是外接框）。**同一链接的目标以最后设置的为准**（`SetLinkURL()` 清掉目标、`SetLinkDest()` 清掉 URL，与 `PDFWriterImpl` 的回放顺序一致；访问器里 `destId >= 0` 时写 `Goto`，目标页不在包里就丢弃）。目录只对文本文档取：演示文稿的幻灯片列表由 `XDrawPagesSupplier` 提供，电子表格的表名列表不是文档目录，取它会给每一份 Calc 导出凭空加一个 `Outlines`。
 - 默认输出：设备上挂 `PDFExtOutDevData` 只影响记录，不改变绘制。15 份样张（plain Writer/Calc、表格、图片、装饰线、竖排、RTL、Draw/Impress）在改动前后的 `.ofd` **逐字节相同**；带导航的样张除 `OFD.xml`（`DocID` 参与注释部件摘要）、`Document.xml`（`Outlines`/`Annotations`）与新增的 `Annotations/` 之外，每页 `Content.xml` 也逐字节相同。
 
 阅读端的兼容性：标准只规定 `OutlineElem`，`ofd-engine` 早先只认 `Outline`（且子节点必须包在 `Outlines` 里），因此标准写法的目录在任何生产者生成的包里都被丢弃。引擎已单独修正为两种写法都读（`ofd-engine` 提交 "Read standard OutlineElem outline nodes of an OFD package"，ABI 仍为 1）；使用旧版 `libofd.so` 的阅读端读不到本次导出的目录，链接注解不受影响。
@@ -329,13 +333,15 @@ Writer 的标题树、书签、交叉引用和 URL 字段，以及任何带 Edit
 ### 文档元数据与 DocID
 
 - `OFD.xml` 的 `DocInfo` 写出文档的 `Title`/`Author`/`Subject`/`Keywords`，再写 `Creator=LoongOffice` 与 `CreatorVersion=26.2`；属性为空（或只有空白）时整个元素不写，不产生空节点。`Creator` 是产品名，永远不是文档作者。
-- 元数据取自 `XDocumentPropertiesSupplier`（Title/Author/Subject/Keywords，Keywords 用 `", "` 连接成一个文本节点，与 PDF 导出一致）。读取属性抛异常时只记日志，导出照常进行：元数据不影响导出成败。
-- `DocID` 是 32 位十六进制，不写全 0。它**由内容推导**，而不是随机 UUID：对 `DocInfo`（不含 `DocID` 本身）+ `Document.xml` + `PublicRes.xml` + `DocumentRes.xml` + 每页 `Content.xml` + 每张图片（名字与字节哈希）做 MD5，取 128 位十六进制。每段数据带长度前缀，避免相邻两段互换字节而摘要不变；ZIP 容器时间戳不参与摘要。
+- `Keywords` 按标准（表 4）写成**列表**：`<ofd:Keywords><ofd:Keyword>甲</ofd:Keyword><ofd:Keyword>乙</ofd:Keyword></ofd:Keywords>`。`Package::setKeywords()` 接收关键词数组，逐项 `trim()`、丢空项、不做任何拼接，因此关键词内部的逗号（`["a, b"]`）与两个关键词（`["a", "b"]`）在 XML 与 `DocID` 上都能区分；XML 转义按项独立处理。空列表不写 `<ofd:Keywords>`。
+- 元数据取自 `XDocumentPropertiesSupplier`（Title/Author/Subject/Keywords）；Keywords 直接转发 `XDocumentProperties::getKeywords()` 的每一项（**不再**用 `", "` 连接成一个文本节点：连接会把“含逗号的关键词”与“两个关键词”混为一谈，且不符合标准的列表结构）。读取属性抛异常时只记日志，导出照常进行：元数据不影响导出成败。
+- `DocID` 是 32 位小写十六进制、无短横线、不写全 0，并且是**合法的 UUID v3**（RFC 4122 的名称型 MD5 UUID）：对固定的 16 字节命名空间 UUID + `DocInfo`（不含 `DocID` 本身）+ `Document.xml` + `PublicRes.xml` + `DocumentRes.xml` + 每页 `Content.xml` + 每张图片（名字与字节哈希）做 MD5，再把版本位（第 7 字节高 4 位 `0x3`）与变体位（第 9 字节 `10xx`）置为 v3/RFC 4122 要求的值。每段数据带长度前缀，避免相邻两段互换字节而摘要不变；ZIP 容器时间戳不参与摘要。
   - 同一文档重复导出得到**相同** `DocID`（`OFD.xml` 逐字节相同），重导出可逐部件比较；随机 UUID 会让每次导出都成为“另一份文档”。
   - 内容或 Title/Author/Subject/Keywords 任一变化都会得到**不同** `DocID`，可以区分同一文档的两个版本。
   - 不用时钟和随机源，导出可复现；MD5 在这里只做 128 位内容扩散，不作为安全原语。
-  - 摘要失败或全 0（实际不可达）时回退为常量非 0 标识，绝不写出全 0 `DocID`。
-- `ofd-engine` 的 `ofd_document_metadata()`（`OFD_METADATA_TITLE`=1、`AUTHOR`=2、`SUBJECT`=3、`ABSTRACT`=4、`KEYWORDS`=5、`CREATOR`=6、`CREATOR_VERSION`=7…）能直接读到这些字段。
+  - 摘要失败或全 0（实际不可达）时回退为常量且仍是合法 v3 UUID 的标识（`00000000000030008000000000000001`），绝不写出全 0 `DocID`。
+- 写包路径不复制页面：每页 `Content.xml` 只构造一次，`DocID` 摘要与 ZIP 写入都引用同一个缓冲区（`std::string_view` 列表），`ZipWriter::add()` 立即把 CRC/压缩/数据写进流并只保留中央目录项，因此不再有“全量 `std::vector<std::string>` 副本 + `toBytes()` 副本”。资源字节也继续留在 `Package` 里（不再 `std::move` 走），所以同一个含图 `Package` 可以重复 `store()`，图片字节与 `DocID` 不变。
+- `ofd-engine` 的 `ofd_document_metadata()`（`OFD_METADATA_TITLE`=1、`AUTHOR`=2、`SUBJECT`=3、`ABSTRACT`=4、`KEYWORDS`=5、`CREATOR`=6、`CREATOR_VERSION`=7…）能读到这些字段；引擎按 `xmlNodeGetContent()` 取 `Keywords` 的文本，标准列表形式得到的是各 `Keyword` 文本的直接拼接（无分隔符），这是引擎读取侧的待改进点（不在本任务、不影响 ABI 1）。
 
 ## 交付语义
 
@@ -399,16 +405,16 @@ Writer 的标题树、书签、交叉引用和 URL 字段，以及任何带 Edit
 - Calc 与 PDF 导出一样只输出静态页面内容：批注（默认不打印）、超链接、表单控件、数据有效性提示等没有交互语义；图表与嵌入对象按 Calc 的打印结果输出。
 - 渐变填充：连续的 `LINEAR`/`AXIAL`/`RADIAL` 渐变（矩形的 `GRADIENT` 与多边形的 `GRADIENTEX`）写成 `PathObject` + `AxialShd`/`RadialShd`（见「映射规则」），其余情况仍走局部栅格化：`ELLIPSE`/`SQUARE`/`RECT`（OFD 没有对应 shading）、`GetSteps()>0`（色带是外观的一部分）、`ARC`/`PIE`/`CHORD`。已知偏差：
   - 录制侧必须把渐变留成一条动作：N3 给渲染设备挂 `PDFExtOutDevData` 后，drawinglayer 会为“PDF 导出更好的着色”把每个渐变**分解成几百条单色多边形**（tdf#150551），那样 OFD 里就只能得到多边形而不是 shading。`PDFExtOutDevData::SetIsDecomposeGradients()` 为这种导出提供关闭开关，OFD 导出在挂数据时把它关掉（默认仍是开，PDF 导出不变）；否则 Draw 的 Fills 页从 3 个 shading 变成 387 条路径。
-  - 多边形渐变不写 `Clips`：VCL 把多边形的 shading 录制了两遍（`GRADIENTEX` 动作 + 把 clip 替换成多边形的包围盒渐变，`ClipAndDrawGradientMetafile()`），两者的并集就是多边形，写状态 clip 会把伸进页边（Calc 图表的可打印区以外）的图表墙切掉；这也是阅读器不支持 `Clips` 时仍能看到正确形状的原因。
+  - 多边形渐变的 `Clips` 只来自记录的裁剪：VCL 为重放 shading 而录在 `GRADIENTEX` 之后、把 clip 替换成多边形的动作（`ClipAndDrawGradientMetafile()`）随整个 `XGRAD` 序列去掉，不会变成对象的裁剪。因此被掩码/裁剪区挡住的图表墙按记录的裁剪切边（`simple_chart.ods` 的图表区矩形渐变本来就这样写），完全落在裁剪外的多边形不再写出。
   - 半透明渐变若来自 `FLOATTRANSPARENT` 的渐变遮罩，整组仍会栅格化（`transparency-gradient`），因此“径向渐变 + 40 % 透明”这类填充还不是矢量。
   - `LINEAR`/`AXIAL` 忽略 `OfsX`/`OfsY`：VCL 的 `Gradient::GetBoundRect()` 与 `DrawLinearGradientToMetafile()` 在这两种样式里只用矩形中心，偏移由 `Border` 表达；`RADIAL` 的圆心按 `OfsX`/`OfsY` 换算。
-  - 半径只按记录的 X 缩放换算：非等比 map mode 下 VCL 的圆在页面上是椭圆，shading 不能表达（实际录制设备是 1/100 mm，缩放接近 1）。
+  - 半径与轴向在**页面坐标**里换算（先按 map mode 把动作矩形换到页面 1/100 mm，再套用 `Gradient::GetBoundRect()` 的整数公式），因此非等比 map mode 得到的是 VCL 重放时的页面圆/轴向，而不是“逻辑对角线 × X 缩放”。与 VCL 的差别只在设备像素取整：VCL 在重放设备像素网格上取整，导出在 1/100 mm 网格上取整，边缘不超过一个设备像素。
   - VCL 画的是逐条带（`DrawLinearGradientToMetafile()`），shading 是连续插值；`GetSteps()==0` 时条带数等于矩形高度（1/100 mm 坐标下上万条），两者在渲染上看不出差别（`simple_chart.ods` 96/144 dpi 与旧栅格版本的平均差 ≤0.01）。多边形渐变同样是“带 vs 连续”的差异：`simple_chart.ods` 的图表墙在 96 dpi 下与 PDF（它自己分解成带）的平均差 6.17 / 1.18，与 N1 的栅格版完全相同。
   - 阴影、纹理填充、图案遮罩与 `ARC/PIE/CHORD` 仍走局部栅格化（矢量性丢失，但范围受限）。
 - 位图填充（`draw:fill="bitmap"`）是 VCL 逐瓦片重放的：Draw/Impress 的一个 75 × 65 mm 位图填充块记录成约 200 个位图动作，导出就得到同样多的 `ImageObject`（资源按内容去重，对象数不变）。像素与 PDF 一致，只是页面 XML 变大；要减少对象数得在录制侧把填充整理成一张图，导出层不做启发式合并。
 - 文本装饰：
   - Writer 没有删除线颜色（`SvxCrossedOutItem` 只有样式），ODF 也会丢掉 `style:text-line-through-color`；删除线因此始终用文字颜色，与 Writer 自己的 PDF 一致。
-  - 波浪线用三角波折线近似 VCL 的逐像素折线：幅度与 VCL 的度量值一致（HarfBuzz 字体为 2 倍下划线厚，其余为降部一半），水平周期按 1/300 英寸的像素常量取 `2*(峰谷高 + 2 像素)`，与 PDF 的差异在 25% 以内。波浪线不参与录制设备像素的换算，因此与小字号双线不同，它的几何与分辨率无关。
+  - 波浪线用三角波折线近似 VCL 的逐像素折线：峰谷高度、线厚、双波浪线的两段位置按录制设备的整数像素计算（`GetWavelineUnderlineSize()` 的回退公式；HarfBuzz 字体的 OpenType 度量未通过 `FontMetric` 暴露，仍用回退公式），水平周期按 1/300 英寸的像素常量取 `2*(峰谷高 + 2 像素)`，与 PDF 的差异在 25% 以内。
   - 着重号、阴影、浮雕都用矢量几何实现，不触发局部栅格化；只有 `GetTextOutlines()` 失败（位图字体）时记录 `text-decoration` / `text-outline` 降级并省略那一副本。
   - Impress 自己的 PDF 导出对空心字不画着重号（drawinglayer 的轮廓图元不带着重号），OFD 按字体属性照常输出，所以这一种情况比同一次导出的 PDF 多着重号；Writer 的 PDF 两种都有。
   - 虚线/点线的几何按 VCL `ImplDrawStraightTextLine()` 的常量换算：点线为“线厚实、线厚空”，虚线 1 mm / 0.5 mm，长虚线 2 mm / 1 mm，点划线、双点划线按同一段序；线厚本身来自字体度量（HarfBuzz 的 OpenType underline 度量或 `ImplInitTextLineSize()` 的回退公式）。这些横向常量与设备分辨率无关（VCL 自己也把它们算成毫米），只有线厚随录制设备的像素变化。
@@ -425,7 +431,8 @@ Writer 的标题树、书签、交叉引用和 URL 字段，以及任何带 Edit
   - 单元格文字超出**固定行高**时 Writer 只给该行设裁剪区（`SwSaveClip`/`CLIPREGION`），导出写成文字的 `Clips`；不实现 `Clips` 的阅读器（实测 ofdrw）会把这段文字画到单元格之外，`ofd-engine` 与 PDF 一致。
   - 边框宽度与位置来自模块的像素对齐，录制设备用 720 dpi 参考设备（见「映射规则」）后与 PDF 的差异在 1/720 英寸以内；虚线/点线的节距直接来自记录的 `LineInfo`，与 PDF 相同。
   - 表格里的超链接、书签、脚注引用等只在 Writer 页面上回制的对象照旧只有静态外观（见下一条与 C11 小节）。
-- 虚线由 VCL 记录为逐段折线，导出后是多个描边段而非 `DashPattern`。
+- 如果录制侧已经把虚线画成多段几何（而不是一条带 `LineInfo` 的 `LINE`/`POLYLINE`），导出后仍是多个普通描边段而非 `DashPattern`；映射 `DashPattern` 只针对 `LineInfo` 的 `LineStyle::Dash`。
+- `LineInfo` 的线帽（`Cap`）已映射，但线接合（`LineInfo::GetLineJoin()`，VCL 默认 `B2DLineJoin::Round`）仍固定写 `Join="Miter"`：改成跟随 `LineInfo` 会让所有普通线条的输出变化，PDF 导出才是按它写 join 的。折线的拐角因此与 PDF 可能差一个斜接/圆角，需要单独评估。
 - 填充规则按非零环绕输出（OFD 默认），显式的 even-odd 空心形状可能表现为实心。
 - 链接、批注、表单域、动画不导出（仅静态页面内容）。
 - `TextCode` 的 `DeltaX` 逐字符写出，连字/字距调整（kashida）不单独表达。
@@ -441,11 +448,15 @@ Writer 的标题树、书签、交叉引用和 URL 字段，以及任何带 Edit
 ```sh
 # 文本映射（字号/DeltaX/连字/字符缩放/字体名/符号字体）
 #   TextMappingTest         Writer twip 字号与 advance、连字簇、组合标记、
+#                           真实字体度量下的 ffi（TEXTARRAY 与度量回退）、
+#                           分解韩文/emoji 肤色修饰符/组合重音的字素簇 advance、
+#                           段首 0 advance 不补宽度、
 #                           字符缩放 HScale（50 % 与 100 %）、普通文本不写 HScale、
 #                           无族名字体的回退（拉丁 / CJK）、正常族名不被替换且不重复登记、
 #                           符号字体私用区 run 只有一种表示（文本或轮廓）、普通字体的私用区文字不转轮廓、
 #                           竖排 run 的 ReadDirection/DeltaY/CharDirection（CJK 直立、拉丁旋转、混排拆对象）、
-#                           旋转文本仍用 CTM、RTL run 的 ReadDirection=180 与逻辑序及非负 advance、
+#                           旋转文本仍用 CTM、旋转 run 的本地盒与基线、
+#                           RTL run 的 ReadDirection=180 与逻辑序及非负 advance、
 #                           RTL 段落里的拉丁 run 不变、普通横排不写方向属性
 #   OfdPackageTest          ...、无名/空名字体写成通用族、只登记一次
 make CppunitTest_filter_ofd
@@ -469,6 +480,9 @@ make CppunitTest_filter_ofd
 #   DecorationTest          Writer twip 页面下的单/双/点线/虚线/波浪线、颜色、
 #                           TEXTLINE 动作、逐词模式、着重号、阴影、浮雕、文字背景、旋转、
 #                           空心字的装饰线/着重号/文字背景、竖排日文的上方下划线、
+#                           代理对的逐词下划线与着重号、STRETCHTEXT/显式 DX 下的阴影与浮雕副本、
+#                           720 dpi 的 2 pt 双波浪线、下置圆片着重号与单/双下划线、
+#                           空心字 90° 的单下划线与上划线、
 #                           旋转 run 的 Boundary/CTM 与装饰位置一致、
 #                           720 dpi 录制设备下的 6 pt 双线间距（≥5 px = 0.176 mm）、
 #                           14 pt 单/粗/点线的线厚与偏移、96 dpi 的每像素最少间距、
@@ -486,7 +500,9 @@ validation/run-ofd-decorations.sh /tmp/decor-accept
 #   ImageMappingTest        无裁剪镜像、垂直/双轴镜像（Boundary/CTM 精确）、
 #                           镜像+clip 的裁剪方向（含 3/8 非整数裁剪）、
 #                           普通图片+clip、BMP*SCALEPART 负目标宽高、
-#                           源矩形超出位图时目标框按比例缩小、记录 map mode 的 origin、
+#                           源矩形超出位图时按 VCL 设备像素重算目标框
+#                           （x=-1/宽 2 px、另一轴越界、镜像、alpha），
+#                           记录 map mode 的 origin、
 #                           旋转（VCL 预旋转成位图，OFD 不再旋转对象）、旋转+clip、
 #                           镜像+裁剪后的 alpha 通道
 make CppunitTest_filter_ofd
@@ -528,8 +544,10 @@ make CppunitTest_filter_ofd
 #                           目录参与 DocID
 make CppunitTest_filter_ofd
 
-#   PdfNavigationTest         PDF 导出数据 → 目录/链接：按父项重建的层级、空白标题丢弃、
-#                           无目标项只写标题、目标页被跳过时丢目标、渲染页号到导出页号的映射、
+#   PdfNavigationTest         PDF 导出数据 → 目录/链接：按父项重建的层级、空白标题丢弃
+#                           （且不把它的子项挤出树：A → 空白标题 → B 时 B 仍在 A 下面）、
+#                           无目标项只写标题、目标页被跳过时丢目标、记录页号（输出页集合里
+#                           的位置，不是 renderer 下标）到导出页号的映射、
 #                           记录 MapMode 的单位与原点换算成页面 mm（Y 不翻转）、
 #                           URI 与 Goto、无目标/零面积的链接丢弃、重复链接只留一个、
 #                           形状链接优先于同一区域的记录链接、共享 id 序列（备注/命名目标/
@@ -562,19 +580,28 @@ make CppunitTest_vcl_pdfexport
 #                           Calc 打印选项的透传（默认不传时一个也不加、PrintContent/PrintRange/
 #                           PageRange/EvenOdd/SinglePageSheets/IsOnlySelectedSheets/
 #                           IsSuppressEmptyPages/View 的名称与类型、PageRange 自动补 PrintRange=1、
-#                           类型不符的选项被丢弃、缺省仍然只有 RenderDevice 等固定选项）、
+#                           类型不符的选项被丢弃、缺省仍然只有 RenderDevice 等固定选项；
+#                           文本文档的 PageRange 选页（单页/不连续范围的页序与逐页纸张、
+#                           输出页而不是文档页的 IsFirstPage/IsLastPage、记录的导航页号跟随
+#                           输出页序号、选不到页时以 page-count 失败且不产生目标、
+#                           Calc 的 PageRange 不在过滤器里二次选页）、
 #                           备注页（幻灯片在前备注页在后及各自纸张、只导备注页、隐藏页的备注页
 #                           跳过、非演示文稿不因此多导一遍、命令行 FilterOptions JSON）
 #   RasterFallbackTest      HATCH/MASK* 的 ImageObject Boundary 等于动作几何
-#                           （不是整页/整个 clip）、重放使用记录 map mode 的 origin
+#                           （不是整页/整个 clip）、原尺寸 MASK 按记录 DPI 重放
+#                           （降级缓冲区与重放尺寸一致、角部内容保留）、
+#                           MASKSCALE 的可见内容、重放使用记录 map mode 的 origin
 #                           （图表内部坐标），以及离散渐变（Steps>0）、
 #                           ELLIPTICAL/RECT 样式、多边形渐变的这些样式仍栅格化
 #   VectorGradientTest      连续矩形渐变是 PathObject + AxialShd/RadialShd：
 #                           LINEAR 四个方向（0/90/180/270）的起终点、AXIAL 的
 #                           镜像 3 个 stop、RADIAL 的圆心/半径、OfsX/OfsY、
 #                           Border 变成 stop offset、Intensity 折算颜色、
-#                           记录 map mode 的 origin、按 clip 裁剪范围、
-#                           完全被裁剪时降级、透明组内的渐变保留 Alpha
+#                           记录 map mode 的 origin、非等比 map mode 下按页面
+#                           矩形求半径与轴向（10×10 mm 横向拉伸到 20×10 mm）、
+#                           透明组按裁剪后的可见范围判定重叠（被裁开的两个对象
+#                           保持矢量，真正重叠时才整组栅格化）、按 clip 裁剪
+#                           范围、完全被裁剪时降级、透明组内的渐变保留 Alpha
 #   VectorGradientExTest    连续多边形渐变是带 Rule="Even-Odd" 的 PathObject +
 #                           AxialShd/RadialShd：三角形的几何/包围盒/轴、星形
 #                           保留全部 10 个顶点、带孔多边形保留两个子路径与
@@ -600,6 +627,13 @@ validation/run-ofd-export-acceptance.sh /path/in.ofd /tmp/accept
 validation/make-writer-mixed.py /tmp/writer-mixed.fodt
 soffice --headless --convert-to odt --outdir /tmp /tmp/writer-mixed.fodt
 validation/run-writer-ofd-export.sh /tmp/writer-mixed.odt /tmp/writer-accept
+
+# 边框线型（C2）：LineInfo 的线宽/虚线节距/线帽，twip 页面下的点线/虚线/长虚线/
+# 点划线/双点划线，1/100 mm 录制下的整数段（0.4/1.4/0.2 mm）与小数段
+# （0.4/0.45 逻辑单位 = 0.004/0.0045 mm，不先取整）、实线与虚线的
+# Butt/Round/Square 线帽（LINE 与 POLYLINE 两条路径）
+#   DashMappingTest
+make CppunitTest_filter_ofd
 
 # Writer 复杂表格（W1）：跨页拆行 + 重复标题行、横向/纵向合并单元格（含 2x2 块）、
 # 0.01/0.02/0.03/0.04/0.09/0.12 cm 的实线/虚线/点线/双线/逐边混合边框、
@@ -669,11 +703,17 @@ validation/run-calc-gui-export.sh /tmp/calc-accept/sample.ods /tmp/calc-gui 98
 # 折线图/饼图，含标题、图例、坐标轴标题与网格线；渐变/图案/40% 透明填充的四个图形；
 # 数据条/色阶/图标集；旋转与斜体单元格）→ 命令行 OFD（导出两次逐字节相同）+ 原生 PDF
 # 参考，检查页数/纸张、图表与条件格式文字（标题/图例/类目/轴标题）、图表文字必须在图表
-# 框内且不在页眉带、线性渐变填充是 AxialShd（径向渐变 + 40 % 透明、图案与位图填充
-# 仍是降级图像）与透明的 Alpha、没有占半页的降级大图，
+# 框内且不在页眉带、FILLS 页的线性渐变是 AxialShd、图案填充是降级图像、40 % 图形有
+# Alpha，且这三项都绑定到各自标签所在的 7 × 3.6 cm 目标行（同页别处的 shading/图像
+# 不能顶替；可用 validation/test-calc-charts-fills.py 自测），没有占半页的降级大图，
 # 再在 96 dpi 下用 ofd-engine 与 poppler 逐页比较
 #   PROGRAM=<build tree>/instdir/program OFD_ENGINE=<ofd-engine build> \
 #       validation/run-calc-charts-ofd.sh /tmp/calc-charts-accept
+# 两个 Calc 入口都用 PROGRAM 指定的构建（该目录缺 soffice/soffice.bin 时直接失败，不回退到别的构建），
+# run-calc-charts-ofd.sh 的渲染器按 OFD_ENGINE 或 OFD_RENDER 取 ofd-render（SKIP_RENDER=1 只做结构检查）；
+# 每组对照都要求本轮写出的 OFD 与参考 PDF 都存在，缺任一文件即失败而不再静默跳过，
+# 过程与日志记在 <work-dir>/report.txt；这里的行为可用 validation/test-ofd-acceptance-guards.sh
+# 自测（不需要构建与网络）。
 
 # 独立阅读器（ofdrw）读取与渲染
 validation/ofdcheck/run.sh inspect /tmp/accept/cli/in.ofd

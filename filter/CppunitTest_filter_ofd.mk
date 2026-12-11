@@ -41,6 +41,7 @@ $(eval $(call gb_CppunitTest_use_libraries,filter_ofd, \
     salhelper \
     sot \
     test \
+    tk \
     tl \
     unotest \
     utl \

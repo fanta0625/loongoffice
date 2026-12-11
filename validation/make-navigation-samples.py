@@ -13,6 +13,14 @@
     hyperlink.  The slides are the outline of the export and the hyperlinks are
     the link annotations.
 
+    Slide 1 also carries the two link shapes of the Impress/Draw collection: a
+    group whose hyperlink makes the whole group clickable and which contains a
+    child with a link of its own (``GROUP-URL`` and ``CHILD-URL``), and a small
+    link shape inside a larger linked text frame with the same address
+    (``NESTED-URL``): both areas describe the same part of the page, so only the
+    larger one is written, and the part of the text link around the shape stays
+    clickable.
+
     Slide 2 carries a text box with a URL field (an external address) and with a
     link to the slide ``Summary``: a text range link is painted through the
     drawinglayer, which records it in the PDF export data of the render device,
@@ -37,6 +45,15 @@
 ``writer-plain`` and ``calc-plain``
     Documents without a heading, a bookmark or a link: they must export without
     the optional navigation parts, exactly like before this feature existed.
+
+``writer-pagerange``
+    Two pages; only the second one carries a heading and an external link (the
+    first page is marked ``FIRST-PAGE``).  Exported with ``PageRange=2`` (see the
+    page range step of validation/run-ofd-navigation.sh) the package has one page,
+    the heading points at that page, the link is an annotation of it and the text
+    of the first page is not part of the package at all.  The page numbers a text
+    document records are the positions in that output page set, so using them as
+    renderer indices moved the navigation to another page or dropped it.
 
 The flat XML is converted to a regular document with ``soffice --convert-to``
 before the OFD export (see validation/run-ofd-navigation.sh); no UNO session is
@@ -70,10 +87,18 @@ EXTERNAL_URL = 'https://example.org/ofd?a=1&b=2'
 ROTATION_DEGREES = 15
 #: External target of the URL field of the text box of slide 2.
 TEXT_URL = 'https://example.org/text?x=1&y=2'
+#: Target of the group of slide 1 and of the child shape of the group.
+GROUP_URL = 'https://example.org/group?a=1&b=2'
+CHILD_URL = 'https://example.org/group/child'
+#: Target of the small link shape and of the larger linked text frame that
+#: contains it.
+NESTED_URL = 'https://example.org/nested?a=1&b=2'
 #: External target of the URL field of the drawing shape of the Writer sample.
 SHAPE_URL = 'https://example.org/shape?a=1&b=2'
 #: Name of the bookmark of the Writer sample.
 BOOKMARK_NAME = 'BM_chapter_one'
+#: External target of the link of the page range sample.
+PAGE_RANGE_URL = 'https://example.org/range?a=1&b=2'
 
 
 def impress_styles():
@@ -163,6 +188,32 @@ def build_impress_navigation():
          draw:transform="rotate({ROTATION_DEGREES * 3.141592653589793 / 180:.9f})">
       <draw:text-box><text:p>rotated internal link</text:p></draw:text-box>
      </draw:frame>
+    </draw:a>
+    <draw:a xlink:href="{NESTED_URL.replace('&', '&amp;')}" xlink:type="simple">
+     <draw:frame draw:style-name="gr2" draw:layer="layout" svg:width="1cm"
+         svg:height="3.5cm" svg:x="2cm" svg:y="11cm">
+      <draw:text-box><text:p>small</text:p></draw:text-box>
+     </draw:frame>
+    </draw:a>
+    <draw:a xlink:href="{NESTED_URL.replace('&', '&amp;')}" xlink:type="simple">
+     <draw:frame draw:style-name="gr2" draw:layer="layout" svg:width="12cm"
+         svg:height="4cm" svg:x="2cm" svg:y="11cm">
+      <draw:text-box><text:p>MARK-NESTED text link with the same target</text:p></draw:text-box>
+     </draw:frame>
+    </draw:a>
+    <draw:a xlink:href="{GROUP_URL.replace('&', '&amp;')}" xlink:type="simple">
+     <draw:g>
+      <draw:a xlink:href="{CHILD_URL}" xlink:type="simple">
+       <draw:frame draw:style-name="gr2" draw:layer="layout" svg:width="4cm"
+           svg:height="4cm" svg:x="16cm" svg:y="11cm">
+        <draw:text-box><text:p>MARK-CHILD child link</text:p></draw:text-box>
+       </draw:frame>
+      </draw:a>
+      <draw:frame draw:style-name="gr2" draw:layer="layout" svg:width="4cm"
+          svg:height="4cm" svg:x="21cm" svg:y="11cm">
+       <draw:text-box><text:p>MARK-PLAINCHILD child without a link</text:p></draw:text-box>
+      </draw:frame>
+     </draw:g>
     </draw:a>''')
     return f'''<?xml version="1.0" encoding="UTF-8"?>
 <office:document {NS} office:mimetype="application/vnd.oasis.opendocument.presentation">
@@ -260,6 +311,39 @@ def build_writer_navigation():
 '''
 
 
+def build_writer_page_range():
+    """Two pages with a heading and a link on the second one only.
+
+    The manual page break puts the heading and the link on page two, which
+    ``PageRange=2`` selects: the export then writes one page whose heading and
+    whose link belong to that page.
+    """
+    return f'''<?xml version="1.0" encoding="UTF-8"?>
+<office:document {NS} office:mimetype="application/vnd.oasis.opendocument.text">
+ <office:meta>
+  <dc:title>Writer OFD page range and links</dc:title>
+  <meta:generator>make-navigation-samples.py</meta:generator>
+ </office:meta>
+ <office:automatic-styles>{writer_styles()}
+   <style:style style:name="PageBreak" style:family="paragraph"
+       style:parent-style-name="Standard">
+    <style:paragraph-properties fo:break-before="page"/>
+   </style:style></office:automatic-styles>
+ <office:master-styles>
+  <style:master-page style:name="Standard" style:page-layout-name="PL-A4"/>
+ </office:master-styles>
+ <office:body>
+  <office:text>
+   <text:p>FIRST-PAGE text without a heading and without a link.</text:p>
+   <text:p text:style-name="PageBreak">SECOND-PAGE text before the heading.</text:p>
+   <text:h text:style-name="Heading_20_1" text:outline-level="1">Second Page</text:h>
+   <text:p>Text of the second page with an external link <text:a xlink:href="{PAGE_RANGE_URL.replace('&', '&amp;')}" xlink:type="simple">example.org</text:a>.</text:p>
+  </office:text>
+ </office:body>
+</office:document>
+'''
+
+
 def writer_plain():
     return f'''<?xml version="1.0" encoding="UTF-8"?>
 <office:document {NS} office:mimetype="application/vnd.oasis.opendocument.text">
@@ -327,6 +411,7 @@ def main():
     samples = [
         ('impress-navigation.fodp', build_impress_navigation()),
         ('writer-navigation.fodt', build_writer_navigation()),
+        ('writer-pagerange.fodt', build_writer_page_range()),
         ('writer-plain.fodt', writer_plain()),
         ('calc-plain.fods', calc_plain()),
     ]

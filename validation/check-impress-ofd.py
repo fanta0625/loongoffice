@@ -33,8 +33,11 @@ verifies the objects of the OFD package against it:
                are outlines, a missing glyph stays a text object), and that
                every bullet box has bullet geometry,
 * ``IMAGES``   one ``ImageObject`` per picture with the boundary of the rotated
-               frame and a scale-only CTM, and mirrored pictures with their own
-               pixels,
+               frame, a CTM that is the scale of that boundary (no separate
+               translation and no rotation) and mirrored pictures with their own
+               pixels: the pixels of a mirrored picture are compared with the
+               flipped pixels of the plain one, so a flip that was dropped in the
+               export fails,
 * ``TABLE``    every cell text once, inside the table frame, with the cell
                borders as stroked paths,
 * ``CHART``    title, legend and category text inside the chart frame, no
@@ -47,6 +50,7 @@ verifies the objects of the OFD package against it:
     check-impress-ofd.py --elements <file.ofd> <reference.pdf> <work-dir>
                          --manifest sample.odp.json [--dpi 96]
                          [--page-limits 1=1.0,2=2.0,...] [--picture-limit 3.0]
+                         [--engine <dir>|--renderer ofdrw|engine]
 """
 import argparse
 import json
@@ -57,6 +61,8 @@ import struct
 import subprocess
 import sys
 import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 PAGE_RE = re.compile(r"Doc_0/Pages/Page_(\d+)/Content\.xml$")
 MARKER_RE = re.compile(r"SLIDE-(\d+)")
@@ -138,6 +144,48 @@ def pdf_pages(path, work_dir, dpi):
     return pages
 
 
+def engine_renderer(engine):
+    """The ofd-render binary of an ofd-engine build or install prefix.
+
+    The engine may live in an install prefix (``bin/ofd-render`` and
+    ``lib/<triplet>/libofd.so``) or in a build directory (``ofd-render`` and
+    ``libofd.so`` side by side).  Returns ``None`` when neither exists.
+    """
+    for candidate in (os.path.join(engine, "ofd-render"),
+                      os.path.join(engine, "bin", "ofd-render")):
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def renderer_description(engine):
+    """The renderer the following render calls use, as one report line.
+
+    The acceptance runner compares this line with the renderer it announced, so
+    a declared ofdrw fallback cannot silently render with ofd-engine (or the
+    other way round).
+    """
+    if engine:
+        render = engine_renderer(engine) or os.path.join(engine, "ofd-render")
+        return "ofd renderer: ofd-engine ({})".format(render)
+    return "ofd renderer: ofdrw fallback ({})".format(
+        os.path.join(HERE, "ofdcheck", "run.sh"))
+
+
+def resolve_engine(args):
+    """The engine directory the render calls have to use, or ``None`` for ofdrw.
+
+    ``--renderer ofdrw`` forces the fallback even when the environment still
+    names an engine directory; ``--renderer engine`` requires one.
+    """
+    if getattr(args, "renderer", None) == "ofdrw":
+        return None
+    engine = args.engine or os.environ.get("OFD_ENGINE")
+    if getattr(args, "renderer", None) == "engine" and not engine:
+        raise SystemExit("--renderer engine needs --engine or $OFD_ENGINE")
+    return engine
+
+
 def render_ofd_page(path, index, dpi, work_dir, engine=None):
     """Renders one page of the OFD.
 
@@ -147,11 +195,12 @@ def render_ofd_page(path, index, dpi, work_dir, engine=None):
     development plan names for the 96 dpi comparison.
     """
     target = os.path.join(work_dir, f"ofd-page-{index:02d}.png")
-    here = os.path.dirname(os.path.abspath(__file__))
     if engine:
-        render = os.path.join(engine, "ofd-render")
-        if not os.path.exists(render):
-            render = os.path.join(engine, "bin", "ofd-render")
+        render = engine_renderer(engine)
+        if not render:
+            raise SystemExit(
+                "no ofd-render in {} (looked for ofd-render and bin/ofd-render)"
+                .format(engine))
         environment = dict(os.environ)
         library = os.path.dirname(os.path.abspath(render))
         environment["LD_LIBRARY_PATH"] = library + os.pathsep + environment.get(
@@ -159,7 +208,7 @@ def render_ofd_page(path, index, dpi, work_dir, engine=None):
         subprocess.run([render, path, target, str(index - 1), str(dpi)],
                        check=True, capture_output=True, env=environment)
         return target
-    subprocess.run([os.path.join(here, "ofdcheck", "run.sh"), "render", path,
+    subprocess.run([os.path.join(HERE, "ofdcheck", "run.sh"), "render", path,
                     str(index - 1), str(dpi), target],
                    check=True, capture_output=True)
     return target
@@ -438,6 +487,33 @@ def image_resources(archive):
     return resources
 
 
+def resource_image(archive, resources, identifier):
+    """The pixels of an image resource as a grayscale PIL image (or None)."""
+    entry = resources.get(identifier)
+    if not entry or not entry[1] or not entry[2]:
+        return None
+    try:
+        import io
+        from PIL import Image
+        return Image.open(io.BytesIO(archive.read(entry[0]))).convert("L")
+    except Exception:
+        return None
+
+
+def mirror_signature(image, mirror):
+    """Coarse pixel signature of an image, flipped as the picture is mirrored."""
+    from PIL import Image, ImageOps
+    if mirror == "horizontal":
+        image = ImageOps.mirror(image)
+    elif mirror == "vertical":
+        image = ImageOps.flip(image)
+    return list(image.resize((16, 12), Image.BILINEAR).getdata())
+
+
+def signature_difference(first, second):
+    return sum(abs(a - b) for a, b in zip(first, second)) / len(first)
+
+
 def check_images(page, entry, failures, archive):
     objects = page_objects(page)
     resources_of_package = image_resources(archive)
@@ -472,6 +548,19 @@ def check_images(page, entry, failures, archive):
         if len(ctm) != 6 or abs(ctm[1]) > 1e-6 or abs(ctm[2]) > 1e-6:
             failures.append("{}: the picture {name!r} carries a rotation in its CTM".format(
                 entry["marker"], name=picture["name"]))
+        elif (abs(ctm[0] - matched["boundary"][2]) > 0.1
+              or abs(ctm[3] - matched["boundary"][3]) > 0.1
+              or abs(ctm[4]) > 1e-6 or abs(ctm[5]) > 1e-6):
+            # The reader maps the resource onto the unit square, so the CTM
+            # carries the scale of the picture; a CTM that is not the size of
+            # the boundary (or that translates the picture again) draws it at
+            # the wrong place or size.
+            failures.append(
+                "{}: the picture {name!r} has CTM {ctm} for the boundary {box} "
+                "(expected {width:.2f} 0 0 {height:.2f} 0 0)".format(
+                    entry["marker"], name=picture["name"], ctm=ctm,
+                    box=" ".join("%.2f" % value for value in matched["boundary"]),
+                    width=matched["boundary"][2], height=matched["boundary"][3]))
         resource = resources_of_package.get(matched["resource"])
         if not resource or not resource[1] or not resource[2]:
             failures.append("{}: the picture {name!r} has no PNG resource ({id})".format(
@@ -488,7 +577,35 @@ def check_images(page, entry, failures, archive):
         if resource is not None and resource == plain:
             failures.append("{}: the picture {name!r} shares the resource of the "
                             "unmirrored one".format(entry["marker"], name=picture["name"]))
-    print("  pictures: {count} image objects, boundaries and CTMs match".format(
+    # The pixels of a mirrored picture are the mirrored pixels of the plain one:
+    # a flip that was dropped in the export would compare better without the
+    # mirror (and a different picture would not compare at all).
+    plain_image = resource_image(archive, resources_of_package, plain)
+    if plain_image is not None:
+        for picture in entry["pictures"]:
+            if not picture["mirror"] or picture["clipped"] or picture["rotation"]:
+                continue
+            resource = resources.get(picture["name"], (None, None))[0]
+            image = resource_image(archive, resources_of_package, resource)
+            if image is None:
+                continue
+            flipped = mirror_signature(plain_image, picture["mirror"])
+            unflipped = mirror_signature(plain_image, None)
+            actual = mirror_signature(image, None)
+            difference = signature_difference(flipped, actual)
+            wrong = signature_difference(unflipped, actual)
+            state = "ok" if difference <= 24.0 and difference < wrong else "MISMATCH"
+            print("  mirror {}: {} dB difference to the mirrored plain picture, "
+                  "{} dB to the unmirrored one ({})".format(
+                      picture["name"], round(difference, 1), round(wrong, 1), state))
+            if difference > 24.0 or difference >= wrong:
+                failures.append(
+                    "{}: the picture {name!r} is not the {mirror} mirror of the plain "
+                    "one (pixel difference {difference:.1f} to the mirrored and "
+                    "{wrong:.1f} to the unmirrored plain picture)".format(
+                        entry["marker"], name=picture["name"], mirror=picture["mirror"],
+                        difference=difference, wrong=wrong))
+    print("  pictures: {count} image objects, boundaries, CTMs and mirrors match".format(
         count=len(objects["images"])))
     return resources
 
@@ -629,9 +746,8 @@ def run_elements(args):
             page_number, _, value = item.partition("=")
             limits[int(page_number)] = float(value)
     reference = pdf_pages(args.pdf, work, args.dpi)
-    engine = args.engine or os.environ.get("OFD_ENGINE")
-    print("ofd renderer: {}".format(
-        os.path.join(engine, "ofd-render") if engine else "ofdcheck (ofdrw)"))
+    engine = resolve_engine(args)
+    print(renderer_description(engine))
     print()
     print("{:>4} {:>16} {:>16} {:>10}".format("page", "ofd mm", "pdf mm", "difference"))
     for entry in manifest["pages"]:
@@ -793,6 +909,11 @@ def main():
     parser.add_argument("--page-limits", help="per page rendering limits, e.g. 1=1.0,4=4.0")
     parser.add_argument("--engine", help="directory with ofd-render and libofd.so "
                                          "(default: $OFD_ENGINE, else ofdrw)")
+    parser.add_argument("--renderer", choices=("engine", "ofdrw"),
+                        help="element acceptance: renderer to use, the ofd-engine binary "
+                             "or the ofdrw reader of ofdcheck even when "
+                             "--engine/$OFD_ENGINE is set (default: ofd-engine when "
+                             "--engine/$OFD_ENGINE is set, else ofdrw)")
     parser.add_argument("--structure-only", action="store_true",
                         help="element mode: check the objects, do not render")
     parser.add_argument("--picture-limit", type=float, default=3.0,

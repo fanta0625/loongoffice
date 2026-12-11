@@ -14,6 +14,8 @@ transformation OFD has to reproduce:
                          that has an alpha channel
   images.fodt  Writer    inline pictures that are mirrored, clipped, clipped and
                          mirrored, rotated by 90/30 degrees and rotated+mirrored
+  images-calc.fods Calc  page anchored pictures: plain, rotated by 90, 30 and
+                         180 degrees (C9: the Calc rotation path)
 
 The transformations are written with plain ODF attributes, so no office
 instance is needed:
@@ -276,6 +278,85 @@ WRITER_CASES = [
 WRITER_SIZE = (60.0, 45.0)
 
 
+CALC_NS = DRAW_NS + (
+    ' xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"')
+
+# (name, graphic properties, x, y in mm) of the page anchored pictures of the
+# Calc sample.  A picture rotated in Calc is stored as a draw:transform matrix on
+# the frame (LibreOffice itself writes the same matrix as
+# "rotate (...) translate (...)"); the transform rotates the frame about its own
+# centre in sheet coordinates, exactly like the Draw and Impress samples.
+CALC_CASES = [
+    ("plain", "", 20.0, 30.0),
+    ("rot-90", "ROTATE:90", 120.0, 30.0),
+    ("rot-30", "ROTATE:30", 20.0, 120.0),
+    ("rot-180", "ROTATE:180", 120.0, 120.0),
+]
+
+CALC_SIZE = (60.0, 45.0)
+
+
+def build_calc(target, images):
+    """A Calc sheet with page anchored pictures, three of them rotated.
+
+    Calc anchors a drawing object to a cell (``table:end-cell-address``) or to
+    the page.  The page anchor keeps the frame geometry in ``svg:x``/``svg:y``
+    page millimetres, which a flat ODF file can express without an office
+    instance; LibreOffice converts the file to a regular ODS before the export.
+    """
+    styles = []
+    frames = []
+    for index, (name, raw, x, y) in enumerate(CALC_CASES):
+        properties, angle = rotate(raw)
+        transform = ""
+        if angle is not None:
+            transform = (f' draw:transform="'
+                         f'{rotation_matrix(angle, x, y, *CALC_SIZE)}"')
+        styles.append(
+            f'<style:style style:name="gr{index}" style:family="graphic">'
+            f'<style:graphic-properties draw:stroke="none" draw:fill="none" '
+            f'{properties}/></style:style>')
+        frames.append(
+            f'<draw:frame draw:style-name="gr{index}" draw:layer="layout" '
+            f'draw:name="Image {index}" text:anchor-type="page" '
+            f'svg:x="{mm(x)}" svg:y="{mm(y)}" svg:width="{mm(CALC_SIZE[0])}" '
+            f'svg:height="{mm(CALC_SIZE[1])}"{transform}>'
+            f'<draw:image><office:binary-data>{images[0]}</office:binary-data>'
+            f'</draw:image></draw:frame>')
+
+    document = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        f'<office:document {CALC_NS} office:version="1.3" '
+        'office:mimetype="application/vnd.oasis.opendocument.spreadsheet">'
+        '<office:automatic-styles>'
+        + "".join(styles)
+        + '<style:style style:name="ta1" style:family="table">'
+        '<style:table-properties table:display="true"/></style:style>'
+        '<style:style style:name="co1" style:family="table-column">'
+        '<style:table-column-properties style:column-width="2cm"/>'
+        '</style:style>'
+        '<style:style style:name="ro1" style:family="table-row">'
+        '<style:table-row-properties style:row-height="0.6cm"/>'
+        '</style:style>'
+        '<style:page-layout style:name="pm1">'
+        '<style:page-layout-properties fo:page-width="29.7cm" '
+        'fo:page-height="21cm" style:print-orientation="landscape" '
+        'fo:margin="1cm"/></style:page-layout>'
+        '</office:automatic-styles>'
+        '<office:master-styles><style:master-page style:name="Default" '
+        'style:page-layout-name="pm1"/></office:master-styles>'
+        '<office:body><office:spreadsheet>'
+        '<table:table table:name="Sheet1" table:style-name="ta1">'
+        '<table:table-column table:style-name="co1" '
+        'table:number-columns-repeated="15"/>'
+        + ''.join('<table:table-row table:style-name="ro1">'
+                  + ('<table:table-cell>' + ''.join(frames) + '</table:table-cell>'
+                     if index == 0 else '<table:table-cell/>')
+                  + '</table:table-row>' for index in range(30))
+        + '</table:table></office:spreadsheet></office:body></office:document>')
+    open(target, "w", encoding="utf-8").write(document)
+
+
 def build_writer(target, images):
     styles = []
     paragraphs = []
@@ -327,6 +408,7 @@ def main():
     build_draw(os.path.join(out_dir, "images-draw.fodg"), images)
     build_impress(os.path.join(out_dir, "images-impress.fodp"), images)
     build_writer(os.path.join(out_dir, "images-writer.fodt"), images)
+    build_calc(os.path.join(out_dir, "images-calc.fods"), images)
     print(out_dir)
 
 

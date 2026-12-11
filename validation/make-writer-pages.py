@@ -16,7 +16,10 @@ The sample covers the Writer page layout features that W2 has to verify:
 * a page style that only starts on right pages (``style:page-usage="right"``),
   which makes Writer insert an empty page.  The empty page has to stay in the
   OFD output (``IsSkipEmptyPages=false``) while the native PDF export drops it
-  by default.
+  by default,
+* a plain right page of the mirrored main page style that is neither the first
+  page of the style run nor a right-only page style (``MARK-RIGHT``): its
+  header and footer are the right variants and its mirrored margins swap sides.
 
 Every page carries unique single word markers (``MARK-P4``) so the acceptance
 check can follow the page order and compare the position of the pagination
@@ -65,9 +68,12 @@ PAGE_COLUMNS = {'PL-A4P-2COL': ('21cm', '29.7cm', 'portrait',
 # Master pages: name, page layout, follow up master page, header/footer texts.
 # ``header`` is the header of the right pages (and the shared one), ``header-left``
 # the header of the left pages, ``header-first`` the header of the first page of
-# the run.
+# the run.  The main page style follows itself, so the page after the last
+# paragraph of the sample (``MARK-RIGHT``) stays in the main page style and is a
+# plain right page: not the first page of the run and not a right-only page
+# style.
 MASTERS = [
-    ('Standard', 'PL-A4P', 'MF-Cols',
+    ('Standard', 'PL-A4P', 'Standard',
      ('HEADER-R', 'HEADER-L', 'HEADER-FIRST', 'FOOTER-R', 'FOOTER-L', 'FOOTER-FIRST')),
     ('MF-Cols', 'PL-A4P-2COL', 'MF-Landscape',
      ('HEADER-COL2', None, None, 'FOOTER-COL2', None, None)),
@@ -275,6 +281,10 @@ def body(count, page_columns_count):
   {page_column_paragraphs(page_columns_count)}
   <text:p text:style-name="Master-Standard">MARK-END back on the main page style,
    end of the document.</text:p>
+  <text:p text:style-name="Marker">MARK-RIGHT a normal right page of the main page
+   style: the page follows the first page of the style run, so the header and the
+   footer are the right variants and the mirrored margins put the body at 2.5 cm.
+   This is the plain right page case next to the right-only page style above.</text:p>
 '''
 
 

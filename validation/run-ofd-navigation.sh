@@ -6,8 +6,10 @@
 # For the samples of validation/make-navigation-samples.py the script
 #
 #   1. writes a presentation (slide names, a hidden slide, an external
-#      hyperlink, a rotated frame with an internal hyperlink, a text box with
-#      two URL fields) and a Writer document (three levels of headings, a
+#      hyperlink, a rotated frame with an internal hyperlink, a group with its
+#      own hyperlink and a linked child, a small link shape inside a larger
+#      linked text frame with the same address, a text box with two URL fields)
+#      and a Writer document (three levels of headings, a
 #      bookmark, a table of contents, an external and an internal text link, a
 #      cross reference, a text frame with two URL fields on the second page) as
 #      flat ODF and converts them,
@@ -31,7 +33,13 @@
 #   7. exports the presentation a second and a third time with "Export notes
 #      pages" and with "Export only notes pages", checks the page set and the
 #      page order (validation/check-impress-notes-ofd.py), the navigation of the
-#      engine and the pixels against a PDF with the same option.
+#      engine and the pixels against a PDF with the same option,
+#   8. exports the page range sample (validation/make-navigation-samples.py:
+#      two pages, a heading and an external link on the second one only) with
+#      PageRange=2: the package has one page, the heading points at it, the link
+#      is an annotation of it, the engine reports the same and the page renders
+#      like the page of the PDF exported with the same range; the navigation is
+#      compared with that PDF as well (validation/compare-ofd-navigation-pdf.py).
 #
 # Environment:
 #   TREE=<build tree>          default: this repository (for the validation scripts)
@@ -239,7 +247,7 @@ run_case() { # case native ofd-filter
 outline[0] title="Overview" depth=0 parent=-1 page=0
 outline[1] title="Details" depth=0 parent=-1 page=1
 outline[2] title="Summary" depth=0 parent=-1 page=2
-page[0] links=2
+page[0] links=5
 page[1] links=2
 page[2] links=0' ;;
             writer-navigation)
@@ -266,6 +274,12 @@ page[0] links=0' ;;
                     || { note "   FAILED: the external link is not the expected URI link"; exit 1; }
                 grep -q 'link\[1\] kind=2 page=1 bounds=.* uri=""' "$dump" \
                     || { note "   FAILED: the internal link is not a jump to page 2"; exit 1; }
+                grep -q 'link\[2\] kind=1 page=-1 bounds=.* uri="https://example.org/nested?a=1&b=2"' "$dump" \
+                    || { note "   FAILED: the nested links are not written as one URI link"; exit 1; }
+                grep -q 'link\[3\] kind=1 page=-1 bounds=.* uri="https://example.org/group?a=1&b=2"' "$dump" \
+                    || { note "   FAILED: the group link is not a link annotation"; exit 1; }
+                grep -q 'link\[4\] kind=1 page=-1 bounds=.* uri="https://example.org/group/child"' "$dump" \
+                    || { note "   FAILED: the link of the child of the group is not a link annotation"; exit 1; }
                 grep -q 'page\[1\] links=2' "$dump" \
                     || { note "   FAILED: the URL fields of the text box are not link annotations"; exit 1; }
                 ;;
@@ -383,8 +397,7 @@ page[5] links=0'
 
         note ""
         note "== impress-only-notes: engine C API"
-        local only_dump="$WORK/impress-only-notes.dump"
-        LD_LIBRARY_PATH="$LIBDIR" "$WORK/ofd-navigation-dump" "$WORK/impress-only-notes.ofd" \
+        local only_dump="$WORK/impress-only-notes.dump"        LD_LIBRARY_PATH="$LIBDIR" "$WORK/ofd-navigation-dump" "$WORK/impress-only-notes.ofd" \
             > "$only_dump" 2>&1
         cat "$only_dump" | tee -a "$REPORT"
         expected='abi=1 pages=3 outlines=0
@@ -420,6 +433,86 @@ page[2] links=0'
     done
 }
 
+# The page range of a text document: its pagination covers the whole document
+# (the PDF export walks the range itself), so the export selects the pages and
+# the navigation the module recorded is numbered by the position in that page
+# set.  The sample has a heading and an external link on its second page only.
+run_page_range_case() {
+    local sample="$WORK/writer-pagerange.odt"
+    if [ ! -f "$WORK/writer-pagerange.fodt" ]; then
+        note "no page range sample, the case is skipped"
+        return 0
+    fi
+    # The other samples are converted by run_case(); this one is only used here.
+    [ -f "$sample" ] || "$PROGRAM/soffice" --headless --norestore --convert-to odt \
+        --outdir "$WORK" "$WORK/writer-pagerange.fodt" 2>&1 | tail -1 | tee -a "$REPORT"
+    [ -f "$sample" ] || { note "   FAILED: the page range sample is not a Writer document"; exit 1; }
+    local range='{"PageRange":{"type":"string","value":"2"}}'
+
+    note ""
+    note "== writer-pagerange: export"
+    "$PROGRAM/soffice" --headless --norestore --convert-to \
+        "ofd:writer_ofd_export:$range" --outdir "$WORK" "$sample" 2>&1 | tail -1 \
+        | tee -a "$REPORT"
+    "$PROGRAM/soffice" --headless --norestore --convert-to \
+        "pdf:writer_pdf_Export:$range" --outdir "$WORK" "$sample" 2>&1 | tail -1 \
+        | tee -a "$REPORT"
+
+    local base="$WORK/writer-pagerange"
+    note ""
+    note "== writer-pagerange: package structure"
+    python3 "$TREE/validation/check-ofd-navigation.py" "$base.ofd" writer-pagerange 2>&1 \
+        | tee -a "$REPORT"
+
+    note ""
+    note "== writer-pagerange: navigation against the PDF export"
+    python3 "$TREE/validation/compare-ofd-navigation-pdf.py" "$base.ofd" "$base.pdf" 2>&1 \
+        | tee -a "$REPORT"
+
+    if [ -x "$WORK/ofd-navigation-dump" ]; then
+        note ""
+        note "== writer-pagerange: engine C API"
+        local dump="$WORK/writer-pagerange.dump"
+        LD_LIBRARY_PATH="$LIBDIR" "$WORK/ofd-navigation-dump" "$base.ofd" > "$dump" 2>&1
+        cat "$dump" | tee -a "$REPORT"
+        if grep -q FAILED "$dump"; then
+            note "   FAILED: the engine does not read the page range package"
+            exit 1
+        fi
+        local expected='abi=1 pages=1 outlines=1
+outline[0] title="Second Page" depth=0 parent=-1 page=0
+page[0] links=1'
+        if ! printf '%s\n' "$expected" | diff -u - <(grep -v '^link\[' "$dump"); then
+            note "   FAILED: the engine reports another page set or navigation than expected"
+            exit 1
+        fi
+        grep -q 'link\[0\] kind=1 page=-1 .*uri="https://example.org/range?a=1&b=2"' "$dump" \
+            || { note "   FAILED: the external link of the second page is not the expected URI link"; exit 1; }
+    fi
+
+    [ -n "${SKIP_RENDER:-}" ] && return 0
+    [ -n "$RENDER" ] || { note "no ofd-render, rendering skipped"; return 0; }
+    rm -rf "$WORK/render-writer-pagerange" "$WORK/pdf-writer-pagerange"
+    mkdir -p "$WORK/render-writer-pagerange" "$WORK/pdf-writer-pagerange"
+    LD_LIBRARY_PATH="$LIBDIR" "$RENDER" --all "$base.ofd" "$WORK/render-writer-pagerange" 96 2 \
+        >/dev/null 2>&1
+    pdftoppm -r 96 -png "$base.pdf" "$WORK/pdf-writer-pagerange/p"
+    note ""
+    note "== writer-pagerange: ofd-engine against the PDF reference (96 dpi)"
+    local value
+    [ -f "$WORK/render-writer-pagerange/page-1.png" ] \
+        || { note "   FAILED: the package has no first page to render"; exit 1; }
+    [ -f "$WORK/pdf-writer-pagerange/p-1.png" ] \
+        || { note "   FAILED: the PDF export of the page range has no first page"; exit 1; }
+    value=$(difference "$WORK/pdf-writer-pagerange/p-1.png" "$WORK/render-writer-pagerange/page-1.png")
+    note "   page 1: $value % of the pixels differ"
+    check_limit "$value" "$(case_limit writer-pagerange)" "writer-pagerange page 1" || exit 1
+    if [ -f "$WORK/render-writer-pagerange/page-2.png" ]; then
+        note "   FAILED: the package carries a page outside the page range"
+        exit 1
+    fi
+}
+
 build_engine_dump || true
 python3 "$TREE/validation/make-navigation-samples.py" "$WORK" >/dev/null
 run_case impress-navigation odp impress_ofd_export
@@ -427,6 +520,7 @@ run_case writer-navigation odt writer_ofd_export
 run_case writer-plain odt writer_ofd_export
 run_case calc-plain ods calc_ofd_export
 run_notes_case
+run_page_range_case
 
 note ""
 note "report: $REPORT"

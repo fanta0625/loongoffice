@@ -23,6 +23,18 @@
 #   4. renders every page with ofd-engine and compares it with the PDF render
 #      (96 dpi), and every picture region of the pictures slide separately.
 #
+# The run only passes when both exports, the repeat comparison and the checker
+# succeed and when the checked files were written by this run: the OFD, the
+# repeated OFD and the PDF are removed before the exports, so a converter that
+# returns zero without writing anything cannot pass on the files of an earlier
+# run.  Every failing step prints "FAILED: ..." and exits with status 1, the
+# complete converter output stays in the report.
+#
+# The renderer is chosen explicitly and the checker reports the one it uses;
+# when no ofd-render is found the run uses the ofdrw reader of
+# validation/ofdcheck/run.sh as fallback and fails when the checker renders with
+# another renderer than the one the run announced.
+#
 # Environment:
 #   TREE=<build tree>          default: this repository (for the validation scripts)
 #   PROGRAM=<instdir>/program  soffice of the build to test, default $TREE/instdir
@@ -32,39 +44,50 @@
 #                              5=1.5,6=1.5 percent)
 #   PICTURE_LIMIT=<percent>    tolerated difference of one picture, default 3.0
 #   DPI=<dpi>                  rendering resolution, default 96
-#   SKIP_RENDER=1              skip step 4
-set -eu
+#   SKIP_RENDER=1              skip step 4; the object check still runs and its
+#                              result is reported
+set -eu -o pipefail
 WORK=${1:?usage: run-impress-elements-ofd.sh <work-dir>}
-TREE=${TREE:-$(cd "$(dirname "$0")/.." && pwd)}
+HERE=$(cd "$(dirname "$0")" && pwd)
+TREE=${TREE:-$(cd "$HERE/.." && pwd)}
 PROGRAM=${PROGRAM:-$TREE/instdir/program}
 ENGINE=${OFD_ENGINE:-/tmp/ofd-sdk/usr}
 RENDER=$(find "$ENGINE" -maxdepth 3 -name ofd-render -type f -print -quit 2>/dev/null || true)
 DPI=${DPI:-96}
 
+# shellcheck source=validation/ofd-acceptance.sh
+. "$HERE/ofd-acceptance.sh"
+
 mkdir -p "$WORK"
 REPORT="$WORK/report.txt"
 : > "$REPORT"
 
-note() { echo "$@" | tee -a "$REPORT"; }
-
-python3 "$TREE/validation/make-impress-elements.py" "$WORK" >/dev/null
+accept_note "LoongOffice OFD Impress element acceptance"
+accept_note "build tree: $TREE"
+accept_note "date: $(date -Iseconds)"
 SAMPLE="$WORK/impress-elements.odp"
-
-note "== sample: $SAMPLE"
-"$PROGRAM/soffice" --headless --norestore --convert-to pdf --outdir "$WORK" "$SAMPLE" \
-    2>&1 | grep -v "prox\|localhost" | tail -1 | tee -a "$REPORT"
-"$PROGRAM/soffice" --headless --norestore --convert-to 'ofd:impress_ofd_export' \
-    --outdir "$WORK" "$SAMPLE" 2>&1 | grep -v "prox\|localhost" | tail -1 | tee -a "$REPORT"
+accept_expect "$SAMPLE" "$WORK/impress-elements.odp.json"
+accept_run "the sample deck" python3 "$TREE/validation/make-impress-elements.py" "$WORK"
+accept_require "the sample deck" "$SAMPLE"
+accept_note "== sample: $SAMPLE"
+accept_expect "$WORK/impress-elements.ofd" "$WORK/impress-elements.pdf" \
+    "$WORK/repeat/impress-elements.ofd"
+mkdir -p "$WORK/repeat"
+accept_soffice "the PDF reference export" "$PROGRAM/soffice" --headless --norestore \
+    --convert-to pdf --outdir "$WORK" "$SAMPLE"
+accept_require "the PDF reference export" "$WORK/impress-elements.pdf"
+accept_soffice "the OFD export" "$PROGRAM/soffice" --headless --norestore \
+    --convert-to 'ofd:impress_ofd_export' --outdir "$WORK" "$SAMPLE"
+accept_require "the OFD export" "$WORK/impress-elements.ofd"
 
 # Repeatability: the same document exports to the same bytes.
-mkdir -p "$WORK/repeat"
-"$PROGRAM/soffice" --headless --norestore --convert-to 'ofd:impress_ofd_export' \
-    --outdir "$WORK/repeat" "$SAMPLE" >/dev/null 2>&1
+accept_soffice "the repeated OFD export" "$PROGRAM/soffice" --headless --norestore \
+    --convert-to 'ofd:impress_ofd_export' --outdir "$WORK/repeat" "$SAMPLE"
+accept_require "the repeated OFD export" "$WORK/repeat/impress-elements.ofd"
 if cmp -s "$WORK/impress-elements.ofd" "$WORK/repeat/impress-elements.ofd"; then
-    note "repeat export: byte identical"
+    accept_note "repeat export: byte identical"
 else
-    note "FAILED: the second export differs"
-    exit 1
+    accept_fail "the second export differs from the first (not byte identical)"
 fi
 
 ARGS=(--elements "$WORK/impress-elements.ofd" "$WORK/impress-elements.pdf" "$WORK/check"
@@ -72,19 +95,55 @@ ARGS=(--elements "$WORK/impress-elements.ofd" "$WORK/impress-elements.pdf" "$WOR
 [ -n "${PAGE_LIMITS:-}" ] && ARGS+=(--page-limits "$PAGE_LIMITS")
 [ -n "${PICTURE_LIMIT:-}" ] && ARGS+=(--picture-limit "$PICTURE_LIMIT")
 
-if [ -n "${SKIP_RENDER:-}" ]; then
-    note "SKIP_RENDER is set, only the objects of the package are checked"
+DECLARED=""
+if [ "${SKIP_RENDER:-0}" = 1 ]; then
+    accept_note ""
+    accept_note "SKIP_RENDER=1: only the objects of the package are checked, the rendering comparison is skipped"
     ARGS+=(--structure-only)
 elif [ -n "$RENDER" ]; then
-    ARGS+=(--engine "$(dirname "$RENDER")")
+    # The PDF renders and the comparison need poppler and the Python modules.
+    accept_require_program pdftoppm pdfinfo pdftotext
+    accept_require_python PIL
+    ARGS+=(--engine "$(dirname "$RENDER")" --renderer engine)
+    DECLARED="ofd-engine"
 else
-    note "no ofd-render in $ENGINE, the ofdrw reader of ofdcheck is used"
+    accept_note ""
+    accept_note "no ofd-render in $ENGINE: the ofdrw reader of validation/ofdcheck/run.sh renders the OFD"
+    accept_require_program java
+    # Force the fallback: without --renderer the checker would use $OFD_ENGINE
+    # from the environment, which may name a directory without ofd-render.
+    ARGS+=(--renderer ofdrw)
+    DECLARED="ofdrw"
 fi
 
-note ""
-python3 "$TREE/validation/check-impress-ofd.py" "${ARGS[@]}" 2>&1 | tee -a "$REPORT"
-STATUS=${PIPESTATUS[0]}
+accept_note ""
+accept_check "the element and render checker" python3 \
+    "$TREE/validation/check-impress-ofd.py" "${ARGS[@]}"
 
-note ""
-note "report: $REPORT"
-exit "$STATUS"
+if [ -n "$DECLARED" ]; then
+    declared=$(grep -m1 '^ofd renderer: ' "$REPORT" || true)
+    [ -n "$declared" ] || accept_fail "the checker did not report the renderer it used"
+    case $DECLARED in
+        ofd-engine)
+            case $declared in
+                'ofd renderer: ofd-engine ('*) ;;
+                *) accept_fail "the checker rendered with \"$declared\" although the run announced ofd-engine" ;;
+            esac
+            ;;
+        ofdrw)
+            case $declared in
+                'ofd renderer: ofdrw fallback ('*) ;;
+                *) accept_fail "the checker rendered with \"$declared\" although the run announced the ofdrw fallback" ;;
+            esac
+            ;;
+    esac
+    accept_note "rendering: $declared"
+fi
+
+accept_note ""
+accept_note "report: $REPORT"
+if [ -z "$DECLARED" ]; then
+    accept_note "PASSED: Impress element objects of the package (rendering skipped, SKIP_RENDER=1)"
+else
+    accept_note "PASSED: Impress element objects and the $DPI dpi render comparison ($DECLARED)"
+fi

@@ -17,6 +17,14 @@ decoration geometry the exporter has to generate is there:
 The page count and the physical boxes are compared with the PDF reference.  A
 missing decoration prints a line with ``MISSING``; the exit code is nonzero if
 anything is missing.
+
+``--required NAME[,NAME...]`` names the cases of the sample that are mandatory:
+a missing case fails even when it is optional for the other components, the
+marker has to be exactly one text run (matched as a whole token, so
+``DECOR-UNDERLINE-DASH`` does not match ``DECOR-UNDERLINE-DASHDOT``) and the
+number of decoration paths has to be exactly the expected one.  The Writer
+sample requires ``ROT-CHAR-90`` and ``UNDERLINE-DOUBLE-SMALL`` (the 90 degree
+run and the 6 pt double underline of N2).
 """
 import argparse
 import re
@@ -173,7 +181,12 @@ OPTIONAL = {'UNDERLINE-DASHDOTDOT', 'UNDERLINE-BOLD', 'STRIKEOUT-DOUBLE', 'ROT-C
             'UNDERLINE-DOUBLE-SMALL'}
 
 
-def check_page(content, required=None):
+def has_marker(text, marker):
+    """True when the marker appears as a whole token (not as a prefix)."""
+    return re.search(r'(?<![\w-])' + re.escape(marker) + r'(?![\w-])', text) is not None
+
+
+def check_page(content, required=()):
     page_objects = objects(content)
     texts = [o for o in page_objects if o.kind == 'TextObject']
     paths = [o for o in page_objects if o.kind == 'PathObject']
@@ -184,15 +197,16 @@ def check_page(content, required=None):
     assigned = assign_paths(texts, paths)
 
     for name, expectation in CASES.items():
-        if required is not None and name not in required:
-            continue
         marker = 'DECOR-' + name
-        runs = [t for t in texts if marker in t.text]
+        runs = [t for t in texts if has_marker(t.text, marker)]
         if not runs:
             # Calc and Impress samples do not carry every case.
-            if name in OPTIONAL:
+            if name in OPTIONAL and name not in required:
                 continue
             problems.append(f'{marker}: no text object in the OFD page')
+            continue
+        if len(runs) != 1:
+            problems.append(f'{marker}: {len(runs)} text objects carry the marker')
             continue
 
         run = runs[0]
@@ -211,9 +225,10 @@ def check_page(content, required=None):
                 lines = [p for p in stroked
                          if p.y < baseline and p.bottom > run.y]
             expected_paths = expectation['paths']
-            if len(lines) < expected_paths:
+            exact = name in required
+            if len(lines) < expected_paths or (exact and len(lines) != expected_paths):
                 problems.append(f'{marker}: {len(lines)} line path(s), '
-                                f'expected {expected_paths}')
+                                f'expected {"exactly " if exact else ""}{expected_paths}')
                 continue
             lines = sorted(lines, key=lambda p: p.y)
             if expectation.get('word_line'):
@@ -275,9 +290,11 @@ def check_page(content, required=None):
             if run.boundary[3] <= run.boundary[2]:
                 problems.append(f'{marker}: the text object is not rotated '
                                 f'({run.boundary[2]:.2f} x {run.boundary[3]:.2f} mm)')
-            elif len(stroked) < expectation['paths']:
+            elif not stroked:
+                problems.append(f'{marker}: no decorated path next to the rotated run')
+            elif name in required and len(stroked) != expectation['paths']:
                 problems.append(f'{marker}: {len(stroked)} decorated path(s), '
-                                f'expected {expectation["paths"]}')
+                                f'expected exactly {expectation["paths"]}')
             else:
                 line = stroked[0]
                 if line.boundary[2] >= line.boundary[3]:
@@ -324,7 +341,15 @@ def main():
     parser.add_argument('ofd')
     parser.add_argument('pdf')
     parser.add_argument('--page', type=int, default=0)
+    parser.add_argument('--required', action='append', default=[],
+                        help='comma separated case names that are mandatory '
+                             '(for example ROT-CHAR-90,UNDERLINE-DOUBLE-SMALL)')
     args = parser.parse_args()
+    required = {name.strip() for value in args.required
+                for name in value.split(',') if name.strip()}
+    unknown = required - set(CASES)
+    if unknown:
+        raise SystemExit(f'unknown required decoration case(s): {", ".join(sorted(unknown))}')
 
     with zipfile.ZipFile(args.ofd) as archive:
         page_count = len([n for n in archive.namelist() if n.endswith('Content.xml')])
@@ -335,11 +360,12 @@ def main():
         problems.append(f'page count OFD {page_count} != PDF {pdf_pages}')
 
     content = read_page(args.ofd, args.page)
-    page_problems, checked = check_page(content)
+    page_problems, checked = check_page(content, required)
     problems.extend(page_problems)
     for problem in problems:
         print('MISSING ' + problem)
-    print(f'checked {len(checked)} decoration cases on page {args.page + 1}')
+    print(f'checked {len(checked)} decoration cases on page {args.page + 1}'
+          f'{f" (required: {", ".join(sorted(required))})" if required else ""}')
     if problems:
         return 1
     print('all decorations present')

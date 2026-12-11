@@ -158,40 +158,24 @@ Rect shapeBounds(const uno::Reference<drawing::XShape>& rShape,
     return aRect;
 }
 
-/** Collects the hyperlinks of one shape into rLinks.
+/** Adds the hyperlink of one shape to rLinks, if it has one.
 
-    A group shape carries no hyperlink of its own; its children do, so the
-    collection descends into the group.  A link whose target cannot be resolved
-    (an internal link to a name that is not a page of the export) is left out
-    instead of writing a target that leads nowhere. */
-void collectShapeLinks(const uno::Reference<drawing::XShape>& rShape,
-                       const std::map<OUString, sal_Int32>& rPageTargets,
-                       std::vector<LinkAnnot>& rLinks)
+    A link whose target cannot be resolved (an internal link to a name that is
+    not a page of the export) is left out instead of writing a target that leads
+    nowhere. */
+void addShapeLink(const uno::Reference<drawing::XShape>& rShape,
+                  const uno::Reference<beans::XPropertySet>& rProperties,
+                  const std::map<OUString, sal_Int32>& rPageTargets,
+                  std::vector<LinkAnnot>& rLinks)
 {
-    const uno::Reference<drawing::XShapes> xGroup(rShape, uno::UNO_QUERY);
-    const bool bGroup = xGroup.is()
-                        && rShape->getShapeType() == u"com.sun.star.drawing.GroupShape"_ustr;
-    if (bGroup)
-    {
-        const sal_Int32 nChildren = xGroup->getCount();
-        for (sal_Int32 i = 0; i < nChildren; ++i)
-        {
-            const uno::Reference<drawing::XShape> xChild(xGroup->getByIndex(i), uno::UNO_QUERY);
-            if (xChild.is())
-                collectShapeLinks(xChild, rPageTargets, rLinks);
-        }
-        return;
-    }
-
-    const uno::Reference<beans::XPropertySet> xProperties(rShape, uno::UNO_QUERY);
     // The hyperlink of a drawing shape is its "Hyperlink" property (the UNO
     // name of com.sun.star.drawing.Shape::Hyperlink); a text range carries
     // "HyperLinkURL" instead, which is not a shape property.
-    const OUString aUrl = readString(xProperties, u"Hyperlink"_ustr).trim();
+    const OUString aUrl = readString(rProperties, u"Hyperlink"_ustr).trim();
     if (aUrl.isEmpty())
         return;
 
-    const Rect aBounds = shapeBounds(rShape, xProperties);
+    const Rect aBounds = shapeBounds(rShape, rProperties);
     LinkAnnot aLink;
     aLink.placement.set(aBounds.x, aBounds.y, aBounds.x + aBounds.width,
                         aBounds.y + aBounds.height);
@@ -217,7 +201,33 @@ void collectShapeLinks(const uno::Reference<drawing::XShape>& rShape,
     }
     // HyperLinkTarget (the frame a link opens in) has no OFD equivalent: a
     // reader opens a URI with its own viewer.
-    rLinks.push_back(aLink);
+    rLinks.push_back(std::move(aLink));
+}
+
+/** Collects the hyperlinks of one shape into rLinks.
+
+    A group shape can carry a hyperlink of its own, which makes its whole area
+    clickable, and its children can carry their own links, so the group's link
+    and the links of every descendant are collected. */
+void collectShapeLinks(const uno::Reference<drawing::XShape>& rShape,
+                       const std::map<OUString, sal_Int32>& rPageTargets,
+                       std::vector<LinkAnnot>& rLinks)
+{
+    const uno::Reference<beans::XPropertySet> xProperties(rShape, uno::UNO_QUERY);
+    addShapeLink(rShape, xProperties, rPageTargets, rLinks);
+
+    const uno::Reference<drawing::XShapes> xGroup(rShape, uno::UNO_QUERY);
+    const bool bGroup = xGroup.is()
+                        && rShape->getShapeType() == u"com.sun.star.drawing.GroupShape"_ustr;
+    if (!bGroup)
+        return;
+    const sal_Int32 nChildren = xGroup->getCount();
+    for (sal_Int32 i = 0; i < nChildren; ++i)
+    {
+        const uno::Reference<drawing::XShape> xChild(xGroup->getByIndex(i), uno::UNO_QUERY);
+        if (xChild.is())
+            collectShapeLinks(xChild, rPageTargets, rLinks);
+    }
 }
 
 /** Name of a draw page.
@@ -236,6 +246,7 @@ OUString readPageName(const uno::Reference<drawing::XDrawPage>& rPage)
 }
 
 Navigation collectNavigation(const uno::Reference<lang::XComponent>& rDocument,
+                             const uno::Any& rSelection,
                              const std::vector<sal_Int32>& rRendererPages)
 {
     Navigation aNavigation;
@@ -247,6 +258,34 @@ Navigation collectNavigation(const uno::Reference<lang::XComponent>& rDocument,
         || !(xInfo->supportsService(u"com.sun.star.presentation.PresentationDocument"_ustr)
              || xInfo->supportsService(u"com.sun.star.drawing.DrawingDocument"_ustr)))
         return aNavigation;
+
+    // The export of a selection of shapes writes those shapes alone as the first
+    // page of the package.  They keep the coordinates of the page that carries
+    // them (the module draws marked objects at their page position), but the
+    // package has no page of the document, so only their external links have a
+    // target: the page list and the internal links of the document are not part
+    // of this output.  An empty selection is the document itself.
+    uno::Reference<drawing::XShapes> xSelectedShapes;
+    rSelection >>= xSelectedShapes;
+    if (xSelectedShapes.is() && xSelectedShapes->getCount() > 0)
+    {
+        // The export rendered the selection as one page of the package, and that
+        // page is the one the links belong to.
+        const sal_Int32 nPage = rRendererPages.empty() ? -1 : rRendererPages.front();
+        std::vector<LinkAnnot> aLinks;
+        const std::map<OUString, sal_Int32> aPageTargets;
+        const sal_Int32 nShapes = xSelectedShapes->getCount();
+        for (sal_Int32 nShape = 0; nShape < nShapes; ++nShape)
+        {
+            const uno::Reference<drawing::XShape> xShape(xSelectedShapes->getByIndex(nShape),
+                                                        uno::UNO_QUERY);
+            if (xShape.is())
+                collectShapeLinks(xShape, aPageTargets, aLinks);
+        }
+        if (nPage >= 0 && !aLinks.empty())
+            aNavigation.links.emplace(nPage, std::move(aLinks));
+        return aNavigation;
+    }
 
     const uno::Reference<drawing::XDrawPagesSupplier> xSupplier(rDocument, uno::UNO_QUERY);
     if (!xSupplier.is())
@@ -324,15 +363,16 @@ namespace
 {
 /** The page of the package for a page number of a recording.
 
-    A recording numbers the pages of its own pagination.  The export renders
-    every page of that pagination in order, so a recorded page number is a
-    renderer index and the renderer map knows the page of the package.  A page
-    the export skipped yields -1, and so does a number without a renderer. */
-sal_Int32 exportedPage(sal_Int32 nRecordedPage, const std::vector<sal_Int32>& rRendererPages)
+    A recording numbers the pages in the order of the page set of the output: a
+    module that paginates the whole document numbers them like its renderers,
+    and a page range of the export renumbers them with the positions of the
+    pages it selects.  The export therefore hands the mapping over, and a page it
+    skipped yields -1, like a number without an entry. */
+sal_Int32 exportedPage(sal_Int32 nRecordedPage, const std::vector<sal_Int32>& rRecordedPages)
 {
-    if (nRecordedPage < 0 || size_t(nRecordedPage) >= rRendererPages.size())
+    if (nRecordedPage < 0 || size_t(nRecordedPage) >= rRecordedPages.size())
         return -1;
-    return rRendererPages[size_t(nRecordedPage)];
+    return rRecordedPages[size_t(nRecordedPage)];
 }
 
 /** The area of a recorded rectangle, in page millimetres.
@@ -380,7 +420,9 @@ bool sameArea(const Placement& rFirst, const Placement& rSecond)
     hyperlink of a presentation shape is its axis aligned bounding box (rotation
     and shear applied), while the click interaction of the same shape is its
     untransformed rectangle.  Both make the same part of the page clickable, so
-    only one of them is written. */
+    only one of them is written, and it is the larger one: the smaller area is
+    part of the larger one, so the larger one makes exactly the same part of the
+    page clickable. */
 bool containsArea(const Placement& rOuter, const Placement& rInner)
 {
     return rOuter.x <= rInner.x + constAreaTolerance
@@ -389,57 +431,73 @@ bool containsArea(const Placement& rOuter, const Placement& rInner)
            && rOuter.y + rOuter.height + constAreaTolerance >= rInner.y + rInner.height;
 }
 
-/** Adds a link area unless the page already carries the same one. */
+/** Adds a link area unless the page already carries the same one.
+
+    Two areas with the same target that contain each other describe the same
+    clickable part of the page, and the larger one is kept: dropping it in favour
+    of the smaller one would make the rest of the larger one unclickable. */
 void addLink(std::map<sal_Int32, std::vector<LinkAnnot>>& rLinks, sal_Int32 nPage,
              LinkAnnot aLink)
 {
     auto& rPageLinks = rLinks[nPage];
-    for (const auto& rExisting : rPageLinks)
+    for (auto it = rPageLinks.begin(); it != rPageLinks.end(); ++it)
     {
-        if (!sameTarget(rExisting, aLink))
+        if (!sameTarget(*it, aLink))
             continue;
-        if (sameArea(rExisting.placement, aLink.placement)
-            || containsArea(rExisting.placement, aLink.placement)
-            || containsArea(aLink.placement, rExisting.placement))
+        if (sameArea(it->placement, aLink.placement)
+            || containsArea(it->placement, aLink.placement))
             return;
+        if (containsArea(aLink.placement, it->placement))
+        {
+            *it = std::move(aLink);
+            return;
+        }
     }
     rPageLinks.push_back(std::move(aLink));
 }
 }
 
 void appendPdfExportNavigation(const vcl::PDFExtOutDevData& rData,
-                               const std::vector<sal_Int32>& rRendererPages,
+                               const std::vector<sal_Int32>& rRecordedPages,
                                Navigation& rNavigation, bool bTakeOutline)
 {
     const vcl::CollectedNavigation aCollected = rData.GetCollectedNavigation();
 
     // Destination id to the page of the package; a destination on a page the
-    // export skipped stays unknown, so an entry that points at it keeps no
+    // export did not write stays unknown, so an entry that points at it keeps no
     // target instead of pointing at another page.
     std::map<sal_Int32, sal_Int32> aDestPages;
     for (const auto& rDest : aCollected.dests)
-        aDestPages.emplace(rDest.id, exportedPage(rDest.page, rRendererPages));
+        aDestPages.emplace(rDest.id, exportedPage(rDest.page, rRecordedPages));
 
     // Outline: the recording is the pre-order tree of the document, every item
     // naming its parent, so the depth of an item follows from its parent.  Only
     // a heading tree is an outline; a slide or sheet list is the page list of
     // the package itself and stays out of it.
-    std::map<sal_Int32, int> aDepthById;
+    //
+    // A title of blanks cannot be written (the standard requires the Title
+    // attribute), and dropping such an item must not drop its children out of
+    // the tree either: a skipped item is transparent, its children keep its own
+    // place, so they stay below the nearest visible ancestor.
+    std::map<sal_Int32, int> aChildDepth;
     if (bTakeOutline && rNavigation.outlines.empty())
     {
         for (const auto& rItem : aCollected.outlines)
         {
-            const OUString aTitle = rItem.title.trim();
-            if (aTitle.isEmpty())
-                continue;
             int nDepth = 0;
             if (rItem.parent >= 0)
             {
-                const auto it = aDepthById.find(rItem.parent);
-                if (it != aDepthById.end())
-                    nDepth = it->second + 1;
+                const auto it = aChildDepth.find(rItem.parent);
+                if (it != aChildDepth.end())
+                    nDepth = it->second;
             }
-            aDepthById.emplace(rItem.id, nDepth);
+            const OUString aTitle = rItem.title.trim();
+            if (aTitle.isEmpty())
+            {
+                aChildDepth.emplace(rItem.id, nDepth);
+                continue;
+            }
+            aChildDepth.emplace(rItem.id, nDepth + 1);
             sal_Int32 nPage = -1;
             const auto itDest = aDestPages.find(rItem.destId);
             if (itDest != aDestPages.end())
@@ -449,22 +507,21 @@ void appendPdfExportNavigation(const vcl::PDFExtOutDevData& rData,
     }
 
     // Links: an external address is written as it is, a link into the document
-    // becomes a jump to the page of its destination.
+    // becomes a jump to the page of its destination.  A link carries one of the
+    // two: the recording keeps the target that was set last on it (see
+    // PDFExtOutDevData::GetCollectedNavigation()), and a destination wins over an
+    // address that is still set, which is how PDFWriterImpl plays the two actions
+    // in.
     for (const auto& rLink : aCollected.links)
     {
-        const sal_Int32 nPage = exportedPage(rLink.page, rRendererPages);
+        const sal_Int32 nPage = exportedPage(rLink.page, rRecordedPages);
         if (nPage < 0)
             continue;
         LinkAnnot aLink;
         aLink.placement = toPageMM(rLink.rect, rLink.mapMode);
         if (aLink.placement.width <= 0.0 || aLink.placement.height <= 0.0)
             continue;
-        if (!rLink.url.isEmpty())
-        {
-            aLink.kind = LinkKind::Uri;
-            aLink.uri = rLink.url;
-        }
-        else
+        if (rLink.destId >= 0)
         {
             const auto itDest = aDestPages.find(rLink.destId);
             if (itDest == aDestPages.end() || itDest->second < 0)
@@ -472,6 +529,13 @@ void appendPdfExportNavigation(const vcl::PDFExtOutDevData& rData,
             aLink.kind = LinkKind::Page;
             aLink.page = itDest->second;
         }
+        else if (!rLink.url.isEmpty())
+        {
+            aLink.kind = LinkKind::Uri;
+            aLink.uri = rLink.url;
+        }
+        else
+            continue;
         addLink(rNavigation.links, nPage, std::move(aLink));
     }
 }

@@ -243,6 +243,16 @@ def main():
                         help="comma separated page token keys not compared")
     args = parser.parse_args()
 
+    # Both files are required: the PDF is the reference of every page check, so a
+    # run that asks for the comparison with a file that an export did not write
+    # has to fail here instead of skipping the comparison or failing in pdfinfo.
+    if not os.path.isfile(args.ofd):
+        print(f"FAILED: the exported OFD does not exist: {args.ofd}")
+        return 1
+    if not os.path.isfile(args.pdf):
+        print(f"FAILED: the reference PDF does not exist: {args.pdf}")
+        return 1
+
     os.makedirs(args.work, exist_ok=True)
     failures = []
     ignore_tokens = {name.strip() for name in args.ignore_tokens.split(",") if name.strip()}

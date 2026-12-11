@@ -13,6 +13,8 @@ The PDF is the reference for
   relative map mode, and a wrong origin puts all of them at the page origin),
 * the objects the vector mapped parts produce: the data bar gradients and the
   icon set images of the conditional format page, the Alpha of the 40 % shape,
+  and the linear-gradient shading and hatched fallback bound to the rows of
+  their labels on the FILLS page,
 * that no image covers a large part of the page (the range of a gradient or
   hatch fallback is the geometry of its own action, never the whole clip),
 * optionally the rendered pages (``--render``): ofd-engine and poppler.
@@ -31,7 +33,7 @@ PAGE_RE = re.compile(r"Doc_0/Pages/Page_(\d+)/Content\.xml$")
 BOX_RE = re.compile(r"<ofd:PhysicalBox>([^<]*)</ofd:PhysicalBox>")
 TEXT_OBJECT_RE = re.compile(r"<ofd:TextObject[^>]*>(.*?)</ofd:TextObject>", re.S)
 TEXT_CODE_RE = re.compile(r"<ofd:TextCode[^>]*>([^<]*)</ofd:TextCode>")
-OBJECT_RE = re.compile(r"<ofd:(PathObject|ImageObject|TextObject)[^>]*>")
+OBJECT_RE = re.compile(r"<ofd:(PathObject|ImageObject|TextObject)\b.*?</ofd:\1>", re.S)
 BOUNDARY_RE = re.compile(r'Boundary="([^"]*)"')
 
 # What every sheet has to show: its marker and the text of the feature it
@@ -68,6 +70,12 @@ LEGEND = ('Q1-WEST', 'Q2-NORTH', 'Q3-EAST')
 MARKERS = ('CHARTBAR-SHEET', 'CHARTLINE-SHEET', 'CHARTPIE-SHEET', 'FILLS-SHEET',
            'CONDFMT-SHEET')
 
+#: Size of the four fill shapes of the FILLS sheet (mm):
+#: make-calc-charts-sample.py anchors a 7 x 3.6 cm shape to the cell right of
+#: each label.
+FILL_SHAPE = (70.0, 36.0)
+FILL_LABELS = ('FILL-GRADIENT', 'FILL-HATCH', 'FILL-40PCT', 'FILL-GRADIENT-40PCT')
+
 
 def ofd_pages(path):
     with zipfile.ZipFile(path) as archive:
@@ -95,6 +103,7 @@ def ofd_pages(path):
                     'kind': match.group(1),
                     'boundary': [float(value) for value in boundary.group(1).split()]
                     if boundary else None,
+                    'xml': match.group(0),
                 })
             pages.append({
                 'width': values[2] - values[0],
@@ -152,6 +161,105 @@ def overlaps_page(box, width, height):
     return x + w > 0.0 and y + h > 0.0 and x < width and y < height
 
 
+def fill_row(page, label):
+    """Vertical band of the shape that belongs to a FILLS label.
+
+    The shapes are anchored to the cell right of their label and each row is
+    higher than the shape, so the label text locates the target row.  Binding
+    the shading and hatch assertions to this band (instead of "somewhere on the
+    page") makes an unrelated shading or image, or a target fill that became a
+    bitmap, fail the check.
+    """
+    entry = next((item for item in page['texts']
+                  if item['text'].strip() == label and item['boundary']), None)
+    if entry is None:
+        return None
+    x, y, width, height = entry['boundary']
+    # Calc's "Standard" vertical alignment is bottom (ScOutputData::DrawEdit())
+    # and the sample's label cells keep it, so the text box ends at the bottom
+    # of the 4.4 cm row.  The 3.6 cm shape is anchored 2 mm below the top of
+    # that row, which gives exactly the band of its own row.
+    bottom = y + height
+    return (x + width + 1.0, bottom - 44.0, page['width'] - (x + width + 1.0), 44.0)
+
+
+def objects_in_row(page, row, kind):
+    """Objects of one kind whose box intersects the row band."""
+    x, y, width, height = row
+    result = []
+    for item in page['objects']:
+        box = item.get('boundary')
+        if item['kind'] != kind or not box:
+            continue
+        if box[0] + box[2] <= x or box[0] >= x + width:
+            continue
+        if box[1] + box[3] <= y or box[1] >= y + height:
+            continue
+        result.append(item)
+    return result
+
+
+def check_fills_page(page, number):
+    """Check the four target fills of the FILLS page in their own rows."""
+    failures = []
+    rows = {label: fill_row(page, label) for label in FILL_LABELS}
+    for label, row in rows.items():
+        if row is None:
+            failures.append(f"page {number}: the label {label!r} of the target fill "
+                            f"is missing")
+    if failures:
+        return failures
+
+    # The continuous linear gradient fill is a shading of the target path.  The
+    # setter is bound to the row of FILL-GRADIENT, so another shading elsewhere
+    # on the page cannot satisfy the check.
+    row = rows['FILL-GRADIENT']
+    shadings = [item for item in objects_in_row(page, row, 'PathObject')
+                if '<ofd:AxialShd ' in item.get('xml', '')]
+    if not shadings:
+        failures.append(f"page {number}: the linear gradient target is not a path "
+                        f"filled with an AxialShd")
+    else:
+        shape = shadings[0]['boundary']
+        if (abs(shape[2] - FILL_SHAPE[0]) > 0.6
+                or abs(shape[3] - FILL_SHAPE[1]) > 0.6):
+            failures.append(f"page {number}: the linear gradient target covers "
+                            f"{shape[2]:.2f} x {shape[3]:.2f} mm, expected "
+                            f"{FILL_SHAPE[0]:.2f} x {FILL_SHAPE[1]:.2f} mm")
+
+    # Hatching keeps the rasterised fallback; the target is the image (or the
+    # tiles) in the FILL-HATCH row, not an arbitrary image of the page.  A tiled
+    # fill records its edge tiles whole and clips them with ofd:Clips, so the
+    # union may extend by up to one tile; the target shape is 7 x 3.6 cm.
+    row = rows['FILL-HATCH']
+    tiles = objects_in_row(page, row, 'ImageObject')
+    if not tiles:
+        failures.append(f"page {number}: the hatched fill target produced no image")
+    else:
+        x0 = min(item['boundary'][0] for item in tiles)
+        y0 = min(item['boundary'][1] for item in tiles)
+        x1 = max(item['boundary'][0] + item['boundary'][2] for item in tiles)
+        y1 = max(item['boundary'][1] + item['boundary'][3] for item in tiles)
+        if (abs((x1 - x0) - FILL_SHAPE[0]) > 2.0
+                or abs((y1 - y0) - FILL_SHAPE[1]) > 2.0):
+            failures.append(f"page {number}: the hatched fill target covers "
+                            f"{x1 - x0:.2f} x {y1 - y0:.2f} mm, expected "
+                            f"{FILL_SHAPE[0]:.2f} x {FILL_SHAPE[1]:.2f} mm")
+
+    # 40 % fill transparency, written as Alpha in 0..255, on the target shape.
+    # Only the opening tag counts: an Alpha of a gradient stop inside another
+    # path must not stand in for the shape's own object alpha.
+    row = rows['FILL-40PCT']
+    solids = []
+    for item in objects_in_row(page, row, 'PathObject'):
+        opening = item.get('xml', '').split('>', 1)[0]
+        if 'Fill="true"' in opening and re.search(r'Alpha="10[0-4](\.\d+)?"', opening):
+            solids.append(item)
+    if not solids:
+        failures.append(f"page {number}: the 40 % shape target has no Alpha")
+    return failures
+
+
 def render_all(ofd_render, path, work, dpi, count):
     """Renders every page with ofd-engine into <work>/page-<n>.png."""
     subprocess.run([ofd_render, "--all", path, work, str(dpi), "2"],
@@ -202,6 +310,16 @@ def main():
                         default=os.environ.get("OFD_RENDER",
                                                "/mnt/e/projects/ofd-engine/build/ofd-render"))
     args = parser.parse_args()
+
+    # Both files are required: the PDF is the reference of every page check, so a
+    # run that asks for the comparison with a file that an export did not write
+    # has to fail here instead of skipping the comparison or failing in pdfinfo.
+    if not os.path.isfile(args.ofd):
+        print(f"FAILED: the exported OFD does not exist: {args.ofd}")
+        return 1
+    if not os.path.isfile(args.pdf):
+        print(f"FAILED: the reference PDF does not exist: {args.pdf}")
+        return 1
 
     os.makedirs(args.work, exist_ok=True)
     failures = []
@@ -306,18 +424,7 @@ def main():
             elif not all(entry['ctm'] for entry in rotated):
                 failures.append(f"page {number}: a rotated label has no CTM")
         if marker == 'FILLS-SHEET' and not args.chart2_sample:
-            # 40 % fill transparency, written as Alpha in 0..255.
-            if not re.search(r'Alpha="10[0-4](\.\d+)?"', page['content']):
-                failures.append(f"page {number}: the 40 % shape has no Alpha")
-            # The continuous linear gradient fill is a shading of a path (its
-            # outer border band is the padding of the first stop), the hatched
-            # shape and the radial gradient under a 40 % transparency mask keep
-            # the rasterised fallback.
-            if '<ofd:AxialShd ' not in page['content']:
-                failures.append(f"page {number}: the linear gradient fill is not a "
-                                f"shading")
-            if not any(item['kind'] == 'ImageObject' for item in page['objects']):
-                failures.append(f"page {number}: the hatched fill produced no image")
+            failures.extend(check_fills_page(page, number))
 
     if args.render and len(ofd) == len(pdf):
         if not os.path.exists(args.ofd_render):

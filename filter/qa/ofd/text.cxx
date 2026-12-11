@@ -32,6 +32,7 @@
 
 #include <cctype>
 #include <cmath>
+#include <limits>
 #include <span>
 #include <sstream>
 #include <string>
@@ -322,6 +323,81 @@ std::vector<double> numbersAfter(const std::string& rContent, std::string_view r
     return aValues;
 }
 
+/// Cumulative DX positions of a run on a device with the font and map unit of
+/// the recording: the shaping and metrics VCL really reports for it.
+std::vector<double> recordedPositions(const vcl::Font& rFont, const OUString& rText,
+                                      MapUnit eUnit = MapUnit::MapTwip)
+{
+    ScopedVclPtrInstance<VirtualDevice> aDevice;
+    aDevice->SetMapMode(MapMode(eUnit));
+    aDevice->SetFont(rFont);
+    KernArray aPositions;
+    aDevice->GetTextArray(rText, &aPositions);
+    return std::vector<double>(aPositions.begin(), aPositions.end());
+}
+
+/// A page whose text is recorded with the DX array of the real layout of the
+/// recording device, the way Writer records a text portion.  bArray=false
+/// records a plain TEXT action, so the mapper has to measure the advances
+/// itself (the metric fallback).
+GDIMetaFile shapedTextPage(const vcl::Font& rFont, const OUString& rText, bool bArray)
+{
+    const std::vector<double> aDX = recordedPositions(rFont, rText);
+    ScopedVclPtrInstance<VirtualDevice> aDevice;
+    aDevice->SetOutputSizePixel(Size(1200, 1200));
+
+    GDIMetaFile aPage;
+    aPage.Record(aDevice.get());
+    aDevice->Push();
+    aDevice->SetMapMode(MapMode(MapUnit::MapTwip));
+    aDevice->SetFont(rFont);
+    const Point aBaseline(1000, 1000);
+    if (bArray && aDX.size() == size_t(rText.getLength()))
+    {
+        const std::span<const sal_Bool> aKashida;
+        aDevice->DrawTextArray(aBaseline, rText, aDX, aKashida, 0, rText.getLength());
+    }
+    else
+        aDevice->DrawText(aBaseline, rText);
+    aDevice->Pop();
+    aPage.Stop();
+    return aPage;
+}
+
+/// Per character advances of a cumulative twip DX array in millimetres, the way
+/// the mapper merges surrogate pairs before writing DeltaX.
+std::vector<double> expectedCharacterAdvances(const OUString& rText,
+                                              const std::vector<double>& rPositions)
+{
+    auto twipToMM = [](double nTwip) {
+        return OutputDevice::LogicToLogic(Size(static_cast<tools::Long>(nTwip), 0),
+                                          MapMode(MapUnit::MapTwip), MapMode(MapUnit::Map100thMM))
+                   .Width()
+               * 0.01;
+    };
+    std::vector<double> aAdvances;
+    double nPrevious = 0.0;
+    for (size_t i = 0; i < rPositions.size(); ++i)
+    {
+        if (i + 1 < rPositions.size())
+        {
+            const sal_Unicode cFirst = rText[sal_Int32(i)];
+            if (cFirst >= 0xd800 && cFirst <= 0xdbff)
+            {
+                const double nNext = twipToMM(rPositions[i + 1]);
+                aAdvances.push_back(nNext - nPrevious);
+                nPrevious = nNext;
+                ++i;
+                continue;
+            }
+        }
+        const double nPosition = twipToMM(rPositions[i]);
+        aAdvances.push_back(nPosition - nPrevious);
+        nPrevious = nPosition;
+    }
+    return aAdvances;
+}
+
 class TextMappingTest : public test::BootstrapFixture
 {
 public:
@@ -329,6 +405,10 @@ public:
     void testWriterTwipFallbackAdvances();
     void testLigatureAdvances();
     void testCombiningMarkAdvances();
+    void testRealFontLigatureAdvances();
+    void testShapedGraphemeAdvances();
+    void testGraphemeClusterAdvances();
+    void testZeroAdvanceAtRunStart();
     void testCharScale();
     void testNoCharScale();
     void testEmptyFamilyFallback();
@@ -339,6 +419,7 @@ public:
     void testVerticalRunUsesReadDirection();
     void testVerticalRunKeepsLatinGlyphsRotated();
     void testRotatedHorizontalRunKeepsItsCtm();
+    void testRotatedRunFitsItsLocalBox();
     void testRtlRunUsesReadDirection();
     void testEditEngineRtlRunStartsAtItsLeftEdge();
     void testLatinRunOfRtlParagraphStaysHorizontal();
@@ -350,6 +431,10 @@ public:
     CPPUNIT_TEST(testWriterTwipFallbackAdvances);
     CPPUNIT_TEST(testLigatureAdvances);
     CPPUNIT_TEST(testCombiningMarkAdvances);
+    CPPUNIT_TEST(testRealFontLigatureAdvances);
+    CPPUNIT_TEST(testShapedGraphemeAdvances);
+    CPPUNIT_TEST(testGraphemeClusterAdvances);
+    CPPUNIT_TEST(testZeroAdvanceAtRunStart);
     CPPUNIT_TEST(testCharScale);
     CPPUNIT_TEST(testNoCharScale);
     CPPUNIT_TEST(testEmptyFamilyFallback);
@@ -360,6 +445,7 @@ public:
     CPPUNIT_TEST(testVerticalRunUsesReadDirection);
     CPPUNIT_TEST(testVerticalRunKeepsLatinGlyphsRotated);
     CPPUNIT_TEST(testRotatedHorizontalRunKeepsItsCtm);
+    CPPUNIT_TEST(testRotatedRunFitsItsLocalBox);
     CPPUNIT_TEST(testRtlRunUsesReadDirection);
     CPPUNIT_TEST(testEditEngineRtlRunStartsAtItsLeftEdge);
     CPPUNIT_TEST(testLatinRunOfRtlParagraphStaysHorizontal);
@@ -437,6 +523,133 @@ void TextMappingTest::testCombiningMarkAdvances()
     CPPUNIT_ASSERT_EQUAL(size_t(2), aAdvances.size());
     CPPUNIT_ASSERT_DOUBLES_EQUAL(4.94, aAdvances[0], 0.01);
     CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aAdvances[1], 0.0001);
+}
+
+void TextMappingTest::testRealFontLigatureAdvances()
+{
+    // The real shaping path of a Latin ligature: the DX array of the layout
+    // already shares the glyph over the grapheme clusters it covers, so the
+    // mapper must pass those advances through unchanged - for TEXTARRAY with a
+    // recorded DX array and for the metric fallback of a plain TEXT action.
+    const vcl::Font aFont(u"Liberation Sans"_ustr, Size(0, 280));
+    const OUString aText(u"ffi"_ustr);
+    const std::vector<double> aPositions = recordedPositions(aFont, aText);
+    CPPUNIT_ASSERT_EQUAL(size_t(aText.getLength()), aPositions.size());
+    const std::vector<double> aExpected = expectedCharacterAdvances(aText, aPositions);
+    CPPUNIT_ASSERT_EQUAL(size_t(3), aExpected.size());
+    double nRecordedTotal = 0.0;
+    for (double nAdvance : aExpected)
+        nRecordedTotal += nAdvance;
+    CPPUNIT_ASSERT_GREATER(1.0, nRecordedTotal);
+
+    for (const bool bArray : { true, false })
+    {
+        const std::string aContent = exportPage(shapedTextPage(aFont, aText, bArray));
+        CPPUNIT_ASSERT(!aContent.empty());
+
+        const std::vector<double> aActual = numbersAfter(aContent, "DeltaX");
+        CPPUNIT_ASSERT_EQUAL(aExpected.size(), aActual.size());
+        double nTotal = 0.0;
+        for (size_t i = 0; i < aActual.size(); ++i)
+        {
+            // f, f and i are grapheme clusters of their own, so no advance may
+            // be left at zero.
+            CPPUNIT_ASSERT_GREATER(0.1, aActual[i]);
+            CPPUNIT_ASSERT_DOUBLES_EQUAL(aExpected[i], aActual[i], 0.05);
+            nTotal += aActual[i];
+        }
+        // The whole run keeps the width the layout recorded for it.
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(nRecordedTotal, nTotal, 0.05);
+    }
+}
+
+void TextMappingTest::testShapedGraphemeAdvances()
+{
+    // Whatever the layout reports for a decomposed syllable, an emoji sequence
+    // or a combining accent has to be left alone: the recording already shaped
+    // those grapheme clusters and the mapper may not invent advances for the
+    // code units inside one cluster.
+    const vcl::Font aFont(u"Liberation Sans"_ustr, Size(0, 280));
+    const OUString aTexts[] = { u"\u1112\u1161\u11ab"_ustr,
+                                u"\U0001F44D\U0001F3FD"_ustr,
+                                u"a\u0301"_ustr };
+    for (const OUString& rText : aTexts)
+    {
+        const std::vector<double> aPositions = recordedPositions(aFont, rText);
+        CPPUNIT_ASSERT_EQUAL(size_t(rText.getLength()), aPositions.size());
+        const std::vector<double> aExpected = expectedCharacterAdvances(rText, aPositions);
+        const std::string aContent = exportPage(shapedTextPage(aFont, rText, true));
+        CPPUNIT_ASSERT(!aContent.empty());
+
+        const std::vector<double> aActual = numbersAfter(aContent, "DeltaX");
+        CPPUNIT_ASSERT_EQUAL(aExpected.size(), aActual.size());
+        double nExpectedTotal = 0.0;
+        double nActualTotal = 0.0;
+        for (size_t i = 0; i < aActual.size(); ++i)
+        {
+            CPPUNIT_ASSERT_DOUBLES_EQUAL(aExpected[i], aActual[i], 0.05);
+            nExpectedTotal += aExpected[i];
+            nActualTotal += aActual[i];
+        }
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(nExpectedTotal, nActualTotal, 0.05);
+    }
+}
+
+void TextMappingTest::testGraphemeClusterAdvances()
+{
+    // A grapheme cluster the recording shaped as one glyph keeps the whole
+    // advance on its first code point.  Splitting it over the other code units
+    // (a Hangul jamo sequence, an emoji with a skin tone modifier) would draw
+    // the parts of the cluster at different positions.
+    struct Case
+    {
+        OUString text;
+        std::vector<double> dx;
+        std::vector<double> expected;
+    };
+    const Case aCases[] = {
+        // Decomposed Hangul syllable U+1112 U+1161 U+11AB: one cluster, 4.94 mm.
+        { u"\u1112\u1161\u11ab"_ustr, { 280.0, 280.0, 280.0 }, { 4.94, 0.0, 0.0 } },
+        // Emoji with a skin tone modifier U+1F44D U+1F3FD (two surrogate pairs).
+        { u"\U0001F44D\U0001F3FD"_ustr, { 280.0, 280.0, 280.0, 280.0 }, { 4.94, 0.0 } },
+    };
+    for (const Case& rCase : aCases)
+    {
+        const std::string aContent = exportPage(ligaturePage(rCase.text, rCase.dx));
+        CPPUNIT_ASSERT(!aContent.empty());
+
+        const std::vector<double> aActual = numbersAfter(aContent, "DeltaX");
+        CPPUNIT_ASSERT_EQUAL(rCase.expected.size(), aActual.size());
+        double nTotal = 0.0;
+        for (size_t i = 0; i < aActual.size(); ++i)
+        {
+            CPPUNIT_ASSERT_DOUBLES_EQUAL(rCase.expected[i], aActual[i], 0.02);
+            nTotal += aActual[i];
+        }
+        // The recorded total width and with it the position of every following
+        // cluster stays unchanged.
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(4.94, nTotal, 0.02);
+    }
+}
+
+void TextMappingTest::testZeroAdvanceAtRunStart()
+{
+    // A zero step at the very start of a run is recorded data, not a missing
+    // advance.  Inventing a measured width for it grew the run and moved every
+    // following character to the right.
+    const std::string aContent = exportPage(ligaturePage(u"ab"_ustr, { 0.0, 280.0 }));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<double> aAdvances = numbersAfter(aContent, "DeltaX");
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aAdvances.size());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aAdvances[0], 0.0001);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(4.94, aAdvances[1], 0.02);
+
+    // The text object is as wide as the recorded advance of the run, not as
+    // wide as the measured letters.
+    const std::vector<double> aBox = numbersAfter(aContent, "Boundary");
+    CPPUNIT_ASSERT_EQUAL(size_t(4), aBox.size());
+    CPPUNIT_ASSERT_LESS(6.0, aBox[2]);
 }
 
 void TextMappingTest::testCharScale()
@@ -685,6 +898,74 @@ void TextMappingTest::testRotatedHorizontalRunKeepsItsCtm()
     CPPUNIT_ASSERT_EQUAL(size_t(1), aCodes.size());
     CPPUNIT_ASSERT_EQUAL(size_t(2), numbersIn(attribute(aCodes.front(), "DeltaX")).size());
     CPPUNIT_ASSERT(aContent.find("DeltaY=") == std::string::npos);
+}
+
+void TextMappingTest::testRotatedRunFitsItsLocalBox()
+{
+    // page = Boundary.topLeft + CTM * local, so the pre-image of the Boundary
+    // under the CTM is the box the local geometry of the run occupies.  For a
+    // quarter turn that box is the run's width x line height rotated into the
+    // page; the baseline has to stay inside it or a reader that keeps an object
+    // inside its Boundary clips the text away.
+    vcl::Font aFont(u"Liberation Sans"_ustr, Size(0, 280));
+    aFont.SetOrientation(900_deg10);
+    const std::string aContent = exportPage(directedTextPage(
+        aFont, u"Rotated"_ustr, { 280, 560, 840, 1120, 1400, 1680, 1960 },
+        vcl::text::ComplexTextLayoutFlags::Default));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<std::string> aTexts = objectsOfKind(aContent, "TextObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aTexts.size());
+    const std::vector<double> aBox = numbersIn(attribute(aTexts.front(), "Boundary"));
+    const std::vector<double> aCtm = numbersIn(attribute(aTexts.front(), "CTM"));
+    CPPUNIT_ASSERT_EQUAL(size_t(4), aBox.size());
+    CPPUNIT_ASSERT_EQUAL(size_t(6), aCtm.size());
+
+    // Invert the linear part of the CTM and map the four page corners of the
+    // Boundary back into the local coordinates of the object.
+    const double a = aCtm[0];
+    const double b = aCtm[1];
+    const double c = aCtm[2];
+    const double d = aCtm[3];
+    const double nDet = a * d - b * c;
+    CPPUNIT_ASSERT_GREATER(1e-9, std::abs(nDet));
+    const double aCorners[4][2] = { { aBox[0], aBox[1] },
+                                    { aBox[0] + aBox[2], aBox[1] },
+                                    { aBox[0], aBox[1] + aBox[3] },
+                                    { aBox[0] + aBox[2], aBox[1] + aBox[3] } };
+    double nMinX = std::numeric_limits<double>::max();
+    double nMinY = nMinX;
+    double nMaxX = -nMinX;
+    double nMaxY = -nMinX;
+    for (const auto& rCorner : aCorners)
+    {
+        const double nX = rCorner[0] - aBox[0];
+        const double nY = rCorner[1] - aBox[1];
+        const double nLocalX = (d * nX - c * nY) / nDet;
+        const double nLocalY = (-b * nX + a * nY) / nDet;
+        nMinX = std::min(nMinX, nLocalX);
+        nMinY = std::min(nMinY, nLocalY);
+        nMaxX = std::max(nMaxX, nLocalX);
+        nMaxY = std::max(nMaxY, nLocalY);
+    }
+    // A quarter turn swaps the axes of the local box: its extent along x is the
+    // height of the Boundary and its extent along y is the width.
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(aBox[3], nMaxX - nMinX, 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(aBox[2], nMaxY - nMinY, 0.02);
+
+    // The baseline of the run is inside that local box, one text padding (5 %
+    // of the font size, at least 0.25 mm) from its leading edge.
+    const size_t nCode = aTexts.front().find("<ofd:TextCode");
+    CPPUNIT_ASSERT(nCode != std::string::npos);
+    const std::string aCodeTag
+        = aTexts.front().substr(nCode, aTexts.front().find('>', nCode) - nCode);
+    const double nBaselineX = std::stod(attribute(aCodeTag, "X"));
+    const double nBaselineY = std::stod(attribute(aCodeTag, "Y"));
+    CPPUNIT_ASSERT_GREATER(nMinX - 0.01, nBaselineX);
+    CPPUNIT_ASSERT_LESS(nMaxX + 0.01, nBaselineX);
+    CPPUNIT_ASSERT_GREATER(nMinY - 0.01, nBaselineY);
+    CPPUNIT_ASSERT_LESS(nMaxY + 0.01, nBaselineY);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.25, nBaselineX - nMinX, 0.02);
 }
 
 void TextMappingTest::testRtlRunUsesReadDirection()

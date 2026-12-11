@@ -36,6 +36,7 @@
 #include <cmath>
 #include <functional>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -109,6 +110,22 @@ GDIMetaFile textPage(const vcl::Font& rFont, const OUString& rText,
         const std::span<const sal_Bool> aKashida;
         aDevice->DrawTextArray(aBaseline, rText, aDXArray, aKashida, 0, rText.getLength());
     }
+    aDevice->Pop();
+    aPage.Stop();
+    return aPage;
+}
+
+GDIMetaFile stretchedTextPage(const vcl::Font& rFont, const OUString& rText, sal_Int32 nWidth)
+{
+    ScopedVclPtrInstance<VirtualDevice> aDevice;
+    aDevice->SetOutputSizePixel(Size(1200, 1200));
+
+    GDIMetaFile aPage;
+    aPage.Record(aDevice.get());
+    aDevice->Push();
+    aDevice->SetMapMode(MapMode(MapUnit::MapTwip));
+    aDevice->SetFont(rFont);
+    aDevice->DrawStretchText(Point(constBaseline, constBaseline), nWidth, rText);
     aDevice->Pop();
     aPage.Stop();
     return aPage;
@@ -195,6 +212,32 @@ size_t countCommands(const std::string& rObject, char cCommand)
         if (aData[i] == cCommand && (i == 0 || aData[i - 1] == ' '))
             ++nCount;
     return nCount;
+}
+
+/// One command of a path with its coordinates, e.g. ('M', {x, y}).
+struct PathCommand
+{
+    char op = '\0';
+    std::vector<double> points;
+};
+
+std::vector<PathCommand> commandsOf(const std::string& rObject)
+{
+    std::istringstream aStream(elementText(rObject, "AbbreviatedData"));
+    std::vector<PathCommand> aCommands;
+    std::string aToken;
+    while (aStream >> aToken)
+    {
+        if (aToken.size() == 1 && std::isalpha(static_cast<unsigned char>(aToken[0])))
+        {
+            PathCommand aCommand;
+            aCommand.op = aToken[0];
+            aCommands.push_back(std::move(aCommand));
+        }
+        else if (!aCommands.empty())
+            aCommands.back().points.push_back(std::stod(aToken));
+    }
+    return aCommands;
 }
 
 /// RGB of one colour element, e.g. "StrokeColor" of a PathObject, in 0..255.
@@ -330,6 +373,50 @@ ExpectedDecorations expectedDecorations(const vcl::Font& rFont, sal_Int32 nDPI)
     return aResult;
 }
 
+/** Width and vertical offset of an emphasis mark in whole device pixels, from
+    the integer formulas of vcl::font::EmphasisMark.  That class is private to
+    vcl, so the test repeats the values it computes for the styles the mapper
+    emits; the resolution enters through the visible pixel space. */
+struct EmphasisMarkPixels
+{
+    tools::Long width = 0;
+    tools::Long yOffset = 0;
+};
+
+EmphasisMarkPixels emphasisMarkPixels(FontEmphasisMark eEmphasis, tools::Long nHeight,
+                                      sal_Int32 nDPIY)
+{
+    EmphasisMarkPixels aResult;
+    if (!nHeight)
+        return aResult;
+    tools::Long nDotSize = 0;
+    switch (eEmphasis & FontEmphasisMark::Style)
+    {
+        case FontEmphasisMark::Dot:
+            // A dot has 55% of the emphasis height.
+            nDotSize = std::max<tools::Long>((nHeight * 550) / 1000, 1);
+            aResult.width = nDotSize;
+            aResult.yOffset = ((nHeight * 250) / 1000) / 2; // centre to the marks
+            break;
+        case FontEmphasisMark::Circle:
+        case FontEmphasisMark::Disc:
+            // Circle and disc have 80% of the emphasis height.
+            nDotSize = std::max<tools::Long>((nHeight * 800) / 1000, 1);
+            aResult.width = nDotSize;
+            break;
+        default:
+            // Accent and NONE are not emitted by the mapper.
+            return aResult;
+    }
+    // One visible pixel of space between the text and the mark.
+    const tools::Long nOffY = 1 + (nDPIY / 300);
+    if (nHeight - nDotSize >= 2 * nOffY)
+        aResult.yOffset += nOffY;
+    if (!(eEmphasis & FontEmphasisMark::PosBelow))
+        aResult.yOffset += nDotSize;
+    return aResult;
+}
+
 /// Centre line of one straight decoration path.
 double lineCentre(const std::string& rPath)
 {
@@ -383,6 +470,12 @@ public:
     void testOutlineShadow();
     void testVerticalUnderlineAbove();
     void testDecorationColorFallbacks();
+    void testSurrogatePairWordLineAndEmphasis();
+    void testShadowFollowsStretchedAdvances();
+    void testReliefFollowsExplicitAdvances();
+    void testSmallFontDoubleWaveAtRecordingDpi();
+    void testDiscEmphasisMarkAndUnderlineAtRecordingDpi();
+    void testOutlineUnderlineAtQuarterTurn();
 
     CPPUNIT_TEST_SUITE(DecorationTest);
     CPPUNIT_TEST(testSingleUnderline);
@@ -418,6 +511,12 @@ public:
     CPPUNIT_TEST(testOutlineShadow);
     CPPUNIT_TEST(testVerticalUnderlineAbove);
     CPPUNIT_TEST(testDecorationColorFallbacks);
+    CPPUNIT_TEST(testSurrogatePairWordLineAndEmphasis);
+    CPPUNIT_TEST(testShadowFollowsStretchedAdvances);
+    CPPUNIT_TEST(testReliefFollowsExplicitAdvances);
+    CPPUNIT_TEST(testSmallFontDoubleWaveAtRecordingDpi);
+    CPPUNIT_TEST(testDiscEmphasisMarkAndUnderlineAtRecordingDpi);
+    CPPUNIT_TEST(testOutlineUnderlineAtQuarterTurn);
     CPPUNIT_TEST_SUITE_END();
 };
 
@@ -1388,6 +1487,312 @@ void DecorationTest::testDecorationColorFallbacks()
         CPPUNIT_ASSERT_LESS(60.0, aColor[1]);
         CPPUNIT_ASSERT_LESS(60.0, aColor[2]);
     }
+}
+
+void DecorationTest::testSurrogatePairWordLineAndEmphasis()
+{
+    // U+20000 is one character but two UTF-16 units.  The word line mode and
+    // the emphasis marks used to walk the advances (one entry per character)
+    // with the UTF-16 text, so the two units of the surrogate pair were treated
+    // as two words and got two marks, while the following space was counted
+    // twice.
+    const OUString aText(u"\U00020000 A"_ustr); // 4 UTF-16 units
+    // 500 twips = 8.82 mm per unit, so the pair is 17.64 mm wide.
+    const std::vector<tools::Long> aDX{ 500, 1000, 1500, 2000 };
+
+    vcl::Font aWordLine(decorationFont());
+    aWordLine.SetUnderline(LINESTYLE_SINGLE);
+    aWordLine.SetWordLineMode(true);
+    const std::string aUnderlineContent = exportPage(textPage(aWordLine, aText, aDX));
+    CPPUNIT_ASSERT(!aUnderlineContent.empty());
+
+    const std::vector<std::string> aUnderlines = objectsOfKind(aUnderlineContent, "PathObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aUnderlines.size());
+    const std::vector<PathCommand> aSegments = commandsOf(aUnderlines.front());
+    // Two words, each one straight sub path; the pair is not split and the
+    // space is skipped exactly once.
+    CPPUNIT_ASSERT_EQUAL(size_t(4), aSegments.size());
+    CPPUNIT_ASSERT_EQUAL('M', aSegments[0].op);
+    CPPUNIT_ASSERT_EQUAL('L', aSegments[1].op);
+    CPPUNIT_ASSERT_EQUAL('M', aSegments[2].op);
+    CPPUNIT_ASSERT_EQUAL('L', aSegments[3].op);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(0.0, aSegments[0].points[0], 0.02);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(17.64, aSegments[1].points[0], 0.05);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(26.46, aSegments[2].points[0], 0.05);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(35.28, aSegments[3].points[0], 0.05);
+
+    vcl::Font aMarked(decorationFont());
+    aMarked.SetEmphasisMark(FontEmphasisMark::Dot);
+    const std::string aMarkContent = exportPage(textPage(aMarked, aText, aDX));
+    CPPUNIT_ASSERT(!aMarkContent.empty());
+
+    const std::vector<std::string> aMarks = objectsOfKind(aMarkContent, "PathObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aMarks.size());
+    std::vector<double> aMarkX;
+    for (const PathCommand& rCommand : commandsOf(aMarks.front()))
+    {
+        if (rCommand.op == 'M' && rCommand.points.size() >= 2)
+            aMarkX.push_back(rCommand.points[0]);
+    }
+    // One mark for the surrogate pair, one for A, and none for the space.
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aMarkX.size());
+    CPPUNIT_ASSERT_LESS(17.64, aMarkX[0]);
+    CPPUNIT_ASSERT_GREATER(26.46, aMarkX[1]);
+    CPPUNIT_ASSERT_LESS(35.28, aMarkX[1]);
+}
+
+void DecorationTest::testShadowFollowsStretchedAdvances()
+{
+    // STRETCHTEXT records one width for the whole run.  The text and its shadow
+    // copy are glyph outlines placed with the advances of the run, which for a
+    // stretched run are far apart from the natural advances of the font.
+    vcl::Font aFont(decorationFont());
+    aFont.SetShadow(true);
+    const std::string aContent = exportPage(stretchedTextPage(aFont, u"AB"_ustr, 4000));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<std::string> aTexts = objectsOfKind(aContent, "TextObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aTexts.size());
+    const std::vector<double> aAdvances = numbers(attribute(aTexts.front(), "DeltaX"));
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aAdvances.size());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(35.28, aAdvances[0], 0.05);
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(35.28, aAdvances[1], 0.05);
+
+    const std::vector<std::string> aPaths = objectsOfKind(aContent, "PathObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aPaths.size());
+    const std::vector<double> aShadowBox = boundary(aPaths.front());
+    // The copy reaches the right edge of the stretched run (70.56 mm), not the
+    // natural width of the two letters (about 15 mm).
+    CPPUNIT_ASSERT_GREATER(60.0, aShadowBox[2]);
+    CPPUNIT_ASSERT_LESS(76.0, aShadowBox[2]);
+    // The text object still covers the stretched run.
+    const std::vector<double> aTextBox = boundary(aTexts.front());
+    CPPUNIT_ASSERT_DOUBLES_EQUAL(70.56, aTextBox[2] - 0.5, 0.6);
+    // The shadow copy is painted below and to the right, as in VCL.
+    CPPUNIT_ASSERT_GREATER(aTextBox[0], aShadowBox[0]);
+    CPPUNIT_ASSERT_GREATER(aTextBox[1], aShadowBox[1]);
+}
+
+void DecorationTest::testReliefFollowsExplicitAdvances()
+{
+    // The offset copy of the relief effect is placed with a recorded DX array as
+    // well; the natural advances of the font would compress it into the first
+    // few millimetres of the run.
+    vcl::Font aFont(decorationFont());
+    aFont.SetRelief(FontRelief::Embossed);
+    const std::string aContent = exportPage(textPage(aFont, u"AB"_ustr, { 500, 3000 }));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<std::string> aTexts = objectsOfKind(aContent, "TextObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aTexts.size());
+    const std::vector<std::string> aPaths = objectsOfKind(aContent, "PathObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(1), aPaths.size());
+    CPPUNIT_ASSERT_EQUAL(std::string("true"), attribute(aPaths.front(), "Fill"));
+
+    const std::vector<double> aReliefBox = boundary(aPaths.front());
+    // 3000 twips are 52.9 mm; the copy reaches the right edge of that run.
+    CPPUNIT_ASSERT_GREATER(40.0, aReliefBox[2]);
+    CPPUNIT_ASSERT_LESS(58.0, aReliefBox[2]);
+}
+
+void DecorationTest::testSmallFontDoubleWaveAtRecordingDpi()
+{
+    // A two point double wave on the 720 dpi device of the recording: VCL takes
+    // the wave height from the whole device pixels of the descent, divides it
+    // into the two lines and keeps at least the line width of 720/300 pixels
+    // between them.  The mapper used to keep the historical 1/300 inch pixel,
+    // which made the two waves of a small font larger and put them at different
+    // places.
+    constexpr sal_Int32 nDPI = 720;
+    vcl::Font aFont(u"Liberation Sans"_ustr, Size(0, 40)); // 2 pt
+    aFont.SetUnderline(LINESTYLE_DOUBLEWAVE);
+    const std::string aContent = exportPage(textPage(aFont, u"Wave"_ustr, {}), nDPI, nDPI);
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<std::string> aPaths = objectsOfKind(aContent, "PathObject");
+    // A double wave is two band objects, one per line, like a double underline.
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aPaths.size());
+
+    // OutputDevice::ImplDrawWaveTextLine() on the recording device, in pixels.
+    const double nPixel = 25.4 / nDPI;
+    const DevicePixels aPixels = devicePixels(aFont, nDPI);
+    CPPUNIT_ASSERT_GREATER(tools::Long(0), aPixels.descent);
+    const double nOrg = aPixels.descent < 6
+                            ? ((aPixels.descent == 1 || aPixels.descent == 2) ? aPixels.descent
+                                                                             : 3)
+                            : ((aPixels.descent * 50) + 50) / 100;
+    const double nLineWidth = std::max<tools::Long>(1, nDPI / 300);
+    double nWave = std::floor(nOrg / 3.0);
+    if (nWave < 2.0)
+        nWave = nOrg > 1.0 ? 2.0 : 1.0;
+    double nDY = nOrg - 2.0 * nWave;
+    if (nDY < nLineWidth)
+        nDY = nLineWidth;
+    double nDY2 = std::floor(nDY / 2.0);
+    if (nDY2 < 1.0)
+        nDY2 = 1.0;
+    // The wave band is centred on the underline offset of the recording.
+    const double nOffset = ((aPixels.descent / 2) + 1) * nPixel;
+    const double nTop = nOffset - (nOrg / 2.0 + nLineWidth - nDY2) * nPixel;
+    const double nHeight = nWave * nPixel;
+    const std::vector<double> aExpectedCentres{ nTop + nHeight / 2.0,
+                                                nTop + (nLineWidth + nDY + nWave / 2.0) * nPixel };
+
+    std::vector<std::pair<double, double>> aBands; // minY, maxY of each wave
+    for (const std::string& rPath : aPaths)
+    {
+        std::pair<double, double> aBand{ std::numeric_limits<double>::max(),
+                                         -std::numeric_limits<double>::max() };
+        bool bStarted = false;
+        for (const PathCommand& rCommand : commandsOf(rPath))
+        {
+            if (rCommand.op == 'M' && rCommand.points.size() >= 2)
+            {
+                CPPUNIT_ASSERT(!bStarted);
+                bStarted = true;
+                aBand.first = rCommand.points[1];
+                aBand.second = rCommand.points[1];
+            }
+            else if ((rCommand.op == 'L' || rCommand.op == 'B') && bStarted
+                     && rCommand.points.size() >= 2)
+            {
+                aBand.first = std::min(aBand.first, rCommand.points[1]);
+                aBand.second = std::max(aBand.second, rCommand.points[1]);
+            }
+        }
+        CPPUNIT_ASSERT(bStarted);
+        aBands.push_back(aBand);
+        // The line is 720/300 device pixels wide.
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(nLineWidth * nPixel,
+                                     std::stod(attribute(rPath, "LineWidth")), 0.001);
+    }
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aBands.size());
+    for (size_t i = 0; i < aBands.size(); ++i)
+    {
+        // Each wave is a triangle of the height VCL divides the wave into.
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(nHeight, aBands[i].second - aBands[i].first, 0.005);
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(aExpectedCentres[i], (aBands[i].first + aBands[i].second) / 2.0,
+                                     0.01);
+    }
+    // The two waves stay apart instead of overlapping.
+    CPPUNIT_ASSERT_GREATER(aBands[0].second, aBands[1].first);
+}
+
+void DecorationTest::testDiscEmphasisMarkAndUnderlineAtRecordingDpi()
+{
+    // A disc below the text at the 720 dpi device of the recording.  VCL puts
+    // the mark one visible pixel (1 + 720/300) below the descent when the
+    // emphasis area leaves that space free, and the underline keeps its own
+    // metrics; the mapper used to assume a 1/300 inch pixel for both.
+    constexpr sal_Int32 nDPI = 720;
+    const double nPixel = 25.4 / nDPI;
+    const vcl::Font aPlain(decorationFont());
+    const DevicePixels aPixels = devicePixels(aPlain, nDPI);
+    const tools::Long nEmphasisPixels
+        = std::max<tools::Long>(((aPixels.ascent + aPixels.descent) * 250) / 1000, 1);
+    const EmphasisMarkPixels aExpectedMark
+        = emphasisMarkPixels(FontEmphasisMark::Disc | FontEmphasisMark::PosBelow, nEmphasisPixels,
+                             nDPI);
+    const double nExpectedTop = aPixels.descent * nPixel + aExpectedMark.yOffset * nPixel;
+    const double nExpectedWidth = aExpectedMark.width * nPixel;
+    CPPUNIT_ASSERT_GREATER(0.3, nExpectedWidth);
+    const ExpectedDecorations aExpected = expectedDecorations(aPlain, nDPI);
+    const double nBaseline = double(constBaseline) / 1440.0 * 25.4;
+
+    for (const FontLineStyle eStyle : { LINESTYLE_SINGLE, LINESTYLE_DOUBLE })
+    {
+        vcl::Font aFont(aPlain);
+        aFont.SetEmphasisMark(FontEmphasisMark::Disc | FontEmphasisMark::PosBelow);
+        aFont.SetUnderline(eStyle);
+        const std::string aContent = exportPage(textPage(aFont, u"M"_ustr, {}), nDPI, nDPI);
+        CPPUNIT_ASSERT(!aContent.empty());
+
+        const std::vector<std::string> aPaths = objectsOfKind(aContent, "PathObject");
+        CPPUNIT_ASSERT_EQUAL(eStyle == LINESTYLE_DOUBLE ? size_t(3) : size_t(2), aPaths.size());
+
+        std::vector<double> aMarkBox;
+        std::vector<std::vector<double>> aUnderlines;
+        for (const std::string& rPath : aPaths)
+        {
+            if (attribute(rPath, "Fill") == "true")
+                aMarkBox = boundary(rPath);
+            else
+                aUnderlines.push_back(boundary(rPath));
+        }
+        CPPUNIT_ASSERT_EQUAL(size_t(4), aMarkBox.size());
+        CPPUNIT_ASSERT_EQUAL(eStyle == LINESTYLE_DOUBLE ? size_t(2) : size_t(1),
+                             aUnderlines.size());
+
+        // The mark is where vcl::font::EmphasisMark puts it, with its width.
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(nExpectedTop, aMarkBox[1], 0.04);
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(nExpectedWidth, aMarkBox[2], 0.06);
+        CPPUNIT_ASSERT_DOUBLES_EQUAL(nExpectedWidth, aMarkBox[3], 0.06);
+
+        // The underline follows the device pixel metrics and stays above the
+        // mark; the below mark never covers it.
+        for (const std::vector<double>& rLine : aUnderlines)
+        {
+            const double nCentre = rLine[1] + rLine[3] / 2.0;
+            // A single underline is centred on its offset; the two lines of a
+            // double underline straddle it, which the existing tests cover.
+            if (eStyle == LINESTYLE_SINGLE)
+                CPPUNIT_ASSERT_DOUBLES_EQUAL(nBaseline + aExpected.underlinePos, nCentre, 0.05);
+            CPPUNIT_ASSERT_LESS(aMarkBox[1], nCentre);
+        }
+    }
+}
+
+void DecorationTest::testOutlineUnderlineAtQuarterTurn()
+{
+    // An outlined run that is turned by a quarter: the glyph contours, the
+    // single underline and the single overline are vectors, and the two lines
+    // have to straddle the contours of the rotated text instead of crossing it.
+    vcl::Font aFont(decorationFont());
+    aFont.SetOutline(true);
+    aFont.SetUnderline(LINESTYLE_SINGLE);
+    aFont.SetOverline(LINESTYLE_SINGLE);
+    aFont.SetOrientation(900_deg10);
+    const std::string aContent = exportPage(textPage(aFont, u"Outline"_ustr, {}));
+    CPPUNIT_ASSERT(!aContent.empty());
+
+    const std::vector<std::string> aPaths = objectsOfKind(aContent, "PathObject");
+    CPPUNIT_ASSERT_EQUAL(size_t(3), aPaths.size());
+
+    std::vector<double> aGlyphs;
+    std::vector<std::vector<double>> aLines;
+    for (const std::string& rPath : aPaths)
+    {
+        // Outlined text is stroke only and so are its decorations.
+        CPPUNIT_ASSERT_EQUAL(std::string("false"), attribute(rPath, "Fill"));
+        CPPUNIT_ASSERT_EQUAL(std::string("true"), attribute(rPath, "Stroke"));
+        if (countCommands(rPath, 'M') == 1 && countCommands(rPath, 'L') == 1)
+            aLines.push_back(boundary(rPath));
+        else
+            aGlyphs = boundary(rPath);
+    }
+    CPPUNIT_ASSERT_EQUAL(size_t(4), aGlyphs.size());
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aLines.size());
+
+    // Rotated by 90 degrees the run is higher than wide and both lines run
+    // along the advance direction of the run.
+    CPPUNIT_ASSERT_GREATER(aGlyphs[2], aGlyphs[3]);
+    CPPUNIT_ASSERT_GREATER(15.0, aGlyphs[3]);
+    for (const std::vector<double>& rLine : aLines)
+    {
+        CPPUNIT_ASSERT_LESS(1.0, rLine[2]);
+        CPPUNIT_ASSERT_GREATER(10.0, rLine[3]);
+        CPPUNIT_ASSERT_GREATER(aGlyphs[1] - 1.0, rLine[1]);
+        CPPUNIT_ASSERT_LESS(aGlyphs[1] + aGlyphs[3] + 1.0, rLine[1] + rLine[3]);
+    }
+    // The overline is above the baseline, which a quarter turn maps to the left
+    // of the underline (page x grows with the local y of the text).
+    const std::vector<double>& rFirst = aLines[0];
+    const std::vector<double>& rSecond = aLines[1];
+    const double nLeft = std::min(rFirst[0], rSecond[0]);
+    const double nRight = std::max(rFirst[0], rSecond[0]);
+    CPPUNIT_ASSERT_GREATER(0.5, nRight - nLeft);
+    CPPUNIT_ASSERT_GREATER(aGlyphs[0] - 1.0, nLeft);
+    CPPUNIT_ASSERT_LESS(aGlyphs[0] + aGlyphs[2] + 1.0, nRight);
 }
 
 CPPUNIT_TEST_SUITE_REGISTRATION(DecorationTest);

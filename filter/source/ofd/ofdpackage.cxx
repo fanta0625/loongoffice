@@ -113,17 +113,27 @@ std::vector<sal_uInt8> deflateBytes(const sal_uInt8* pData, size_t nLength)
 void writeLe16(SvStream& rStream, sal_uInt16 nValue) { rStream.WriteUInt16(nValue); }
 void writeLe32(SvStream& rStream, sal_uInt32 nValue) { rStream.WriteUInt32(nValue); }
 
+/// One entry of the central directory; the caller's bytes are not kept.
 struct ZipEntryData
 {
     std::string name;
-    std::vector<sal_uInt8> stored;
-    std::vector<sal_uInt8> compressed;
-    bool deflate = true;
     sal_uInt32 crc = 0;
+    sal_uInt32 compressedSize = 0;
+    sal_uInt32 storedSize = 0;
+    sal_uInt16 method = 0;
     sal_uInt32 offset = 0;
 };
 
-/// Minimal ZIP writer; OFD only needs stored and deflated entries.
+/** Minimal ZIP writer; OFD only needs stored and deflated entries.
+
+    Every entry is written to the stream as soon as it is added.
+
+    The bytes of a part are only borrowed for the call: they are hashed,
+    optionally compressed and written before add() returns, and only the central
+    directory data is kept.  The package therefore never holds a second copy of
+    a page (the caller keeps the one it built), and a part streamed out this way
+    cannot refer to a buffer that went away.  The output is the same local file
+    header / data / central directory sequence as before. */
 class ZipWriter
 {
 public:
@@ -132,61 +142,64 @@ public:
     {
     }
 
-    void add(const std::string_view rName, std::vector<sal_uInt8>&& rData, bool bDeflate)
+    void add(std::string_view rName, std::string_view rData, bool bDeflate)
     {
-        ZipEntryData entry;
-        entry.name = std::string(rName);
-        entry.deflate = bDeflate;
-        entry.crc = crc32Of(rData.data(), rData.size());
-        entry.stored = std::move(rData);
+        std::vector<sal_uInt8> aCompressed;
+        bool bCompressed = false;
         if (bDeflate)
         {
-            entry.compressed = deflateBytes(entry.stored.data(), entry.stored.size());
-            if (entry.compressed.empty() || entry.compressed.size() >= entry.stored.size())
-            {
-                entry.compressed.clear();
-                entry.deflate = false;
-            }
+            aCompressed = deflateBytes(reinterpret_cast<const sal_uInt8*>(rData.data()),
+                                       rData.size());
+            bCompressed = !aCompressed.empty() && aCompressed.size() < rData.size();
+            if (!bCompressed)
+                aCompressed.clear();
         }
+
+        ZipEntryData entry;
+        entry.name = std::string(rName);
+        entry.crc = crc32Of(reinterpret_cast<const sal_uInt8*>(rData.data()), rData.size());
+        entry.method = bCompressed ? 8 : 0;
+        entry.storedSize = static_cast<sal_uInt32>(rData.size());
+        entry.compressedSize
+            = static_cast<sal_uInt32>(bCompressed ? aCompressed.size() : rData.size());
+        entry.offset = m_stream.Tell();
+
+        writeLe32(m_stream, 0x04034b50);
+        writeLe16(m_stream, 20);
+        writeLe16(m_stream, 0);
+        writeLe16(m_stream, entry.method);
+        writeLe16(m_stream, 0);
+        writeLe16(m_stream, 0x21); // 1980-01-01
+        writeLe32(m_stream, entry.crc);
+        writeLe32(m_stream, entry.compressedSize);
+        writeLe32(m_stream, entry.storedSize);
+        writeLe16(m_stream, entry.name.size());
+        writeLe16(m_stream, 0);
+        if (!entry.name.empty())
+            m_stream.WriteBytes(entry.name.data(), entry.name.size());
+        if (bCompressed)
+            m_stream.WriteBytes(aCompressed.data(), aCompressed.size());
+        else if (!rData.empty())
+            m_stream.WriteBytes(rData.data(), rData.size());
+
         m_entries.push_back(std::move(entry));
     }
 
     bool finish()
     {
-        for (auto& entry : m_entries)
-        {
-            entry.offset = m_stream.Tell();
-            const auto& data = entry.deflate ? entry.compressed : entry.stored;
-            writeLe32(m_stream, 0x04034b50);
-            writeLe16(m_stream, 20);
-            writeLe16(m_stream, 0);
-            writeLe16(m_stream, entry.deflate ? 8 : 0);
-            writeLe16(m_stream, 0);
-            writeLe16(m_stream, 0x21); // 1980-01-01
-            writeLe32(m_stream, entry.crc);
-            writeLe32(m_stream, data.size());
-            writeLe32(m_stream, entry.stored.size());
-            writeLe16(m_stream, entry.name.size());
-            writeLe16(m_stream, 0);
-            if (!entry.name.empty())
-                m_stream.WriteBytes(entry.name.data(), entry.name.size());
-            if (!data.empty())
-                m_stream.WriteBytes(data.data(), data.size());
-        }
         const sal_uInt32 directoryOffset = m_stream.Tell();
         for (const auto& entry : m_entries)
         {
-            const auto& data = entry.deflate ? entry.compressed : entry.stored;
             writeLe32(m_stream, 0x02014b50);
             writeLe16(m_stream, 20);
             writeLe16(m_stream, 20);
             writeLe16(m_stream, 0);
-            writeLe16(m_stream, entry.deflate ? 8 : 0);
+            writeLe16(m_stream, entry.method);
             writeLe16(m_stream, 0);
             writeLe16(m_stream, 0x21);
             writeLe32(m_stream, entry.crc);
-            writeLe32(m_stream, data.size());
-            writeLe32(m_stream, entry.stored.size());
+            writeLe32(m_stream, entry.compressedSize);
+            writeLe32(m_stream, entry.storedSize);
             writeLe16(m_stream, entry.name.size());
             writeLe16(m_stream, 0);
             writeLe16(m_stream, 0);
@@ -213,11 +226,6 @@ private:
     SvStream& m_stream;
     std::vector<ZipEntryData> m_entries;
 };
-
-std::vector<sal_uInt8> toBytes(std::string_view rText)
-{
-    return std::vector<sal_uInt8>(rText.begin(), rText.end());
-}
 
 struct PageContent
 {
@@ -293,7 +301,8 @@ struct Package::Impl
     OUString creator;
     OUString author;
     OUString subject;
-    OUString keywords;
+    /// Another element per keyword, the way the standard keeps the list.
+    std::vector<OUString> keywords;
     bool failStoreForTest = false;
 
     sal_Int32 fontId(const TextRun& rRun)
@@ -358,7 +367,19 @@ void Package::setTitle(const OUString& rTitle) { m_impl->title = rTitle.trim(); 
 void Package::setCreator(const OUString& rCreator) { m_impl->creator = rCreator.trim(); }
 void Package::setAuthor(const OUString& rAuthor) { m_impl->author = rAuthor.trim(); }
 void Package::setSubject(const OUString& rSubject) { m_impl->subject = rSubject.trim(); }
-void Package::setKeywords(const OUString& rKeywords) { m_impl->keywords = rKeywords.trim(); }
+void Package::setKeywords(std::vector<OUString> aKeywords)
+{
+    // A keyword is its own element, so one that is empty (or only whitespace)
+    // would become an empty node and is dropped instead.
+    m_impl->keywords.clear();
+    m_impl->keywords.reserve(aKeywords.size());
+    for (OUString& rKeyword : aKeywords)
+    {
+        rKeyword = rKeyword.trim();
+        if (!rKeyword.isEmpty())
+            m_impl->keywords.push_back(std::move(rKeyword));
+    }
+}
 
 void Package::startPage(double widthMM, double heightMM)
 {
@@ -793,6 +814,22 @@ void appendDocInfoText(std::string& rOut, std::string_view rName, const OUString
     rOut += ">";
 }
 
+/// The keyword list: the standard keeps one Keyword element per keyword, so a
+/// comma inside a keyword is part of that keyword and not a separator.
+void appendDocInfoKeywords(std::string& rOut, const std::vector<OUString>& rKeywords)
+{
+    if (rKeywords.empty())
+        return;
+    rOut += "<ofd:Keywords>";
+    for (const OUString& rKeyword : rKeywords)
+    {
+        rOut += "<ofd:Keyword>";
+        rOut += escapeXml(rKeyword).getStr();
+        rOut += "</ofd:Keyword>";
+    }
+    rOut += "</ofd:Keywords>";
+}
+
 /// Everything of the DocInfo except the DocID.
 std::string buildDocInfo(const Package::Impl& rImpl)
 {
@@ -800,7 +837,7 @@ std::string buildDocInfo(const Package::Impl& rImpl)
     appendDocInfoText(out, "Title", rImpl.title);
     appendDocInfoText(out, "Author", rImpl.author);
     appendDocInfoText(out, "Subject", rImpl.subject);
-    appendDocInfoText(out, "Keywords", rImpl.keywords);
+    appendDocInfoKeywords(out, rImpl.keywords);
     appendDocInfoText(out, "Creator",
                       rImpl.creator.isEmpty() ? OUString(constCreator) : rImpl.creator);
     out += "<ofd:CreatorVersion>26.2</ofd:CreatorVersion>";
@@ -809,12 +846,16 @@ std::string buildDocInfo(const Package::Impl& rImpl)
 
 /** The 32 character DocID of the document.
 
-    The OFD specification asks for a 32 character document identifier.  Instead
-    of a random value the writer derives it from the content: the identifier is
-    the hex form of the MD5 digest of the DocInfo, of the document part, of the
-    resources and of every page (and of the images).  The DocID itself and the
-    ZIP container are not part of the digest, so nothing is self referential and
-    the timestamp of the container does not change the identity.
+    The standard defines the DocID as the identifier of the file, generated with
+    the UUID algorithm and written as 32 characters: the hexadecimal form of the
+    UUID without its dashes.  Instead of a random identifier the writer derives
+    it from the content, as a name based UUID (version 3 of RFC 4122): the MD5
+    digest of a fixed namespace UUID and of the DocInfo, the document part, the
+    resources and every page (and of the images).  The version and the variant
+    bits of the result are set to the values a version 3 UUID requires, so the
+    value is a valid UUID and not an arbitrary 128 bit number.  The DocID itself
+    and the ZIP container are not part of the digest, so nothing is self
+    referential and the timestamp of the container does not change the identity.
 
     Consequences, which the tests pin down:
 
@@ -827,11 +868,18 @@ std::string buildDocInfo(const Package::Impl& rImpl)
       reproducible.
 
     MD5 is not used as a security primitive here; it only has to spread the
-    content over 128 bits, which is exactly the width of a DocID. */
-std::string buildDocId(std::string_view rDocInfo, const std::vector<std::string>& rParts,
+    content over the 128 bits of the identifier. */
+std::string buildDocId(std::string_view rDocInfo, const std::vector<std::string_view>& rParts,
                        const Package::Impl& rImpl)
 {
+    // Version 3 of a UUID hashes the 16 bytes of a namespace UUID before the
+    // name.  The parts are hashed as views of the buffers that are written
+    // afterwards, so the page XML exists once in memory, not twice.
+    static constexpr sal_uInt8 s_namespace[16] = { 0x6b, 0xa7, 0xb8, 0x11, 0x9d, 0xad,
+                                                   0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0,
+                                                   0x4f, 0xd4, 0x30, 0xc8 };
     rtlDigest pDigest = rtl_digest_createMD5();
+    rtl_digest_updateMD5(pDigest, s_namespace, sizeof(s_namespace));
     // A length prefix keeps two adjacent parts from exchanging bytes without
     // changing the digest.
     auto update = [pDigest](std::string_view rValue) {
@@ -840,7 +888,7 @@ std::string buildDocId(std::string_view rDocInfo, const std::vector<std::string>
         rtl_digest_updateMD5(pDigest, rValue.data(), rValue.size());
     };
     update(rDocInfo);
-    for (const std::string& rPart : rParts)
+    for (const std::string_view rPart : rParts)
         update(rPart);
     // The image bytes are not an XML part, their hash identifies the resource.
     for (const auto& [key, image] : rImpl.images)
@@ -852,10 +900,17 @@ std::string buildDocId(std::string_view rDocInfo, const std::vector<std::string>
 
     static const char* const s_digits = "0123456789abcdef";
     sal_uInt8 aDigest[RTL_DIGEST_LENGTH_MD5] = {};
-    const sal_uInt32 nLength = sizeof(aDigest);
+    sal_uInt32 nLength = sizeof(aDigest);
     std::string aDocId;
-    if (rtl_digest_getMD5(pDigest, aDigest, nLength) == rtl_Digest_E_None)
+    if (rtl_digest_getMD5(pDigest, aDigest, nLength) == rtl_Digest_E_None
+        && nLength == sizeof(aDigest))
     {
+        // A version 3 UUID carries the version in the high nibble of octet 6 and
+        // the RFC 4122 variant (10xx) in the high bits of octet 8.  The MD5
+        // bytes alone would leave both to chance, which is what an identifier
+        // read as a UUID must not do.
+        aDigest[6] = static_cast<sal_uInt8>((aDigest[6] & 0x0f) | 0x30);
+        aDigest[8] = static_cast<sal_uInt8>((aDigest[8] & 0x3f) | 0x80);
         aDocId.reserve(nLength * 2);
         for (sal_uInt32 i = 0; i < nLength; ++i)
         {
@@ -867,9 +922,9 @@ std::string buildDocId(std::string_view rDocInfo, const std::vector<std::string>
 
     // rtl_digest_getMD5() only fails on a programming error; an all zero value
     // would read as "this document has no identifier".  Neither may produce an
-    // invalid DocID, and a constant is better than nothing.
+    // invalid DocID, so the fallback is a constant, valid version 3 UUID.
     if (aDocId.size() != 32 || aDocId.find_first_not_of('0') == std::string::npos)
-        aDocId = "00000000000000000000000000000001";
+        aDocId = "00000000000030008000000000000001";
     return aDocId;
 }
 
@@ -1180,7 +1235,7 @@ bool Package::store(const OUString& rTargetURL, OUString& rError)
             return false;
         }
         // Every part is built once: the DocID is derived from them, and the
-        // package keeps exactly the parts the identifier was computed over.
+        // package writes exactly the parts the identifier was computed over.
         pruneLinks(*m_impl);
         const std::string aDocInfo = buildDocInfo(*m_impl);
         const std::string aDocument = buildDocumentXml(*m_impl);
@@ -1201,7 +1256,9 @@ bool Package::store(const OUString& rTargetURL, OUString& rError)
                 aPageAnnotations.emplace_back(nPage, buildPageAnnotations(*m_impl, nPage));
         }
 
-        std::vector<std::string> aHashedParts;
+        // The digest only refers to the parts: the page XML is hashed and
+        // written from the same buffer instead of being copied once more.
+        std::vector<std::string_view> aHashedParts;
         aHashedParts.reserve(4 + aPageContents.size() + aPageAnnotations.size());
         aHashedParts.push_back(aDocument);
         aHashedParts.push_back(aPublicRes);
@@ -1217,31 +1274,41 @@ bool Package::store(const OUString& rTargetURL, OUString& rError)
             }
         }
         const std::string aDocId = buildDocId(aDocInfo, aHashedParts, *m_impl);
+        const std::string aOfdXml = buildOfdXml(*m_impl, aDocId);
 
+        // Every part is written while its buffer is alive: the writer streams
+        // the bytes out as they are added, so the package never holds a second
+        // copy of a page, and the resource bytes stay in the package (a moved
+        // out image would be gone when the same package is stored again).
         ZipWriter zip(stream);
-        zip.add("OFD.xml", toBytes(buildOfdXml(*m_impl, aDocId)), true);
-        zip.add("Doc_0/Document.xml", toBytes(aDocument), true);
-        zip.add("Doc_0/PublicRes.xml", toBytes(aPublicRes), true);
-        zip.add("Doc_0/DocumentRes.xml", toBytes(aDocumentRes), true);
+        zip.add("OFD.xml", aOfdXml, true);
+        zip.add("Doc_0/Document.xml", aDocument, true);
+        zip.add("Doc_0/PublicRes.xml", aPublicRes, true);
+        zip.add("Doc_0/DocumentRes.xml", aDocumentRes, true);
         if (!aAnnotationIndex.empty())
         {
-            zip.add("Doc_0/" + std::string(constAnnotationIndex), toBytes(aAnnotationIndex), true);
+            zip.add("Doc_0/" + std::string(constAnnotationIndex), aAnnotationIndex, true);
             for (const auto& [nPage, rPart] : aPageAnnotations)
             {
                 zip.add("Doc_0/" + std::string(constAnnotationDir) + "Page_"
                             + std::to_string(nPage) + ".xml",
-                        toBytes(rPart), true);
+                        rPart, true);
             }
         }
         for (size_t i = 0; i < aPageContents.size(); ++i)
         {
-            zip.add("Doc_0/Pages/Page_" + std::to_string(i) + "/Content.xml",
-                    toBytes(aPageContents[i]), true);
+            zip.add("Doc_0/Pages/Page_" + std::to_string(i) + "/Content.xml", aPageContents[i],
+                    true);
         }
-        for (auto& [key, image] : m_impl->images)
+        for (const auto& [key, image] : m_impl->images)
         {
             (void)key;
-            zip.add("Doc_0/" + image.name, std::move(image.data), image.deflate);
+            const std::string_view aBytes
+                = image.data.empty()
+                      ? std::string_view()
+                      : std::string_view(reinterpret_cast<const char*>(image.data.data()),
+                                         image.data.size());
+            zip.add("Doc_0/" + image.name, aBytes, image.deflate);
         }
         ok = zip.finish();
         stream.Close();

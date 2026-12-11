@@ -119,13 +119,39 @@ inline std::string elementText(const std::string& rXml, std::string_view rName)
     return rXml.substr(nText, nEnd - nText);
 }
 
-/// A DocID is 32 hexadecimal digits and never the all zero identifier of an
-/// anonymous document.
+/// Text content of every ofd: element with the given name, in document order.
+/// The exact element name is matched, so "Keyword" does not find "Keywords".
+inline std::vector<std::string> elementTexts(const std::string& rXml, std::string_view rName)
+{
+    const std::string aOpen = "<ofd:" + std::string(rName) + ">";
+    const std::string aClose = "</ofd:" + std::string(rName) + ">";
+    std::vector<std::string> aResult;
+    for (size_t nPos = rXml.find(aOpen); nPos != std::string::npos;)
+    {
+        const size_t nText = nPos + aOpen.size();
+        const size_t nEnd = rXml.find(aClose, nText);
+        if (nEnd == std::string::npos)
+            break;
+        aResult.push_back(rXml.substr(nText, nEnd - nText));
+        nPos = rXml.find(aOpen, nEnd + aClose.size());
+    }
+    return aResult;
+}
+
+/// A DocID is the text of a version 3 (MD5 name based) RFC 4122 UUID: 32 lower
+/// case hexadecimal digits without the dashes, with the version nibble and the
+/// variant bits of a UUID, and never the all zero identifier of an anonymous
+/// document.
 inline bool isDocId(const std::string& rDocId)
 {
-    return rDocId.size() == 32
-           && rDocId.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos
-           && rDocId.find_first_not_of('0') != std::string::npos;
+    if (rDocId.size() != 32
+        || rDocId.find_first_not_of("0123456789abcdef") != std::string::npos)
+        return false;
+    if (rDocId[12] != '3')
+        return false;
+    // The RFC 4122 variant is the two high bits 10, so the first character of
+    // the fourth UUID group is 8, 9, a or b.
+    return rDocId[16] == '8' || rDocId[16] == '9' || rDocId[16] == 'a' || rDocId[16] == 'b';
 }
 }
 

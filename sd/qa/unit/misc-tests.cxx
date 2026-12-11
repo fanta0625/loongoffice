@@ -14,7 +14,12 @@
 #include <com/sun/star/uno/Reference.hxx>
 
 #include <com/sun/star/awt/Gradient.hpp>
+#include <com/sun/star/awt/Point.hpp>
+#include <com/sun/star/awt/Size.hpp>
+#include <com/sun/star/awt/XDevice.hpp>
+#include <com/sun/star/beans/PropertyValue.hpp>
 #include <com/sun/star/drawing/FillStyle.hpp>
+#include <com/sun/star/drawing/ShapeCollection.hpp>
 #include <com/sun/star/drawing/TextVerticalAdjust.hpp>
 #include <com/sun/star/drawing/XDrawPagesSupplier.hpp>
 #include <com/sun/star/drawing/XDrawPages.hpp>
@@ -22,10 +27,16 @@
 #include <com/sun/star/drawing/XShapes.hpp>
 #include <com/sun/star/graphic/XGraphic.hpp>
 #include <com/sun/star/container/XIndexAccess.hpp>
+#include <com/sun/star/presentation/ClickAction.hpp>
 #include <com/sun/star/table/XTable.hpp>
 #include <com/sun/star/table/XMergeableCellRange.hpp>
 #include <com/sun/star/lang/XSingleServiceFactory.hpp>
+#include <com/sun/star/lang/XMultiServiceFactory.hpp>
+#include <com/sun/star/view/XRenderable.hpp>
 #include <com/sun/star/view/XSelectionSupplier.hpp>
+
+#include <comphelper/processfactory.hxx>
+#include <comphelper/propertyvalue.hxx>
 
 #include <comphelper/sequence.hxx>
 #include <comphelper/propertysequence.hxx>
@@ -49,8 +60,13 @@
 #include <DrawViewShell.hxx>
 #include <LayerTabBar.hxx>
 #include <vcl/event.hxx>
+#include <vcl/gdimtf.hxx>
 #include <vcl/keycodes.hxx>
+#include <vcl/pdfextoutdevdata.hxx>
+#include <vcl/virdev.hxx>
+#include <rtl/ref.hxx>
 #include <svx/svdoashp.hxx>
+#include <toolkit/awt/vclxdevice.hxx>
 #include <tools/gen.hxx>
 #include <svx/view3d.hxx>
 #include <svx/scene3d.hxx>
@@ -95,6 +111,8 @@ public:
     void testEncodedTableStyles();
     void testTdf157117();
     void testPageBackgroundImages();
+    void testSelectionExportIsNotTheFirstPage();
+    void testAdjacentPageInteractionUsesTheOutputPageNumber();
 
     CPPUNIT_TEST_SUITE(SdMiscTest);
     CPPUNIT_TEST(testTdf99396);
@@ -122,6 +140,8 @@ public:
     CPPUNIT_TEST(testEncodedTableStyles);
     CPPUNIT_TEST(testTdf157117);
     CPPUNIT_TEST(testPageBackgroundImages);
+    CPPUNIT_TEST(testSelectionExportIsNotTheFirstPage);
+    CPPUNIT_TEST(testAdjacentPageInteractionUsesTheOutputPageNumber);
     CPPUNIT_TEST_SUITE_END();
 };
 
@@ -1234,6 +1254,179 @@ void SdMiscTest::testPageBackgroundImages()
     // Check none of the graphic names is empty
     for (OUString const& rName : aGraphicNames)
         CPPUNIT_ASSERT(!rName.isEmpty());
+}
+
+void SdMiscTest::testSelectionExportIsNotTheFirstPage()
+{
+    // A selection of shapes is one page of the export and not a page of the
+    // document: the renderer index of a selection is no page index, so neither
+    // the hidden state nor the paper of the first slide applies to it.  The
+    // shapes keep the coordinates of the page that carries them, so that page is
+    // the size of the export page.
+    createSdImpressDoc();
+    auto* pImpressDocument = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
+    CPPUNIT_ASSERT(pImpressDocument);
+    SdDrawDocument* pDocument = pImpressDocument->GetDoc();
+    CPPUNIT_ASSERT(pDocument);
+
+    pDocument->GetSdPage(0, PageKind::Standard)->SetExcluded(true);
+    uno::Reference<drawing::XDrawPagesSupplier> xSupplier(mxComponent, uno::UNO_QUERY_THROW);
+    uno::Reference<drawing::XDrawPages> xPages = xSupplier->getDrawPages();
+    uno::Reference<drawing::XDrawPage> xSecondPage(xPages->insertNewByIndex(1), uno::UNO_SET_THROW);
+    SdPage* pSecondPage = pDocument->GetSdPage(1, PageKind::Standard);
+    CPPUNIT_ASSERT(pSecondPage);
+    pSecondPage->SetSize(Size(12345, 23456));
+
+    uno::Reference<lang::XMultiServiceFactory> xFactory(mxComponent, uno::UNO_QUERY_THROW);
+    uno::Reference<drawing::XShape> xShape(
+        xFactory->createInstance(u"com.sun.star.drawing.RectangleShape"_ustr), uno::UNO_QUERY_THROW);
+    xShape->setPosition(awt::Point(1000, 1000));
+    xShape->setSize(awt::Size(3000, 2000));
+    uno::Reference<drawing::XShapes>(xSecondPage, uno::UNO_QUERY_THROW)->add(xShape);
+
+    uno::Reference<drawing::XShapes> xSelection(
+        drawing::ShapeCollection::create(comphelper::getProcessComponentContext()),
+        uno::UNO_SET_THROW);
+    xSelection->add(xShape);
+    uno::Any aSelection;
+    aSelection <<= xSelection;
+
+    ScopedVclPtrInstance<VirtualDevice> aDevice(DeviceFormat::WITHOUT_ALPHA);
+    aDevice->SetReferenceDevice(VirtualDevice::RefDevMode::PDF1);
+    aDevice->SetMapMode(MapMode(MapUnit::Map100thMM));
+    aDevice->EnableOutput(false);
+    rtl::Reference<VCLXDevice> xDevice(new VCLXDevice);
+    xDevice->SetOutputDevice(aDevice.get());
+
+    uno::Reference<view::XRenderable> xRenderable(mxComponent, uno::UNO_QUERY_THROW);
+    const uno::Sequence<beans::PropertyValue> aOptions = comphelper::containerToSequence(
+        std::vector<beans::PropertyValue>{
+            comphelper::makePropertyValue(u"RenderDevice"_ustr,
+                                          uno::Reference<awt::XDevice>(xDevice)),
+            comphelper::makePropertyValue(u"PerPageSize"_ustr, true),
+        });
+
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), xRenderable->getRendererCount(aSelection, aOptions));
+
+    awt::Size aPageSize;
+    bool bExcluded = false;
+    bool bHasExcluded = false;
+    for (const auto& rValue : xRenderable->getRenderer(0, aSelection, aOptions))
+    {
+        if (rValue.Name == "PageSize")
+            rValue.Value >>= aPageSize;
+        else if (rValue.Name == "IsExcluded")
+        {
+            bHasExcluded = true;
+            rValue.Value >>= bExcluded;
+        }
+    }
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(12345), aPageSize.Width);
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(23456), aPageSize.Height);
+    // The selection is not a hidden page, whatever the first slide is.
+    CPPUNIT_ASSERT(!bHasExcluded || !bExcluded);
+
+    GDIMetaFile aSelectionMetaFile;
+    aSelectionMetaFile.Record(aDevice.get());
+    xRenderable->render(0, aSelection, aOptions);
+    aSelectionMetaFile.Stop();
+    CPPUNIT_ASSERT(aSelectionMetaFile.GetActionSize() > 0);
+
+    // The document keeps its page numbering: its first renderer is the hidden
+    // slide and draws nothing.
+    uno::Any aDocument;
+    aDocument <<= mxComponent;
+    GDIMetaFile aDocumentMetaFile;
+    aDocumentMetaFile.Record(aDevice.get());
+    xRenderable->render(0, aDocument, aOptions);
+    aDocumentMetaFile.Stop();
+    // No painting action at all: the recording is not padded with device state.
+    CPPUNIT_ASSERT_EQUAL(size_t(0), aDocumentMetaFile.GetActionSize());
+}
+
+void SdMiscTest::testAdjacentPageInteractionUsesTheOutputPageNumber()
+{
+    // A "next page" click interaction is recorded with the page the export is
+    // drawing, which is the position in the page set of the output and not an
+    // index of the document: with a hidden page the button of the first exported
+    // page jumps to the next exported page.
+    createSdImpressDoc();
+    auto* pImpressDocument = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
+    CPPUNIT_ASSERT(pImpressDocument);
+    SdDrawDocument* pDocument = pImpressDocument->GetDoc();
+    CPPUNIT_ASSERT(pDocument);
+    uno::Reference<drawing::XDrawPagesSupplier> xSupplier(mxComponent, uno::UNO_QUERY_THROW);
+    uno::Reference<drawing::XDrawPages> xPages = xSupplier->getDrawPages();
+    xPages->insertNewByIndex(1);
+    xPages->insertNewByIndex(2);
+    CPPUNIT_ASSERT_EQUAL(sal_uInt16(3), pDocument->GetSdPageCount(PageKind::Standard));
+    // The second slide is hidden: the export writes the slides 1 and 3 as its
+    // pages 1 and 2.
+    pDocument->GetSdPage(1, PageKind::Standard)->SetExcluded(true);
+
+    uno::Reference<lang::XMultiServiceFactory> xFactory(mxComponent, uno::UNO_QUERY_THROW);
+    auto addNextPageButton = [&](sal_Int32 nPageIndex) {
+        uno::Reference<drawing::XDrawPage> xPage(xPages->getByIndex(nPageIndex),
+                                                 uno::UNO_QUERY_THROW);
+        uno::Reference<drawing::XShape> xButton(
+            xFactory->createInstance(u"com.sun.star.drawing.RectangleShape"_ustr),
+            uno::UNO_QUERY_THROW);
+        xButton->setPosition(awt::Point(1000, 1000));
+        xButton->setSize(awt::Size(3000, 2000));
+        // The shape is added before the action is set: adding it to the page
+        // moves the object into the page's model, and only then do the shape
+        // properties describe the object the export sees.
+        uno::Reference<drawing::XShapes>(xPage, uno::UNO_QUERY_THROW)->add(xButton);
+        uno::Reference<beans::XPropertySet> xProperties(xButton, uno::UNO_QUERY_THROW);
+        xProperties->setPropertyValue(u"OnClick"_ustr,
+                                      uno::Any(presentation::ClickAction_NEXTPAGE));
+    };
+    addNextPageButton(0);
+    addNextPageButton(2);
+
+    ScopedVclPtrInstance<VirtualDevice> aDevice(DeviceFormat::WITHOUT_ALPHA);
+    aDevice->SetReferenceDevice(VirtualDevice::RefDevMode::PDF1);
+    aDevice->SetMapMode(MapMode(MapUnit::Map100thMM));
+    aDevice->EnableOutput(false);
+    vcl::PDFExtOutDevData aData(*aDevice.get());
+    aDevice->SetExtOutDevData(&aData);
+    rtl::Reference<VCLXDevice> xDevice(new VCLXDevice);
+    xDevice->SetOutputDevice(aDevice.get());
+
+    uno::Reference<view::XRenderable> xRenderable(mxComponent, uno::UNO_QUERY_THROW);
+    uno::Any aDocument;
+    aDocument <<= mxComponent;
+    const uno::Sequence<beans::PropertyValue> aOptions = comphelper::containerToSequence(
+        std::vector<beans::PropertyValue>{
+            comphelper::makePropertyValue(u"RenderDevice"_ustr,
+                                          uno::Reference<awt::XDevice>(xDevice)),
+            comphelper::makePropertyValue(u"PerPageSize"_ustr, true),
+        });
+    // The export renders the slides 1 and 3 and numbers their pages with the
+    // positions 0 and 1 of the output.
+    aData.SetCurrentPageNumber(0);
+    xRenderable->render(0, aDocument, aOptions);
+    aData.SetCurrentPageNumber(1);
+    xRenderable->render(2, aDocument, aOptions);
+    aDevice->SetExtOutDevData(nullptr);
+
+    const vcl::CollectedNavigation aCollected = aData.GetCollectedNavigation();
+    auto destPageOf = [&aCollected](const vcl::CollectedLink& rLink) {
+        for (const auto& rDest : aCollected.dests)
+            if (rDest.id == rLink.destId)
+                return rDest.page;
+        return sal_Int32(-1);
+    };
+    CPPUNIT_ASSERT_EQUAL(size_t(2), aCollected.links.size());
+    // The button of the first page jumps over the hidden page to the next page
+    // of the output.
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(0), aCollected.links[0].page);
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), destPageOf(aCollected.links[0]));
+    // The button of the last page names the page after the hidden one, which the
+    // export did not write as a page of the output; the OFD export keeps no
+    // target for it (see PdfNavigationTest::testAdjacentPageButton...).
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), aCollected.links[1].page);
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(2), destPageOf(aCollected.links[1]));
 }
 
 CPPUNIT_TEST_SUITE_REGISTRATION(SdMiscTest);
