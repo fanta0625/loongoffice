@@ -19,7 +19,10 @@ This script reads the page XML and verifies
                      filled with an axial or radial shading over the geometry of
                      the shape only, that hatching and a bitmap fill are
                      rasterised over that same geometry (no page sized raster),
-                     and that a 40 % opaque shape gets ``Alpha`` 102.
+                     and that a 40 % opaque shape gets ``Alpha`` 102,
+  page 5  Gradients  that a continuous gradient of a polygon or an ellipse is
+                     one path of that shape filled with the shading, with the
+                     even-odd rule and without a rasterised copy.
 
 The vertical/RTL page is checked by ``check-ofd-vertical.py`` (``draw-vertical``
 and ``draw-rtl``).  The page count is compared with the PDF reference.  On
@@ -65,6 +68,13 @@ RASTER_FILLS = [('FILL-HATCH', 15.0, 105.0), ('FILL-BITMAP', 110.0, 105.0)]
 
 #: The solid fill with 40 % opacity and its expected OFD Alpha.
 OPACITY_FILL = ('FILL-OPACITY', 205.0, 105.0, 102)
+
+#: Non-rectangular gradient fills of page 5 and the shading element of each:
+#: marker, x, y, the shading of the OFD fill and whether the shape fills its
+#: whole box (the star leaves the corners of the box empty).
+POLYGON_FILLS = [('GRADIENT-POLYGON-LINEAR', 15.0, 20.0, 'AxialShd', True),
+                 ('GRADIENT-POLYGON-RADIAL', 110.0, 20.0, 'RadialShd', False),
+                 ('GRADIENT-CURVE-AXIAL', 205.0, 20.0, 'AxialShd', True)]
 
 #: Yellow character background of the sample.
 BACKGROUND_COLOR = [255, 255, 0]
@@ -247,14 +257,16 @@ def check_fills(content, problems):
 
     for marker, x, y, shading in SHADED_FILLS:
         width, height = FILL_SIZE
+        # The page background is a filled path over the whole page as well, so
+        # pick the path that really carries the shading.
         fills = [path for path in overlapping(paths, x, y, width, height)
-                 if path.attributes.get('Fill') == 'true']
+                 if path.attributes.get('Fill') == 'true'
+                 and '<ofd:%s ' % shading in path.xml]
         if not fills:
-            problems.append('%s: no filled path for the gradient' % marker)
+            problems.append('%s: no filled path with an %s at %.1f %.1f mm'
+                            % (marker, shading, x, y))
             continue
         shape = fills[0]
-        if '<ofd:%s ' % shading not in shape.xml:
-            problems.append('%s: the fill is not an %s' % (marker, shading))
         if not (close(shape.x, x, 0.2) and close(shape.y, y, 0.2)
                 and close(shape.width, width, 0.2)
                 and close(shape.height, height, 0.2)):
@@ -304,6 +316,51 @@ def check_fills(content, problems):
                         % (marker, shapes[0].alpha, alpha))
 
 
+def check_gradient_polygons(content, problems):
+    """Page 5: a continuous gradient of a polygon or an ellipse is one path of
+    that shape with the shading as its fill."""
+    page = objects(content)
+    images = [o for o in page if o.kind == 'ImageObject']
+    paths = [o for o in page if o.kind == 'PathObject']
+
+    for marker, x, y, shading, exact in POLYGON_FILLS:
+        width, height = FILL_SIZE
+        # The page background is a filled path over the whole page as well, so
+        # pick the path that really carries the shading.
+        fills = [path for path in overlapping(paths, x, y, width, height)
+                 if path.attributes.get('Fill') == 'true'
+                 and '<ofd:%s ' % shading in path.xml]
+        if not fills:
+            problems.append('%s: no filled path with an %s for the polygon gradient'
+                            % (marker, shading))
+            continue
+        shape = fills[0]
+        if exact:
+            # The shape fills its bounding box in both directions, so the object
+            # is the shape itself and not a raster or the bounding box of a clip.
+            if not (close(shape.x, x, 0.3) and close(shape.y, y, 0.3)
+                    and close(shape.width, width, 0.3)
+                    and close(shape.height, height, 0.3)):
+                problems.append('%s: shaded path covers %.2f %.2f %.2f %.2f mm, expected '
+                                '%.2f %.2f %.2f %.2f mm' % (marker, shape.x, shape.y,
+                                                            shape.width, shape.height,
+                                                            x, y, width, height))
+        elif not (shape.x >= x - 0.3 and shape.y >= y - 0.3
+                  and shape.right <= x + width + 0.3
+                  and shape.bottom <= y + height + 0.3):
+            problems.append('%s: shaded path %.2f %.2f %.2f %.2f mm leaves its box '
+                            '%.2f %.2f %.2f %.2f mm' % (marker, shape.x, shape.y,
+                                                        shape.width, shape.height,
+                                                        x, y, width, height))
+        if shape.attributes.get('Rule') != 'Even-Odd':
+            problems.append('%s: the polygon is not filled with the even-odd rule'
+                            % marker)
+        if '<ofd:AbbreviatedData' not in shape.xml:
+            problems.append('%s: the shaded path carries no geometry' % marker)
+        if overlapping(images, x, y, width, height):
+            problems.append('%s: the polygon gradient is still rasterised' % marker)
+
+
 def read_pdf_pages(path):
     output = subprocess.run(['pdfinfo', path], capture_output=True, text=True,
                             check=True).stdout
@@ -325,8 +382,9 @@ def main():
     if len(contents) < 3:
         problems.append('the sample has %d pages, expected at least 3' % len(contents))
 
-    for index, (name, checker) in enumerate((('Scale', check_scale), ('Lines', check_lines),
-                                            ('Fills', check_fills))):
+    for index, name, checker in ((0, 'Scale', check_scale), (1, 'Lines', check_lines),
+                                 (2, 'Fills', check_fills),
+                                 (4, 'Gradients', check_gradient_polygons)):
         if index >= len(contents):
             continue
         before = len(problems)

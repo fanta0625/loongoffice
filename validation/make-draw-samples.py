@@ -16,6 +16,9 @@ export of these pages has to show the same mapping as the other modules:
                      a 40 % opaque shape and a bitmap transparency
   page 4  Direction  a vertical (``tb-rl``) text box with CJK and Latin text,
                      an RTL paragraph and a horizontal reference
+  page 5  Gradients  non-rectangular gradient fills: a triangle and a star
+                     polygon (``draw:polygon``) and an ellipse, which VCL
+                     records as GRADIENTEX actions
 
 Every case carries a ``DRAW-<NAME>`` marker in its text object, or sits at a
 fixed place on the page (the shapes), so that ``check-draw-ofd.py`` can find it
@@ -31,6 +34,7 @@ same EditEngine text as in Impress and are covered by
 """
 import base64
 import io
+import math
 import os
 import sys
 
@@ -118,6 +122,28 @@ FILL_CASES = [
 
 FILL_SIZE = (75.0, 65.0)
 
+#: Non-rectangular gradient cases: marker, x, y, shape, gradient name.
+#: VCL records a gradient of a poly-polygon as a GRADIENTEX action.
+POLYGON_FILLS = [
+    ('GRADIENT-POLYGON-LINEAR', 15.0, 20.0, 'triangle', 'GradLinear'),
+    ('GRADIENT-POLYGON-RADIAL', 110.0, 20.0, 'star', 'GradRadial'),
+    ('GRADIENT-CURVE-AXIAL', 205.0, 20.0, 'ellipse', 'GradAxial'),
+]
+
+#: The triangle of the first non-rectangular case, in the 1000 x 1000 view box.
+POLYGON_POINTS = '500,0 1000,1000 0,1000'
+
+
+def star_points(view=1000.0):
+    """A five pointed star in a square view box, as ``draw:points``."""
+    points = []
+    for index in range(10):
+        radius = 0.5 if index % 2 == 0 else 0.2
+        angle = -math.pi / 2.0 + index * math.pi / 5.0
+        points.append('%.1f,%.1f' % (view / 2.0 + radius * view * math.cos(angle),
+                                     view / 2.0 + radius * view * math.sin(angle)))
+    return ' '.join(points)
+
 
 def gradient_definitions():
     return '''
@@ -195,6 +221,12 @@ def common_styles():
         styles.append(
             f'<style:style style:name="F-{index}" style:family="graphic">'
             f'{properties}</style:style>')
+    # Non-rectangular gradient fills (polygons and an ellipse).
+    for index, (_, _, _, _, gradient) in enumerate(POLYGON_FILLS):
+        styles.append(
+            f'<style:style style:name="F-POLY-{index}" style:family="graphic">'
+            f'<style:graphic-properties draw:stroke="none" draw:fill="gradient" '
+            f'draw:fill-gradient-name="{gradient}"/></style:style>')
     # Text direction.
     styles.append(
         '<style:style style:name="Frame-Vertical" style:family="graphic">'
@@ -295,6 +327,37 @@ def page_fills():
     return '\n'.join(shapes)
 
 
+def page_gradients():
+    """Non-rectangular gradient fills: two polygons and an ellipse.
+
+    VCL records a gradient of a poly-polygon as an XGRAD sequence whose
+    GRADIENTEX action carries the shape; the shading itself is painted on the
+    bounding box of the shape and clipped to it.
+    """
+    shapes = []
+    for index, (marker, x, y, shape, _) in enumerate(POLYGON_FILLS):
+        width, height = FILL_SIZE
+        if shape == 'ellipse':
+            shapes.append(
+                f'   <draw:ellipse draw:style-name="F-POLY-{index}" draw:layer="layout" '
+                f'svg:x="{mm(x)}" svg:y="{mm(y)}" svg:width="{mm(width)}" '
+                f'svg:height="{mm(height)}"/>')
+        else:
+            points = POLYGON_POINTS if shape == 'triangle' else star_points()
+            shapes.append(
+                f'   <draw:polygon draw:style-name="F-POLY-{index}" draw:layer="layout" '
+                f'svg:x="{mm(x)}" svg:y="{mm(y)}" svg:width="{mm(width)}" '
+                f'svg:height="{mm(height)}" svg:viewBox="0 0 1000 1000" '
+                f'draw:points="{points}"/>')
+        shapes.append(
+            f'   <draw:frame draw:style-name="Frame" draw:layer="layout" '
+            f'svg:x="{mm(x)}" svg:y="{mm(y + height + 1)}" '
+            f'svg:width="120mm" svg:height="8mm">'
+            f'<draw:text-box><text:p text:style-name="P-Plain-Label">{marker}'
+            f'</text:p></draw:text-box></draw:frame>')
+    return '\n'.join(shapes)
+
+
 def page_direction():
     return '\n'.join([
         text_frame('Frame', 20, 10, 120, 12, 'P-Horizontal',
@@ -315,6 +378,7 @@ PAGES = [
     ('Lines', page_lines),
     ('Fills', page_fills),
     ('Direction', page_direction),
+    ('Gradients', page_gradients),
 ]
 
 
