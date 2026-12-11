@@ -21,9 +21,11 @@
 #include <sfx2/viewfrm.hxx>
 #include <sfx2/viewsh.hxx>
 #include <svl/intitem.hxx>
+#include <svl/poolitem.hxx>
 #include <svx/EnhancedCustomShape2d.hxx>
 #include <svx/extrusionbar.hxx>
 #include <svx/graphichelper.hxx>
+#include <svx/sdasitm.hxx>
 #include <svx/svdoashp.hxx>
 #include <svx/svdopath.hxx>
 #include <svx/svdview.hxx>
@@ -35,6 +37,7 @@
 #include <cppunit/TestAssert.h>
 
 #include <com/sun/star/awt/Rectangle.hpp>
+#include <com/sun/star/beans/PropertyValue.hpp>
 #include <com/sun/star/beans/XPropertySet.hpp>
 #include <com/sun/star/drawing/EnhancedCustomShapeSegment.hpp>
 #include <com/sun/star/drawing/EnhancedCustomShapeSegmentCommand.hpp>
@@ -1392,6 +1395,32 @@ CPPUNIT_TEST_FIXTURE(CustomshapesTest, testTdf153000_MS0_SPT_25_31)
         CPPUNIT_ASSERT(lcl_getShapeCoordinates(aCoordinates, xShape));
         CPPUNIT_ASSERT_EQUAL(aExpected[i], aCoordinates.getLength());
     }
+}
+
+CPPUNIT_TEST_FIXTURE(CustomshapesTest, testSdrCustomShapeGeometryItemHashCode)
+{
+    // HashedItemInstanceManager uses hashCode() to find the bucket and
+    // operator== to confirm a match, so equal items must have equal hashes.
+    beans::PropertyValue aProp;
+    aProp.Name = "Type";
+    aProp.Value <<= u"rectangle"_ustr;
+
+    uno::Sequence<beans::PropertyValue> aSequence(1);
+    aSequence.getArray()[0] = aProp;
+
+    SdrCustomShapeGeometryItem aItem1(aSequence);
+    SdrCustomShapeGeometryItem aItem2(aSequence);
+
+    CPPUNIT_ASSERT(aItem1.supportsHashCode());
+    CPPUNIT_ASSERT(SfxPoolItem::areSame(aItem1, aItem2));
+    CPPUNIT_ASSERT_EQUAL(aItem1.hashCode(), aItem2.hashCode());
+
+    // A different value must still compare unequal; the hash is allowed to
+    // collide, operator== decides.
+    aProp.Value <<= u"ellipse"_ustr;
+    aSequence.getArray()[0] = aProp;
+    SdrCustomShapeGeometryItem aItem3(aSequence);
+    CPPUNIT_ASSERT(!SfxPoolItem::areSame(aItem1, aItem3));
 }
 
 CPPUNIT_TEST_FIXTURE(CustomshapesTest, testTdf160421_3D_FlipLight)

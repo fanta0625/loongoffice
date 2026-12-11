@@ -80,6 +80,8 @@ public:
         = delete; // due to SfxPoolItem
 
     SAL_DLLPRIVATE virtual bool operator==(const SfxPoolItem&) const override;
+    virtual bool supportsHashCode() const override;
+    virtual size_t hashCode() const override;
 
     SAL_DLLPRIVATE virtual bool GetPresentation(SfxItemPresentation ePresentation,
                                                 MapUnit eCoreMetric, MapUnit ePresentationMetric,

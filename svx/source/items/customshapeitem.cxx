@@ -226,6 +226,20 @@ SdrCustomShapeGeometryItem::~SdrCustomShapeGeometryItem()
 {
 }
 
+bool SdrCustomShapeGeometryItem::supportsHashCode() const
+{
+    return true;
+}
+
+size_t SdrCustomShapeGeometryItem::hashCode() const
+{
+    // The hash is only used to select the bucket; operator== remains
+    // authoritative. When anyToHash() cannot hash the sequence, fall back to a
+    // constant so that such items are still compared with operator==.
+    UpdateHash();
+    return m_aHashState == HashState::Valid ? m_aHash : 0;
+}
+
 bool SdrCustomShapeGeometryItem::operator==( const SfxPoolItem& rCmp ) const
 {
     if( !SfxPoolItem::operator==( rCmp ))
