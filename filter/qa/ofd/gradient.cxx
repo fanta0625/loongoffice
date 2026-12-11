@@ -1155,6 +1155,8 @@ void VectorGradientExTest::testMapModeOriginMovesThePolygon()
     const std::string aPage
         = exportGradientExPage(trianglePolygon(), linearGradient(), Point(2000, 3000));
 
+    CPPUNIT_ASSERT_EQUAL(size_t(1), countOf(aPage, "<ofd:PathObject"));
+    CPPUNIT_ASSERT(aPage.find("Rule=\"Even-Odd\"") != std::string::npos);
     const Boundary aBoundary = pathBoundary(aPage);
     CPPUNIT_ASSERT_DOUBLES_EQUAL(30.0, aBoundary.x, 0.02);
     CPPUNIT_ASSERT_DOUBLES_EQUAL(40.0, aBoundary.y, 0.02);
