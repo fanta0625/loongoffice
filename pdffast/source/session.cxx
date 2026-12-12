@@ -185,7 +185,10 @@ void Session::run() noexcept
         int cachedPageIndex = -1;
         OString password;
         int count = 0;
-        std::size_t batchLimit = 2;
+        // A visible page commonly needs four or more tiles. Processing four
+        // requests per batch reduces the time spent showing the preview while
+        // keeping each PDFium render bounded by the merged region.
+        std::size_t batchLimit = 4;
         while (!*m_source->stop)
         {
             if (!document)

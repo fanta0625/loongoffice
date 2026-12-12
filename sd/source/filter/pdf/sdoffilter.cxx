@@ -109,6 +109,7 @@ class OfdSource
 
 public:
     static constexpr int TileSize = 512;
+    static constexpr int PreviewSize = 1024;
     std::vector<Size> PageSizes;
 
     // Optional supersampling of the bitmap tiles. The engine rasterizes at
@@ -614,7 +615,11 @@ public:
         const bool async = !mPrinting && hasViewport && std::max(pixelWidth, pixelHeight) > size;
         if (async)
         {
-            const double factor = size / std::max(mBounds.getWidth(), mBounds.getHeight());
+            // Keep the asynchronous fallback useful on a full HD screen. The
+            // 512-pixel thumbnail was enlarged over the whole page and made
+            // the initial reading view look blurred until all tiles arrived.
+            const double factor = PreviewSize
+                                   / std::max(mBounds.getWidth(), mBounds.getHeight());
             const int pw = std::max(1, int(std::lround(mBounds.getWidth() * factor)));
             const int ph = std::max(1, int(std::lround(mBounds.getHeight() * factor)));
             const ofd_rect preview{0, 0, pw, ph};

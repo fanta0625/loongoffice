@@ -58,16 +58,16 @@ public:
     {
         const auto preview = pdffast::pagePreview(399, 21000, 29700);
         CPPUNIT_ASSERT_EQUAL(399, preview.page);
-        CPPUNIT_ASSERT_EQUAL(256, preview.width);
-        CPPUNIT_ASSERT(preview.height <= 512);
+        CPPUNIT_ASSERT_EQUAL(768, preview.width);
+        CPPUNIT_ASSERT(preview.height <= 1536);
         CPPUNIT_ASSERT_EQUAL(preview.pageWidth, preview.width);
         CPPUNIT_ASSERT_EQUAL(preview.pageHeight, preview.height);
         // Aspect-preserving page geometry changes keep the shared cache key.
         CPPUNIT_ASSERT(preview == pdffast::pagePreview(399, 42000, 59400));
         CPPUNIT_ASSERT(!(preview == pdffast::pagePreview(400, 21000, 29700)));
         const auto tall = pdffast::pagePreview(0, 100, 10000);
-        CPPUNIT_ASSERT_EQUAL(512, tall.height);
-        CPPUNIT_ASSERT(tall.width > 0 && tall.width <= 256);
+        CPPUNIT_ASSERT_EQUAL(1536, tall.height);
+        CPPUNIT_ASSERT(tall.width > 0 && tall.width <= 768);
     }
 
     void testZoomSettle()
@@ -272,7 +272,7 @@ public:
         child.page = 0;
         child.pageWidth = 8192;
         CPPUNIT_ASSERT(!pdffast::mergeRegion(first, child));
-        const pdffast::TileKey preview{ 0, 256, 512, 0, 0, 256, 512 };
+        const pdffast::TileKey preview{ 0, 768, 1536, 0, 0, 768, 1536 };
         CPPUNIT_ASSERT(!pdffast::mergeRegion(preview, preview));
         const pdffast::TileKey edge{ 0, 700, 900, 512, 0, 188, 512 };
         auto left = first;
@@ -353,8 +353,8 @@ public:
     void testPreviewSurvivesOversizedWorkingSet()
     {
         constexpr std::size_t MiB = 1024 * 1024;
-        const pdffast::TileKey preview{ 0, 256, 363, 0, 0, 256, 363 };
-        const std::size_t previewCost = 256 * 363 * 4;
+        const pdffast::TileKey preview{ 0, 768, 1086, 0, 0, 768, 1086 };
+        const std::size_t previewCost = 768 * 1086 * 4;
         pdffast::Cache<pdffast::TileKey, int> cache(16 * MiB);
         std::map<pdffast::TileKey, std::size_t> visible{ { preview, previewCost } };
         std::vector<pdffast::TileKey> tiles;
