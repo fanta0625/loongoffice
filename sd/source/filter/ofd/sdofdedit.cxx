@@ -5,6 +5,7 @@
 
 #include <sdoffilter.hxx>
 #include <OfdFastDocument.hxx>
+#include <OfdThinStroke.hxx>
 #include <ofdsdk.hxx>
 #include <drawdoc.hxx>
 #include <DrawDocShell.hxx>
@@ -495,14 +496,18 @@ basegfx::B2DPolyPolygon ofdClipArea(const OfdDrawClip& clip)
 // Intersects a page-space area with the clip rectangle and with every clip
 // element of the object. Draw evaluates both as areas, so a path and a clipped
 // picture share this one implementation.
+basegfx::B2DRange ofdClipRect(const OfdDrawObject& item)
+{
+    return basegfx::B2DRange(item.clip.x * 100, item.clip.y * 100,
+                             (item.clip.x + item.clip.width) * 100,
+                             (item.clip.y + item.clip.height) * 100);
+}
+
 basegfx::B2DPolyPolygon ofdApplyClip(const OfdDrawObject& item, basegfx::B2DPolyPolygon area)
 {
     if (item.rectangular_clip)
     {
-        const basegfx::B2DRange rect(item.clip.x * 100, item.clip.y * 100,
-            (item.clip.x + item.clip.width) * 100,
-            (item.clip.y + item.clip.height) * 100);
-        area = basegfx::utils::clipPolyPolygonOnRange(area, rect, true, false);
+        area = basegfx::utils::clipPolyPolygonOnRange(area, ofdClipRect(item), true, false);
     }
     for (size_t i = 0; i < item.clip_count && area.count(); ++i)
     {
@@ -833,6 +838,12 @@ bool importOfdPath(SdrModel& model, SdrObjList& destination, const OfdDrawObject
                 style.fill_argb = item.stroke_argb;
                 style.fill_stop_count = 0;
                 strokeObject = makeOfdPath(model, style, std::move(area), true, false);
+                if (!fill && item.rectangular_clip && !item.clip_count && !item.dash_count
+                    && !(item.flags & OFD_DRAW_CUSTOM_MITER) && item.stroke_mm > 0
+                    && drawUnit(item.stroke_mm) <= 1)
+                    strokeObject->AppendUserData(std::make_unique<sd::OfdThinStroke>(
+                        static_cast<const SdrPathObj&>(*strokeObject), centerlines,
+                        ofdClipRect(item), item.stroke_mm * 100));
             }
         }
         if (fillObject && strokeObject)

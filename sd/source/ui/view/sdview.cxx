@@ -81,6 +81,12 @@
 #include <drawinglayer/attribute/strokeattribute.hxx>
 #include <drawinglayer/primitive2d/textlayoutdevice.hxx>
 #include <drawinglayer/primitive2d/PolygonStrokePrimitive2D.hxx>
+#include <OfdThinStroke.hxx>
+#include <basegfx/polygon/b2dpolygonclipper.hxx>
+#include <svx/xflclit.hxx>
+#include <svx/xfillit0.hxx>
+#include <svx/xfltrit.hxx>
+#include <svx/xlineit0.hxx>
 #include <svx/sdr/contact/objectcontact.hxx>
 #include <svx/sdr/table/tablecontroller.hxx>
 #include <basegfx/matrix/b2dhommatrix.hxx>
@@ -184,6 +190,7 @@ class ViewRedirector : public sdr::contact::ViewObjectContactRedirector
     OutputDevice* mpPdfOutput = nullptr;
 #endif
 public:
+    bool mbWindow = false;
     ViewRedirector();
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
     void SetPdfFast(sd::PdfFastDocument* document, OutputDevice* output)
@@ -235,6 +242,38 @@ void ViewRedirector::createRedirectedPrimitive2DSequence(
     const SdrPage* pVisualizedPage = GetSdrPageFromXDrawPage(rOriginal.GetObjectContact().getViewInformation2D().getVisualizedPage());
     const SdPage* pObjectsSdPage = dynamic_cast< SdPage* >(pSdrPage);
     const bool bIsInsidePageObj(pPageView && pPageView->GetPage() != pVisualizedPage);
+    if (mbWindow && !bIsPrinting && !bSubContentProcessing && !bIsInsidePageObj)
+    {
+        for (sal_uInt16 i = 0; i < pObject->GetUserDataCount(); ++i)
+        {
+            auto* data = dynamic_cast<const sd::OfdThinStroke*>(pObject->GetUserData(i));
+            if (!data)
+                continue;
+            const auto* path = dynamic_cast<const SdrPathObj*>(pObject);
+            if (!path || path->GetPathPoly() != data->outline
+                || path->GetMergedItem(XATTR_FILLSTYLE).GetValue() != css::drawing::FillStyle_SOLID
+                || path->GetMergedItem(XATTR_LINESTYLE).GetValue() != css::drawing::LineStyle_NONE
+                || path->GetMergedItem(XATTR_FILLTRANSPARENCE).GetValue())
+                break;
+            const auto& view = rOriginal.GetObjectContact().getViewInformation2D();
+            const double pixel = (view.getInverseObjectToViewTransformation()
+                                  * basegfx::B2DVector(1, 0)).getLength();
+            // Reading tiles are downsampled from twice the display resolution.
+            const double width = pixel * 0.6;
+            if (data->width >= width)
+                break;
+            const auto color = path->GetMergedItem(XATTR_FILLCOLOR).GetColorValue().getBColor();
+            const drawinglayer::attribute::LineAttribute line(color, width);
+            auto lines = data->lines;
+            if (!data->clip.isInside(lines.getB2DRange()))
+                lines = basegfx::utils::clipPolyPolygonOnRange(lines, data->clip, true, true);
+            for (sal_uInt32 j = 0; j < lines.count(); ++j)
+                rVisitor.visit(drawinglayer::primitive2d::Primitive2DReference(
+                    new drawinglayer::primitive2d::PolygonStrokePrimitive2D(
+                        lines.getB2DPolygon(j), line)));
+            return;
+        }
+    }
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
     if (mpPdfFast && mpPdfOutput && !bSubContentProcessing && !bIsInsidePageObj
         && !bIsPrinting && mpPdfFast->Paint(rOriginal, *mpPdfOutput, rVisitor))
@@ -520,6 +559,7 @@ void View::CompleteRedraw(OutputDevice* pOutDev, const vcl::Region& rReg, sdr::c
     }
 
     ViewRedirector aViewRedirector;
+    aViewRedirector.mbWindow = pOutDev && pOutDev->GetOutDevType() == OUTDEV_WINDOW;
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
     if (pOutDev && pOutDev->GetOutDevType() == OUTDEV_WINDOW)
     {
