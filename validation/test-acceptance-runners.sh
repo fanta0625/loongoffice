@@ -55,7 +55,7 @@ syntax_check() {
     local script status
     for script in ofd-acceptance.sh run-writer-table-ofd.sh run-writer-pages-ofd.sh \
                   run-impress-elements-ofd.sh run-ofd-images.sh run-ofd-decorations.sh \
-                  test-acceptance-runners.sh; do
+                  run-ofd-pdf-text.sh test-acceptance-runners.sh; do
         status=0
         bash -n "$HERE/$script" 2>"$LOG_DIR/syntax-$script.log" || status=$?
         if [ "$status" -eq 0 ]; then

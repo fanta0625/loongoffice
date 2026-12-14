@@ -115,6 +115,8 @@ Sans`；编辑模式与阅读模式因此使用同一张字面。这是旧私有
 
 导出 OFD（`draw_ofd_export`）时不再使用预览页：过滤器在 `getRendererCount()` 里带 `MaterializeDeferredPages = true`，`SdXImpressDocument` 据此调用 `OfdFastDocument::PrepareForExport()`，先按当前页序逐页 `waitForPage()` + 整页建模，再分页导出，因此已修改页与未修改页都会按当前 Draw 内容完整输出。`PrepareForExport()` 与保存屏障 `PrepareForSave()` 共用同一段物化代码，区别只是不写 `LoongOffice OFD Navigation` 文档属性；两者都接受增删页和重排后的页数。物化失败时抛 `RuntimeException`，导出不生成目标文件。详见 `filter/source/ofd/README.md`。
 
+PDF 导出（`draw_pdf_Export`）把原生 OFD 页作为单页 PDF 嵌入成 Form XObject。嵌入层原样复制源页的内容流、字体资源和 ToUnicode 流（`PDFObjectCopier`），所以引擎写出的可选文字在最终 PDF 里仍是文字；`validation/run-ofd-pdf-text.sh` 逐页对比最终 PDF 与引擎单页 PDF 的文字，确认嵌入不丢字、不重复、不改顺序。引擎侧的取舍（哪些文字保持轮廓）见 ofd-engine 的 `docs/architecture.md`。
+
 ## 线程与生命周期约束
 
 - 后台：OFD 解析、SVG/PNG 栅格化、裁剪几何计算、字体文件字节。不调用 UNO/VCL 模型。
@@ -139,3 +141,4 @@ Sans`；编辑模式与阅读模式因此使用同一张字面。这是旧私有
 - `LO_OFD_PERF_FILE=/path/x.ofd LO_OFD_PERF_PAGE=9 SAL_LOG="+INFO.sd.ofd" make CppunitTest_sd_ofd_edit_test CPPUNIT_TEST_NAME=testConversionTiming`：打印 `ofd timing:` 并输出 `ofd-edit-parse`/`ofd-edit-batch`/`ofd-edit-ready` 计时。
 - `testRotatedTextKeepsTheGlyphAngle`：转换 `sd/qa/unit/data/ofd/rotated-text.ofd`（由 `validation/make-ofd-rotated-sample.py` 生成，固定时间戳可重复生成）后检查页面里每个文字对象的旋转角（归一化到 0…180°）：`AB` 为 0，旋转行的单字“，”/“行”、`CharDirection="90"` 的单字“唐”和两字的“带圈”都是 90°（9000）。单字对象按行文方向摆放（0°）会让这个用例失败。
 - `validation/` 下的脚本：同步/异步 ODG 等价比较、整文件耗时对比、驱动原生 UI 的 UNO 验收脚本，以及 `make-ofd-rotated-sample.py`、`make-ofd-link-sample.py`（在四页样本上注入 `Goto/Dest` 链接，`links` 为跨页、`self` 为自引用；`attachment` 变体尚未跑通，见下）和 `make-ofd-clip-sample.py`（生成 `clip-shapes.ofd`：只有 `<Clips>` 的路径、矩形/非矩形裁剪、带 CTM 的矩形与非矩形裁剪、完全裁掉的对象）。
+- `validation/run-ofd-pdf-text.sh <source.ofd> <work-dir>`：`draw_pdf_Export` 的文字层验收。`TREE`/`PROGRAM` 指向被验收的构建，`OFD_ENGINE` 指向构建所用的 libofd.so，`PAGES` 选页（默认 `1`，可写 `1,250,500`、`first,last`、`1-500` 或 `all`）。检查器 `check-ofd-pdf-text.py` 递归进入 Form XObject，要求带文字的页在 XObject 里有字体与 ToUnicode（排除回退成位图），并把每页文字与引擎同一页的单页 PDF 逐字对比；引擎侧再把那份 PDF 与 OFD 原文逐字对比（ofd-engine 的 `ofd-pdf-text`）。
