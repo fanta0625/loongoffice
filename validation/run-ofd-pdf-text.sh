@@ -24,6 +24,8 @@
 #                            /tmp/ofd-sdk/usr; use the SDK the build links to
 #   PAGES=<spec>             pages to check, default 1; "1,250,500", "first,last",
 #                            "1-500" or "all"
+#   REQUIRE_TEXT=1           known body-text sample: require non-empty text
+#   EXPECT_TEXT_FILE=<file>  expected original text of the one checked page
 set -eu -o pipefail
 SOURCE=${1:?usage: run-ofd-pdf-text.sh <source.ofd> <work-dir>}
 WORK=${2:?usage: run-ofd-pdf-text.sh <source.ofd> <work-dir>}
@@ -39,26 +41,34 @@ PAGES=${PAGES:-1}
 LIBRARY=$(find "$ENGINE" -maxdepth 4 -name 'libofd.so*' -type f -print -quit 2>/dev/null || true)
 [ -n "$LIBRARY" ] || accept_fail "ofd-engine was not found under OFD_ENGINE=$ENGINE"
 
-mkdir -p "$WORK/out"
+mkdir -p "$WORK"
+# A fresh output directory keeps PDFs already in $WORK from being touched and
+# makes the one PDF this export has to write unambiguous.
+OUT=$(mktemp -d "$WORK/out.XXXXXX")
+NAME=$(basename "$SOURCE")
+PDF="$OUT/${NAME%.*}.pdf"
 REPORT="$WORK/report.txt"
 : > "$REPORT"
 
 accept_note "LoongOffice OFD reader PDF text acceptance"
 accept_note "build tree: $TREE"
 accept_note "engine library: $LIBRARY"
+accept_note "output directory: $OUT"
 accept_note "date: $(date -Iseconds)"
 
-accept_expect "$WORK"/out/*.pdf
+accept_expect "$PDF"
 accept_soffice "the PDF export" "$PROGRAM/soffice" --headless --norestore \
-    --convert-to pdf --outdir "$WORK/out" "$SOURCE"
-PDF=$(ls "$WORK"/out/*.pdf 2>/dev/null | head -1)
-[ -n "$PDF" ] || accept_fail "the PDF export wrote no PDF into $WORK/out"
+    --convert-to pdf --outdir "$OUT" "$SOURCE"
+[ -f "$PDF" ] || accept_fail "the PDF export wrote no PDF at $PDF"
 accept_require "the PDF export" "$PDF"
 
+CHECK=()
+[ "${REQUIRE_TEXT:-0}" = 1 ] && CHECK+=(--require-text)
+[ -z "${EXPECT_TEXT_FILE:-}" ] || CHECK+=(--expect-file "$EXPECT_TEXT_FILE")
 accept_note ""
 accept_note "== PDF text layer"
 accept_check "the PDF text checker" python3 "$HERE/check-ofd-pdf-text.py" "$PDF" \
-    --ofd "$SOURCE" --engine "$LIBRARY" --pages "$PAGES"
+    --ofd "$SOURCE" --engine "$LIBRARY" --pages "$PAGES" "${CHECK[@]}"
 
 accept_note ""
 accept_note "OK: PDF text layer, pages $PAGES"

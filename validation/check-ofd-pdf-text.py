@@ -17,11 +17,19 @@ For every checked page the script
   * requires the page to reference a Form XObject that carries a font resource
     and text, which proves that the page was embedded as vector content and not
     as a raster preview,
-  * requires an embedded font file and a ToUnicode map for every font it draws
-    with, and no unmapped glyph,
+  * requires an embedded subset font file and a ToUnicode map for every font it
+    draws with, and no unmapped glyph,
   * exports the same page directly through libofd.so and compares the text with
     the text of the exported page: the embedding step must not change, drop,
-    duplicate or reorder characters.
+    duplicate or reorder characters,
+  * checks whitespace as a real character of the text (spaces are compared
+    as they are, so a missing or extra space differs), and rejects an empty
+    selection or an out-of-range page.
+
+Legitimate image or outline pages may have no text at all.  For known body-text
+samples --require-text asserts independently of the engine that every checked
+page has non-space characters, and --expect-text/--expect-file compares it with
+the expected source text.
 
 The comparison with the engine's own per-page PDF is the integration invariant
 of the PDF export; the text of that PDF is checked character for character
@@ -33,6 +41,7 @@ import re
 import sys
 import zipfile
 import zlib
+from pathlib import Path
 
 WHITESPACE = b" \t\r\n\f\x00"
 DELIMITERS = b"()<>[]{}/%"
@@ -411,9 +420,11 @@ class Pdf:
                        for key in ("FontFile", "FontFile2", "FontFile3"))
         cmap = self.resolve(dictionary.get("ToUnicode"))
         mapping = parse_cmap(cmap.data()) if isinstance(cmap, Stream) else {}
+        base_font = str(dictionary.get("BaseFont") or "")
         info = {"name": name, "subtype": dictionary.get("Subtype"), "identity":
                 dictionary.get("Subtype") == "Type0", "embedded": embedded,
-                "codes": len(mapping), "to_unicode": mapping}
+                "subset": bool(re.match(r"^[A-Z]{6}\+", base_font)),
+                "base_font": base_font, "codes": len(mapping), "to_unicode": mapping}
         self.font_cache[key] = info
         return info
 
@@ -569,6 +580,11 @@ def strip(text):
     return re.sub(r"\s+", "", text)
 
 
+def expected_body(text):
+    """Expected source text: normalize line endings and drop a trailing newline."""
+    return text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("pdf")
@@ -577,6 +593,13 @@ def main():
     parser.add_argument("--pages", default="1",
                         help="1,250,500 or 'first,last' or 'all' or '1-500:50'")
     parser.add_argument("--dpi", type=int, default=300)
+    parser.add_argument("--require-text", action="store_true",
+                        help="fail when a checked body-text page has no text")
+    expected = parser.add_mutually_exclusive_group()
+    expected.add_argument("--expect-text",
+                          help="expected original text of the one checked page")
+    expected.add_argument("--expect-file",
+                          help="file with the expected original text of the one checked page")
     arguments = parser.parse_args()
 
     exported = Pdf(open(arguments.pdf, "rb").read())
@@ -589,18 +612,38 @@ def main():
         pages = len(re.findall(r"<ofd:Page\b[^>]*BaseLoc=", archive.read(document).decode()))
     print(f"source OFD: {arguments.ofd}, {pages} page(s)")
 
-    failures = []
-    if len(exported.pages) != pages:
-        failures.append(f"the PDF has {len(exported.pages)} page(s), the OFD {pages}")
-        indices = []
-    else:
-        indices = selected(arguments.pages, pages)
+    expected_text = None
+    if arguments.expect_text is not None:
+        expected_text = arguments.expect_text
+    elif arguments.expect_file is not None:
+        expected_text = Path(arguments.expect_file).read_text(encoding="utf-8")
 
+    failures = []
+    indices = []
+    if pages <= 0:
+        failures.append("the OFD has no pages")
+    elif len(exported.pages) != pages:
+        failures.append(f"the PDF has {len(exported.pages)} page(s), the OFD {pages}")
+    else:
+        try:
+            indices = selected(arguments.pages, pages)
+        except ValueError as error:
+            failures.append(str(error))
+        else:
+            if not indices:
+                failures.append("no pages were selected")
+    if expected_text is not None:
+        if len(indices) != 1:
+            failures.append("--expect-text/--expect-file needs exactly one selected page")
+        elif not strip(expected_text):
+            failures.append("the expected text is empty")
+
+    require_text = arguments.require_text or expected_text is not None
     total = 0
     for index in indices:
         text, runs = exported.text(index)
         reference, _ = engine_pdf(arguments.engine, arguments.ofd, index, arguments.dpi)
-        expected = Pdf(reference).text(0)[0]
+        expected_page = Pdf(reference).text(0)[0]
         fonts = exported.fonts
         total += len(strip(text))
         label = f"page {index + 1}"
@@ -608,12 +651,16 @@ def main():
               f"{exported.forms} Form XObject(s), {exported.text_forms} with text, "
               f"{exported.images} image object(s), {len(fonts)} font(s), "
               f"{exported.glyph_paths} outline segment(s)")
-        if strip(text) != strip(expected):
+        if text != expected_page:
             failures.append(f"{label}: text differs from the engine page "
-                            f"({len(strip(text))} vs {len(strip(expected))} characters)")
-        if strip(expected) and not exported.text_forms:
+                            f"({len(strip(text))} vs {len(strip(expected_page))} characters)")
+        if expected_page and not exported.text_forms:
             failures.append(f"{label}: the page text is not inside a Form XObject "
                             f"(raster preview?)")
+        if require_text and not strip(text):
+            failures.append(f"{label}: no text in the page (empty text layer)")
+        if expected_text is not None and text != expected_body(expected_text):
+            failures.append(f"{label}: text differs from the expected source text")
         if "\ufffd" in text:
             failures.append(f"{label}: a drawn glyph has no ToUnicode entry")
         for name, info in fonts.items():
@@ -621,6 +668,8 @@ def main():
                 failures.append(f"{label}: font {name} has no ToUnicode map")
             if not info["embedded"]:
                 failures.append(f"{label}: font {name} is not embedded")
+            if not info["subset"]:
+                failures.append(f"{label}: font {name} is not a subset")
 
     print(f"checked {len(indices)} page(s), {total} non-space characters")
     if failures:
@@ -632,35 +681,52 @@ def main():
     return 0
 
 
+def page_index(token, pages):
+    token = token.strip().lower()
+    if token == "first":
+        return 0
+    if token == "last":
+        return pages - 1
+    try:
+        number = int(token)
+    except ValueError:
+        raise ValueError(f"invalid page number {token!r}")
+    if number < 1 or number > pages:
+        raise ValueError(f"page {number} is outside 1-{pages}")
+    return number - 1
+
+
 def selected(specification, pages):
-    if specification == "all":
+    if pages <= 0:
+        raise ValueError("the document has no pages")
+    if specification.strip().lower() == "all":
         return list(range(pages))
     result = []
     for part in specification.split(","):
         part = part.strip()
         if not part:
             continue
+        step = 1
         if ":" in part:
-            span, step = part.split(":")
-            span = span.strip()
-            step = int(step)
-            if span == "first,last" or span == "first-last":
-                values = [0, pages - 1]
-            elif "-" in span:
-                low, high = (int(value) for value in span.split("-"))
-                values = list(range(low - 1, high, step))
-            else:
-                values = [int(span) - 1]
-            result.extend(values)
-        elif part == "first,last":
-            result.extend([0, pages - 1])
-        elif "-" in part:
-            low, high = (int(value) for value in part.split("-"))
-            result.extend(range(low - 1, high))
+            part, text = part.split(":", 1)
+            try:
+                step = int(text)
+            except ValueError:
+                raise ValueError(f"invalid page step {text!r}")
+            if step < 1:
+                raise ValueError("the page step must be positive")
+        if "-" in part:
+            start, end = (piece.strip() for piece in part.split("-", 1))
+            low, high = page_index(start, pages), page_index(end, pages)
+            if low > high:
+                raise ValueError(f"page range {part!r} is reversed")
+            result.extend(range(low, high + 1, step))
         else:
-            result.append(int(part) - 1)
-    return sorted({value for value in result if 0 <= value < pages})
-
+            result.append(page_index(part, pages))
+    result = sorted(set(result))
+    if not result:
+        raise ValueError("no pages were selected")
+    return result
 
 if __name__ == "__main__":
     sys.exit(main())
