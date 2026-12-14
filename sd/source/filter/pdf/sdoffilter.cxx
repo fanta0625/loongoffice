@@ -618,7 +618,7 @@ public:
             // Keep the asynchronous fallback useful on a full HD screen. The
             // 512-pixel thumbnail was enlarged over the whole page and made
             // the initial reading view look blurred until all tiles arrived.
-            const double factor = PreviewSize
+            const double factor = OfdSource::PreviewSize
                                    / std::max(mBounds.getWidth(), mBounds.getHeight());
             const int pw = std::max(1, int(std::lround(mBounds.getWidth() * factor)));
             const int ph = std::max(1, int(std::lround(mBounds.getHeight() * factor)));
