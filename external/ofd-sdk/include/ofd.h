@@ -100,7 +100,11 @@ OFD_API int32_t ofd_page_count(const ofd_document* document);
 
 /* DocInfo fields of the DocBody that owns page 0. Fields that are absent (and
  * documents without DocInfo) yield an empty string, never NULL. The pointer is
- * borrowed until ofd_close_document. Unknown fields yield an empty string. */
+ * borrowed until ofd_close_document. Unknown fields yield an empty string.
+ * Keywords is a list in the standard: its Keyword items are reported as one
+ * string joined with "; " after trimming, so a comma inside one keyword stays
+ * with that keyword. A legacy Keywords text without Keyword children is
+ * reported as written, only trimmed. */
 enum {
     OFD_METADATA_TITLE = 1,
     OFD_METADATA_AUTHOR = 2,
