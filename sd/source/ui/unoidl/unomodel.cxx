@@ -85,6 +85,8 @@
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
 #include <PdfFastDocument.hxx>
 #include <svx/svdograf.hxx>
+#include <vcl/graph.hxx>
+#include <algorithm>
 #endif
 #include <sdhtmlfilter.hxx>
 #include "unopool.hxx"
@@ -3296,6 +3298,7 @@ class ImplRenderPaintProc : public sdr::contact::ViewObjectContactRedirector
     SdrPageView*            pSdrPageView;
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
     const SdrGrafObj* mpPdfFastSource = nullptr;
+    const Graphic* mpOfdSource = nullptr;
 #endif
 
 public:
@@ -3306,6 +3309,7 @@ public:
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
     void SetPdfFastSource(const SdrGrafObj* source) { mpPdfFastSource = source; }
     const SdrGrafObj* GetPdfFastSource() const { return mpPdfFastSource; }
+    void SetOfdSource(const Graphic* source) { mpOfdSource = source; }
 #endif
 
     // all default implementations just call the same methods at the original. To do something
@@ -3589,6 +3593,13 @@ void ImplRenderPaintProc::createRedirectedPrimitive2DSequence(
         return;
 
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+    if (mpOfdSource && pSdrPageView && pSdrPage == pSdrPageView->GetPage()
+        && sd::IsOfdPreviewObject(*pObject))
+    {
+        // The export embeds the page's vector content on its own; painting the
+        // reader preview as well would rasterize the page at device resolution.
+        return;
+    }
     if (mpPdfFastSource && pSdrPageView && pSdrPage == pSdrPageView->GetPage())
     {
         // Export-only redirection. Leave the editable model, undo and selections
@@ -3969,6 +3980,23 @@ void SAL_CALL SdXImpressDocument::render( sal_Int32 nRenderer, const uno::Any& r
             && !pPDFExtOutDevData->GetIsExportNotesInMargin())
             if (auto* fast = mpDoc->GetPdfFastDocument())
                 aImplRenderPaintProc.SetPdfFastSource(fast->GetUnchangedPageGraphic(*pPage, *pPV));
+
+        // An OFD reader page is a single preview object that rasterizes itself
+        // at device resolution. The page also exists as vector content - the
+        // print backend embeds exactly that - so the PDF export embeds the page
+        // instead of drawing it: text and hairlines stay sharp and no bitmap has
+        // to be rendered per page. An engine without vector page output falls
+        // back to the preview's own (synchronous) painting.
+        Graphic aOfdSource;
+        if (pPDFExtOutDevData && pPage && pPV && !bExportNotesPages
+            && !pPDFExtOutDevData->GetIsExportNotesInMargin() && sd::IsNativeOfdPage(*pPage))
+        {
+            const sal_Int32 nDpiX = std::max<sal_Int32>(300, pOut->GetDPIX());
+            const sal_Int32 nDpiY = std::max<sal_Int32>(300, pOut->GetDPIY());
+            aOfdSource = sd::CreateOfdPrintGraphic(*pPage, nDpiX, nDpiY);
+            if (aOfdSource.getVectorGraphicData())
+                aImplRenderPaintProc.SetOfdSource(&aOfdSource);
+        }
 #endif
         aView.SdrPaintView::CompleteRedraw(pOut, aRegion, &aImplRenderPaintProc);
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
@@ -4020,6 +4048,28 @@ void SAL_CALL SdXImpressDocument::render( sal_Int32 nRenderer, const uno::Any& r
                 pOut->Push();
                 pOut->Pop();
             }
+        if (aOfdSource.getVectorGraphicData())
+        {
+            const tools::Rectangle aOfdDestination(Point(0, 0), pPage->GetSize());
+            const bool tagged = pPDFExtOutDevData->GetIsExportTaggedPDF();
+            if (tagged)
+            {
+                // The page is drawn as one embedded page object, so it needs the
+                // same Figure wrapper a reused PDF page gets: the tagged content
+                // sequence has to be open before the page content is emitted.
+                pPDFExtOutDevData->WrapBeginStructureElement(vcl::pdf::StructElement::Figure);
+                pPDFExtOutDevData->SetStructureAttribute(vcl::pdf::PDFWriter::Placement,
+                                                         vcl::pdf::PDFWriter::Block);
+                pPDFExtOutDevData->SetStructureBoundingBox(aOfdDestination);
+            }
+            pPDFExtOutDevData->RecordPdfFastPage(aOfdSource, aOfdDestination);
+            if (tagged)
+                pPDFExtOutDevData->EndStructureElement();
+            // The recorded page is synced into the export metafile at its action
+            // index, so it needs a following action to be reached at all.
+            pOut->Push();
+            pOut->Pop();
+        }
 #endif
 
         if (pPDFExtOutDevData && pPage)

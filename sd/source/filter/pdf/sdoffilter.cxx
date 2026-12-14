@@ -665,7 +665,13 @@ class OfdPageObject final : public SdrRectObj
             const sdr::contact::DisplayInfo& display,
             drawinglayer::primitive2d::Primitive2DDecompositionVisitor& visitor) const override
         {
-            if (GetObjectContact().isOutputToPrinter())
+            // Exporters paint into a device that never repaints: the tiles an
+            // asynchronous request would deliver later never reach the output,
+            // so an exported page (PDF, PNG, metafile) has to be rasterized in
+            // place. Only a window can be awaited to paint the tiles.
+            const auto& contact = GetObjectContact();
+            if (contact.isOutputToPrinter() || contact.isOutputToPDFFile()
+                || contact.isOutputToRecordingMetaFile())
                 static_cast<const OfdPageObject&>(getSdrObject()).createPrimitive(visitor, true);
             else
                 ViewObjectContactOfSdrObj::createPrimitive2DSequence(display, visitor);
@@ -752,6 +758,11 @@ const OfdPageObject* findOfdPreview(const SdrPage& page)
 }
 
 bool sd::IsNativeOfdPage(const SdrPage& page) { return findOfdPreview(page) != nullptr; }
+
+bool sd::IsOfdPreviewObject(const SdrObject& object)
+{
+    return dynamic_cast<const OfdPageObject*>(&object) != nullptr;
+}
 
 sd::OfdPagePreview sd::GetOfdPagePreview(SdrPage& page)
 {

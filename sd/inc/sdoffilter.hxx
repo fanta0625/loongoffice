@@ -35,6 +35,9 @@ OfdPagePreview GetOfdPagePreview(SdrPage& page);
 // lookups of the original, so a link could jump to the copy.
 void RemoveOfdDestinationAnchors(SdrPage& page);
 bool IsNativeOfdPage(const SdrPage& page);
+// True when the object is the reader preview of an OFD page, the only object a
+// page that has not been converted to Draw content yet holds.
+bool IsOfdPreviewObject(const SdrObject& object);
 Graphic CreateOfdPrintGraphic(const SdrPage& page, sal_Int32 fallbackDpiX, sal_Int32 fallbackDpiY);
 inline constexpr OUStringLiteral OFD_NAVIGATION_PROPERTY = u"LoongOffice OFD Navigation";
 bool ImportOfdForEditing(SfxMedium& medium, SdDrawDocument& document);
