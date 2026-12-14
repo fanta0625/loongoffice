@@ -55,7 +55,7 @@ syntax_check() {
     local script status
     for script in ofd-acceptance.sh run-writer-table-ofd.sh run-writer-pages-ofd.sh \
                   run-impress-elements-ofd.sh run-ofd-images.sh run-ofd-decorations.sh \
-                  run-ofd-pdf-text.sh test-acceptance-runners.sh; do
+                  run-ofd-pdf-text.sh run-ofd-pdf-jpeg.sh test-acceptance-runners.sh; do
         status=0
         bash -n "$HERE/$script" 2>"$LOG_DIR/syntax-$script.log" || status=$?
         if [ "$status" -eq 0 ]; then
@@ -109,6 +109,90 @@ PY
         ok "check-impress-ofd.py: --renderer option"
     else
         not_ok "check-impress-ofd.py: --renderer option"
+    fi
+}
+
+pdf_jpeg_cases() {
+    local runner="$SANDBOX/runner-pdf-jpeg" work="$SANDBOX/work/pdf-jpeg"
+    mkdir -p "$runner" "$work/out" "$SANDBOX/engine-jpeg"
+    cp "$HERE/ofd-acceptance.sh" "$HERE/run-ofd-pdf-jpeg.sh" "$runner/"
+    cat > "$runner/check-ofd-pdf-jpeg.py" <<'EOF'
+import sys
+with open(sys.argv[1], 'rb') as handle:
+    assert handle.read(), 'empty PDF'
+with open(sys.argv[1] + '.args', 'w') as out:
+    out.write(' '.join(sys.argv[2:]))
+print('OK: mock PDF JPEG check passed')
+EOF
+    : > "$SANDBOX/engine-jpeg/libofd.so"
+    printf 'sample' > "$SANDBOX/sample.ofd"
+    printf 'keep this unrelated PDF\n' > "$work/out/keep.pdf"
+    printf 'stale PDF of the same name\n' > "$work/out/sample.pdf"
+    local log="$LOG_DIR/pdf-jpeg.log" status=0
+    env -u PYTHONPATH PROGRAM="$SANDBOX/program" TREE="$SANDBOX/tree" \
+        OFD_ENGINE="$SANDBOX/engine-jpeg" PAGES=all REQUIRE_DCT=1 DPI=144 \
+        bash "$runner/run-ofd-pdf-jpeg.sh" "$SANDBOX/sample.ofd" "$work" \
+        > "$log" 2>&1 || status=$?
+    if [ "$status" -eq 0 ]; then
+        ok "pdf-jpeg: exit 0"
+    else
+        not_ok "pdf-jpeg: exit $status instead of 0 (log: $log)"
+    fi
+    local output args
+    output=$(find "$work" -mindepth 1 -maxdepth 1 -type d -name 'out.*' -print -quit)
+    args=""
+    [ -n "$output" ] && args=$(cat "$output/sample.pdf.args" 2>/dev/null || true)
+    case "$args" in
+        *"--ofd"*"--engine"*"--pages all"*"--dpi 144"*"--require-dct"*)
+            ok "pdf-jpeg: checker options passed through" ;;
+        *)
+            not_ok "pdf-jpeg: checker options missing (args: $args)" ;;
+    esac
+    if [ "$(cat "$work/out/keep.pdf" 2>/dev/null)" = "keep this unrelated PDF" ] \
+            && [ "$(cat "$work/out/sample.pdf" 2>/dev/null)" = "stale PDF of the same name" ]; then
+        ok "pdf-jpeg: unrelated PDFs in $work/out are untouched"
+    else
+        not_ok "pdf-jpeg: a PDF in $work/out was removed or rewritten"
+    fi
+}
+
+pdf_text_cases() {
+    local runner="$SANDBOX/runner-pdf-text" work="$SANDBOX/work/pdf-text"
+    mkdir -p "$runner" "$work/out" "$SANDBOX/engine-pdf"
+    cp "$HERE/ofd-acceptance.sh" "$HERE/run-ofd-pdf-text.sh" "$runner/"
+    cat > "$runner/check-ofd-pdf-text.py" <<'EOF'
+import sys
+with open(sys.argv[1], 'rb') as handle:
+    assert handle.read(), 'empty PDF'
+print('OK: mock PDF text check passed')
+EOF
+    : > "$SANDBOX/engine-pdf/libofd.so"
+    printf 'sample' > "$SANDBOX/sample.ofd"
+    printf 'keep this unrelated PDF\n' > "$work/out/keep.pdf"
+    printf 'stale PDF of the same name\n' > "$work/out/sample.pdf"
+    local log="$LOG_DIR/pdf-text-preserve.log" status=0
+    env -u PYTHONPATH PROGRAM="$SANDBOX/program" TREE="$SANDBOX/tree" \
+        OFD_ENGINE="$SANDBOX/engine-pdf" PAGES=1 \
+        bash "$runner/run-ofd-pdf-text.sh" "$SANDBOX/sample.ofd" "$work" \
+        > "$log" 2>&1 || status=$?
+    if [ "$status" -eq 0 ]; then
+        ok "pdf-text-preserve: exit 0"
+    else
+        not_ok "pdf-text-preserve: exit $status instead of 0 (log: $log)"
+    fi
+    if [ "$(cat "$work/out/keep.pdf" 2>/dev/null)" = "keep this unrelated PDF" ] \
+            && [ "$(cat "$work/out/sample.pdf" 2>/dev/null)" = "stale PDF of the same name" ]; then
+        ok "pdf-text-preserve: unrelated PDFs in $work/out are untouched"
+    else
+        not_ok "pdf-text-preserve: a PDF in $work/out was removed or rewritten"
+    fi
+    local output
+    output=$(find "$work" -mindepth 1 -maxdepth 1 -type d -name 'out.*' -print -quit)
+    if [ -n "$output" ] && [ -s "$output/sample.pdf" ] \
+            && [ "$(cat "$output/sample.pdf")" = "mock pdf" ]; then
+        ok "pdf-text-preserve: the export wrote into a fresh output directory"
+    else
+        not_ok "pdf-text-preserve: no fresh output directory with sample.pdf (output: $output)"
     fi
 }
 
@@ -695,6 +779,8 @@ impress_cases
 
 syntax_check
 checker_unit
+pdf_text_cases
+pdf_jpeg_cases
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
