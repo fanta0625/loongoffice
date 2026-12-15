@@ -20,9 +20,10 @@ inline TileKey pagePreview(int page, double width, double height)
     // Keep the temporary page image close to the size of a 1080p viewport.
     // A 256x512 preview is visibly soft when it is stretched over an entire
     // page while the resolution-matched tiles are still being rendered.
-    const double scale = std::min(768.0 / width, 1536.0 / height);
-    const int w = std::max(1, int(width * scale));
-    const int h = std::max(1, int(height * scale));
+    const double scale
+        = std::min(double(PagePreviewWidth) / width, double(PagePreviewHeight) / height);
+    const int w = std::clamp(int(std::lround(width * scale)), 1, PagePreviewWidth);
+    const int h = std::clamp(int(std::lround(height * scale)), 1, PagePreviewHeight);
     return { page, w, h, 0, 0, w, h };
 }
 

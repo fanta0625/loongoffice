@@ -16,6 +16,8 @@
 #include <transfer.hxx>
 #include <viewpolicy.hxx>
 #include <nativeimport.hxx>
+#include <editcontrol.hxx>
+#include <tilefailure.hxx>
 #include <basegfx/matrix/b2dhommatrixtools.hxx>
 #include <basegfx/polygon/b2dpolygontools.hxx>
 #include <basegfx/polygon/b2dpolypolygon.hxx>
@@ -62,6 +64,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <deque>
 #include <cmath>
 #include <map>
@@ -83,44 +86,24 @@ namespace
 {
 using pdffast::TileKey;
 using Clock = std::chrono::steady_clock;
-// Every page activation (mode switch, click, UNO, navigation) waits only
-// briefly for the input queue to drain before committing on the UI thread.
-// The replay itself is interruptible: input that arrives while it runs
-// abandons it within a few milliseconds (LoongOfficePdfInterruptible), so
-// there is no need for a long quiet window before conversion starts.
-constexpr auto COMMIT_QUIET = std::chrono::milliseconds(120);
+// A page activation is debounced briefly so fast browsing does not start a
+// conversion for every page passed through. Ordinary input (mouse movement,
+// hover, repaint, status updates, same-page scroll/zoom) does not pause or
+// cancel an already scheduled conversion; only an invalidated target does.
 constexpr auto REQUEST_DEBOUNCE = std::chrono::milliseconds(120);
 // Incremental commit: object insertion is spread over bounded UI-thread
-// slices so page flipping and scrolling never wait for a whole page. The
-// budget is one part of a frame; input between slices keeps priority.
+// slices so page flipping and scrolling never wait for a whole page.
 constexpr auto COMMIT_SLICE = std::chrono::milliseconds(8);
 // Consecutive slices are chained inside one timer invocation with the event
 // loop pumped in between. Waiting for the 16 ms poll tick per slice would
-// idle throughput away; the time cap only yields to the other delivery work.
+// idle throughput away; the time cap yields to event processing/repaints.
 constexpr auto COMMIT_CHAIN_BUDGET = std::chrono::milliseconds(100);
-// Staging was abandoned because user input arrived. The page is not broken;
-// its pending edit intent retries after the debounce.
+// Staging was abandoned because its edit target became stale (page switch,
+// edit-mode exit, deleted page or view destruction), never merely because of
+// ordinary mouse/repaint traffic.
 struct StagingInterrupted
 {
 };
-bool inputPending()
-{
-    // Non-dispatching peek at the local event queue only, mouse and keyboard.
-    // "Any input" would also include the Qt/KF6 backend's event-loop state
-    // (OTHER / !sleeping), which the replay pump flips itself; that would
-    // report input that does not exist. Undelivered input is covered by
-    // stagingInputPending()'s last-input timestamp.
-    return Application::AnyInput(VclInputFlags::MOUSE | VclInputFlags::KEYBOARD);
-}
-// The private replay (sdext) pumps the event loop while this thread is busy,
-// so input it dispatched is already consumed from the toolkit queue. Backends
-// which cannot peek at that queue (Qt/KF6) expose it only through the VCL
-// last-input timestamp. 50ms is well above a pump interval and far below the
-// 120ms COMMIT_QUIET window which precedes every replay.
-bool stagingInputPending()
-{
-    return inputPending() || Application::GetLastInputInterval() < 50;
-}
 std::size_t cost(const TileKey& key)
 {
     const auto padded = pdffast::tileWithGutter(key);
@@ -193,10 +176,62 @@ struct PdfFastDocument::Impl : public SfxListener
         // Navigation intent (SwitchPage): the gate stays Waiting (read-only
         // preview, no wait cursor) while the page converts. Explicit intents
         // (mode change, page click, UNO) use Preparing. Both convert after
-        // the same short debounce and both are abandoned on input.
+        // the same short debounce; only target invalidation cancels them.
         bool settle = false;
+        sal_uInt64 generation = 0;
     };
     std::map<SdrView*, EditIntent> intents;
+    sal_uInt64 editGeneration = 0;
+    // Invalidation token of the replay currently on the UI stack. Only a
+    // stale target (page switch, edit-mode exit, deleted page/view) sets it.
+    pdffast::EditTaskControl* activeControl = nullptr;
+    rtl::Reference<SdrGrafObj> activeOriginal;
+    sal_uInt64 activeGeneration = 0;
+    sal_uInt64 activePageId = 0;
+    bool stagingCancelled = false;
+    bool pendingInteractiveCleanup = false;
+    bool hasIntentFor(const rtl::Reference<SdrGrafObj>& original, sal_uInt64 generation = 0,
+                      bool requireGeneration = false) const
+    {
+        return std::any_of(intents.begin(), intents.end(), [&](const auto& entry) {
+            if (entry.second.original != original)
+                return false;
+            return !requireGeneration || entry.second.generation == generation;
+        });
+    }
+    bool taskWanted(const rtl::Reference<SdrGrafObj>& original, sal_uInt64 pageId,
+                    sal_uInt64 generation) const
+    {
+        if (!editMode || !original.is())
+            return false;
+        auto* page = original->getSdrPageFromSdrObject();
+        if (!page || &page->getSdrModelFromSdrPage() != &doc || page->IsMasterPage()
+            || page->GetUniqueID() != pageId)
+            return false;
+        if (doc.GetDocSh() && (doc.GetDocSh()->IsReadOnly() || doc.GetDocSh()->IsReadOnlyUI()))
+            return false;
+        return hasIntentFor(original, generation, true);
+    }
+    // Revalidates the staging owner after any event-loop pump: the control
+    // token must still belong to this task, the page must still be alive with
+    // the same identity and a view must still request this exact task.
+    bool stagingTaskValid(const rtl::Reference<SdrGrafObj>& original,
+                          const pdffast::EditTaskControl* control) const
+    {
+        return control && control == activeControl && activeOriginal == original
+               && taskWanted(original, activePageId, activeGeneration);
+    }
+    void invalidateActiveTask(const char* reason)
+    {
+        if (!activeControl)
+            return;
+        activeControl->cancel();
+        SAL_INFO("pdffast",
+                 "native-edit-invalidate reason="
+                     << reason << " pdf_page="
+                     << (activeOriginal.is() ? activeOriginal->GetGraphic().getPageNumber() : -1)
+                     << " generation=" << activeGeneration);
+    }
     struct EditGate
     {
         PdfFastDocument::EditState state = PdfFastDocument::EditState::Ready;
@@ -217,6 +252,7 @@ struct PdfFastDocument::Impl : public SfxListener
     rtl::Reference<SdrGrafObj> running;
     int runningPage = -1;
     bool runningPrefetch = false;
+    sal_uInt64 runningGeneration = 0;
     struct PrefetchedEdit
     {
         rtl::Reference<SdrGrafObj> original;
@@ -227,15 +263,31 @@ struct PdfFastDocument::Impl : public SfxListener
     std::deque<PrefetchedEdit> prefetchedEdits;
     std::set<sal_uInt64> prefetchAttempted;
     // Incremental UI-thread commit. Staging happens once; object insertion is
-    // sliced by COMMIT_SLICE and only runs while input is quiet, so a page
-    // flip never waits for the complete replay. Staged objects are inserted
+    // sliced by COMMIT_SLICE with event pumping between slices, so ordinary
+    // interaction stays responsive without cancelling the task. Staged objects are inserted
     // below the opaque PDF placeholder; removing the placeholder is the
     // final one-turn swap.
     struct Commit
     {
+        enum class Phase
+        {
+            // The replay/clone is running on the UI thread. The vector below
+            // is not published yet and must never be treated as a completed
+            // (possibly blank) page by synchronous save/export barriers.
+            Staging,
+            // Objects are complete and validated; insertion may start.
+            ReadyToInsert,
+            // Sliced insertion is in progress. A synchronous barrier may finish
+            // the remaining slices and finalize the commit.
+            Inserting,
+            // The placeholder was swapped and the commit is being released.
+            Completed
+        };
+        Phase phase = Phase::Staging;
         rtl::Reference<SdrGrafObj> original;
         // Page identity only: the SdrPage may be deleted between slices.
         sal_uInt64 pageId = 0;
+        sal_uInt64 generation = 0;
         Page* entry = nullptr;
         std::vector<rtl::Reference<SdrObject>> objects;
         std::size_t next = 0;
@@ -258,44 +310,50 @@ struct PdfFastDocument::Impl : public SfxListener
         std::vector<vcl::Window*> paintFrozen;
     };
     std::optional<Commit> commit;
-    bool startCommit(const rtl::Reference<SdrGrafObj>&, const pdffast::NativeImport::Result&);
+    bool startCommit(const rtl::Reference<SdrGrafObj>&, const pdffast::NativeImport::Result&,
+                     sal_uInt64 generation);
     bool advanceCommit();
     bool insertCommitSlice(Commit&, bool unlimited);
     void freezeCommitPaint(Commit&);
     void thawCommitPaint(Commit&);
     void finalizeCommit();
     void abortCommit(bool failure, const char* reason);
-    void finishCommitNow();
+    bool finishCommitNow();
     void completeCommitViews(const rtl::Reference<SdrGrafObj>&, sal_uInt64 pageId, bool ready);
     // Direction the user is traveling; the next request in that direction is
     // transported first.
     int navigationDirection = 1;
     int previousEditPage = -1;
     bool prefetchEdits();
-    std::vector<rtl::Reference<SdrObject>> stagePageObjects(
-        const rtl::Reference<SdrGrafObj>& original,
-        const pdffast::NativeImport::Result& result, bool interruptible);
+    std::vector<rtl::Reference<SdrObject>>
+    stagePageObjects(const rtl::Reference<SdrGrafObj>& original,
+                     const pdffast::NativeImport::Result& result, bool interruptible,
+                     const pdffast::EditTaskControl* control);
     std::optional<pdffast::NativeImport::Result> pendingEditResult;
-    // Transport result whose UI replay was abandoned on user input. For
-    // non-detached results its helper lease stays held, so the retry replays
-    // the same spool instead of waiting for another transport round trip.
+    // Transport result whose UI replay was paused/invalidated. For
+    // non-detached results its helper lease stays held, so a same-target retry
+    // replays the same spool instead of waiting for another transport round trip.
     std::optional<pdffast::NativeImport::Result> stagedResult;
+    rtl::Reference<SdrGrafObj> stagedOriginal;
+    sal_uInt64 stagedGeneration = 0;
     bool stagedLease = false;
     void dropStagedResult()
     {
         if (!stagedResult)
             return;
         stagedResult.reset();
+        stagedOriginal.clear();
+        stagedGeneration = 0;
         if (stagedLease)
         {
             stagedLease = false;
             importer->release();
         }
     }
-    // Retained import chain of a replay abandoned on user input. The temporary
-    // Draw shell, its OA importer and the pdf-fast filter service stay alive
-    // between retries, so a paused emit continues at the page position where
-    // it stopped instead of re-parsing and re-emitting the page. Only one page
+    // Retained import chain of a paused replay. The temporary Draw shell, its
+    // OA importer and the pdf-fast filter service stay alive between same-target
+    // retries, so a paused emit continues at the page position where it
+    // stopped instead of re-parsing and re-emitting the page. Only one page
     // keeps a session; synchronous staging (save/API) never resumes one.
     struct StagingSession
     {
@@ -325,10 +383,13 @@ struct PdfFastDocument::Impl : public SfxListener
                                        Clock::now() - closeStart)
                                        .count());
     }
-    // Set by startCommit when staging was abandoned because input arrived.
+    // Set by startCommit when staging was abandoned because the target became
+    // stale. stagingCancelled distinguishes that from a generic interruption.
     bool stagingInterrupted = false;
     Clock::time_point lastScroll{};
     Timer poll{ "Draw PDF tile delivery" };
+    pdffast::TileFailureTracker failedTiles;
+    Timer tileRetry{ "Draw PDF tile retry" };
     void wake()
     {
         // Sidebar retries run every 10 ms. Restarting a 16 ms timer on every
@@ -336,13 +397,61 @@ struct PdfFastDocument::Impl : public SfxListener
         if (!poll.IsActive())
             poll.Start();
     }
-    bool inputQuiet(std::chrono::milliseconds limit) const
+    bool tileBlocked(const TileKey& key, Clock::time_point now) const
     {
-        return Clock::now() - lastScroll >= limit
-               && Application::GetLastInputInterval() >= sal_uInt64(limit.count())
-               && !Application::AnyInput(VclInputFlags::MOUSE | VclInputFlags::KEYBOARD);
+        return failedTiles.blocked(key, now);
+    }
+    void noteTileFailure(const TileKey& key, const OUString& message)
+    {
+        // Bounded exponential backoff prevents a rejected request from spinning
+        // the worker while still allowing a transient failure to recover. The
+        // tracker may evict older entries while recording this one, so only the
+        // returned attempt count is used for logging afterwards.
+        const unsigned attempts = failedTiles.noteFailure(key, Clock::now());
+        const bool fullPage = pdffast::isFullPageTile(key);
+        SAL_WARN("pdffast", "native-tile-failed page="
+                                << key.page << " kind=" << (fullPage ? "preview" : "tile")
+                                << " request=" << key.width << 'x' << key.height << '@' << key.x
+                                << ',' << key.y << " page_size=" << key.pageWidth << 'x'
+                                << key.pageHeight << " attempt=" << attempts
+                                << " reason=" << message);
+    }
+    void noteTileSuccess(const TileKey& key) { failedTiles.noteSuccess(key); }
+    void armTileRetry()
+    {
+        if (failedTiles.empty() || failed)
+            return;
+        const auto now = Clock::now();
+        // Expired entries are already eligible for the next schedule() request;
+        // only future backoffs need a timer, otherwise a pending retry would
+        // re-arm a 1 ms timer continuously while the worker renders it.
+        const auto next = failedTiles.nextRetry(now);
+        if (!next)
+            return;
+        const auto delay = *next - now;
+        tileRetry.Stop();
+        tileRetry.SetTimeout(std::max<std::chrono::milliseconds::rep>(
+            1, std::chrono::duration_cast<std::chrono::milliseconds>(delay).count()));
+        tileRetry.Start();
+    }
+    void arrangeInteractiveCleanup()
+    {
+        if (!pendingInteractiveCleanup || preparing || advancingCommit)
+            return;
+        pendingInteractiveCleanup = false;
+        abortCommit(false, "edit-mode-off");
+        dropStagedResult();
+        dropStaging();
     }
     Idle metadataIdle{ "Draw PDF deferred metadata" };
+    // Deterministic UI-thread checkpoint hook used only by regression tests.
+    PdfFastDocument::TestHook testHook = nullptr;
+    void* testHookData = nullptr;
+    void invokeTestHook(PdfFastDocument::TestPhase phase)
+    {
+        if (testHook)
+            testHook(testHookData, phase);
+    }
     std::mutex editEventMutex;
     ImplSVEvent* editEvent = nullptr;
     DECL_LINK(EditCompleted, void*, void);
@@ -456,20 +565,29 @@ struct PdfFastDocument::Impl : public SfxListener
         if (editMode == enabled)
             return;
         editMode = enabled;
+        SAL_INFO("pdffast", "native-edit-mode enabled=" << editMode);
         if (editMode)
             return;
 
-        // Leaving the edit mode invalidates every pending page intent. Let the
-        // normal completion path consume and release a cancelled helper result
-        // so a later explicit edit can reuse the session safely.
+        // Leaving edit mode invalidates every pending page intent and the
+        // currently running replay/commit. Destructive cleanup is deferred
+        // while an outer staging/commit frame still owns those objects.
+        ++editGeneration;
+        if (activeControl)
+            activeControl->cancel();
         intents.clear();
         prefetchedEdits.clear();
         prefetchAttempted.clear();
-        dropStagedResult();
-        dropStaging();
-        // Leaving the edit mode drops a suspended commit too; the placeholder
-        // is still intact, so the page returns to its read-only preview.
-        abortCommit(false, "edit-mode-off");
+        if (preparing || advancingCommit)
+            pendingInteractiveCleanup = true;
+        else
+        {
+            dropStagedResult();
+            dropStaging();
+            // The placeholder is still intact, so the page returns to its
+            // read-only preview.
+            abortCommit(false, "edit-mode-off");
+        }
         for (auto & [ view, gate ] : gates)
             if (gate.state != PdfFastDocument::EditState::Ready)
                 setGate(*view, PdfFastDocument::EditState::Ready);
@@ -524,6 +642,7 @@ struct PdfFastDocument::Impl : public SfxListener
         });
         poll.SetTimeout(16);
         poll.SetInvokeHandler(LINK(this, Impl, Deliver));
+        tileRetry.SetInvokeHandler(LINK(this, Impl, TileRetry));
         metadataIdle.SetPriority(TaskPriority::LOWEST);
         metadataIdle.SetInvokeHandler(LINK(this, Impl, ReadMetadata));
         StartListening(doc);
@@ -648,9 +767,9 @@ struct PdfFastDocument::Impl : public SfxListener
             const auto readUs
                 = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started)
                       .count();
-            SAL_INFO("pdffast", "native-metadata-read page="
-                                    << index << " worker=1 success=" << bool(result)
-                                    << " read_us=" << readUs);
+            SAL_INFO("pdffast", "native-metadata-read page=" << index
+                                                             << " worker=1 success=" << bool(result)
+                                                             << " read_us=" << readUs);
             {
                 std::scoped_lock lock(metadataMutex);
                 metadataReadResult = std::move(result);
@@ -697,8 +816,7 @@ struct PdfFastDocument::Impl : public SfxListener
                                       ? readEntry->original->getSdrPageFromSdrObject()
                                       : nullptr;
             if (pending && pendingTarget && pendingTarget->GetUniqueID() == readEntry->pageId
-                && &pendingTarget->getSdrModelFromSdrPage() == &doc
-                && !readEntry->metadataReady)
+                && &pendingTarget->getSdrModelFromSdrPage() == &doc && !readEntry->metadataReady)
                 applyMetadata(*readEntry, *pendingTarget, *pending);
             if (entry->metadataReady)
                 return true;
@@ -711,10 +829,10 @@ struct PdfFastDocument::Impl : public SfxListener
             const auto readUs
                 = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - readStart)
                       .count();
-            SAL_INFO("pdffast", "native-metadata-read page="
-                                    << entry->original->GetGraphic().getPageNumber()
-                                    << " worker=0 success=" << bool(result)
-                                    << " read_us=" << readUs);
+            SAL_INFO("pdffast",
+                     "native-metadata-read page=" << entry->original->GetGraphic().getPageNumber()
+                                                  << " worker=0 success=" << bool(result)
+                                                  << " read_us=" << readUs);
             if (!result)
                 return false;
             return applyMetadata(*entry, target, *result);
@@ -735,9 +853,12 @@ struct PdfFastDocument::Impl : public SfxListener
         // The document resets this adapter before its pages die; staged
         // objects still inserted must leave the page with it, and the released
         // references must never outlive their page.
+        if (activeControl)
+            activeControl->cancel();
         abortCommit(false, "shutdown");
         EndListeningAll();
         poll.Stop();
+        tileRetry.Stop();
         metadataIdle.Stop();
         // Join the metadata parser before the reader and the model die; it may
         // have queued one UI event.
@@ -761,14 +882,16 @@ struct PdfFastDocument::Impl : public SfxListener
 
     rtl::Reference<SdrPage> importEditablePage(const rtl::Reference<SdrGrafObj>& original,
                                                const pdffast::NativeImport::Result& result,
-                                               bool interruptible)
+                                               bool interruptible,
+                                               const pdffast::EditTaskControl* control)
     {
         using namespace css;
         // Staging runs in one UI-thread turn; keep every sub-step timed so a
         // page that feels slow can be attributed without a profiler. With
-        // interruptible set (interactive commit), the recorded replay pauses
-        // for input at a clean page position and this function stops between
-        // its phases too; a paused chain is retained and the retry resumes it.
+        // interruptible set (interactive commit), the recorded replay polls
+        // the task control token (page switch/edit exit) and pauses at a clean
+        // page boundary. Mouse movement, repaint and same-page scroll/zoom do
+        // not set it, so ordinary interaction never abandons the conversion.
         const auto micros = [](auto duration) {
             return std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
         };
@@ -787,6 +910,10 @@ struct PdfFastDocument::Impl : public SfxListener
         // open inside them at a clean page position.
         const bool resume = interruptible && result.success && stagingSession
                             && stagingSession->original == original;
+        if (resume)
+            SAL_INFO("pdffast",
+                     "native-edit-resume pdf_page=" << graphic.getPageNumber()
+                                                    << " imported=" << stagingSession->imported);
         if (!resume)
             dropStaging(); // a sync barrier or another page never resumes
 
@@ -829,8 +956,7 @@ struct PdfFastDocument::Impl : public SfxListener
             // Initialize an import/data model. Completing a new Draw document
             // here installs defaults such as automatic kerning which the normal
             // PDF loading path does not use, changing the imported text layout.
-            auto* fresh
-                = new DrawDocShell(SfxObjectCreateMode::EMBEDDED, true, DocumentType::Draw);
+            auto* fresh = new DrawDocShell(SfxObjectCreateMode::EMBEDDED, true, DocumentType::Draw);
             // Arm the session before anything that can throw so the guard above
             // closes the temporary model on every exit path below.
             stagingSession = std::make_unique<StagingSession>();
@@ -880,48 +1006,70 @@ struct PdfFastDocument::Impl : public SfxListener
         });
         if (interruptible)
         {
-            // Private pdfimport switch: the replay polls for pending input and
-            // abandons itself instead of making a page flip wait for it. The
+            // Private pdfimport switch: the replay polls the task control token
+            // and abandons itself only when the target becomes stale. The
             // property is never passed by ordinary PDF import.
-            replayProperties.realloc(replayProperties.getLength() + 1);
+            replayProperties.realloc(replayProperties.getLength() + 2);
             beans::PropertyValue property;
             property.Name = "LoongOfficePdfInterruptible";
             property.Value <<= true;
-            replayProperties.getArray()[replayProperties.getLength() - 1] = property;
+            replayProperties.getArray()[replayProperties.getLength() - 2] = property;
+            beans::PropertyValue cancelProperty;
+            cancelProperty.Name = "LoongOfficePdfCancelContext";
+            cancelProperty.Value <<= sal_Int64(reinterpret_cast<intptr_t>(control));
+            replayProperties.getArray()[replayProperties.getLength() - 1] = cancelProperty;
         }
+        const auto validateSession = [&] {
+            if (!stagingSession || stagingSession->original != original
+                || !stagingSession->nativeShell || stagingSession->nativeShell != nativeShell
+                || !stagingSession->shell || !stagingSession->filter.is())
+                throw std::runtime_error("Native PDF staging session lost");
+        };
+        const auto cancelled = [&] {
+            if (!interruptible || !control)
+                return false;
+            // Revalidate the owner/page/task after every pump as well as the
+            // explicit invalidation token.
+            return control->isCancelled() || !stagingTaskValid(original, control);
+        };
+        const auto checkCancelled = [&] {
+            if (!cancelled())
+                return;
+            keepSession = result.success;
+            throw StagingInterrupted();
+        };
+        const auto pumpAndCheck = [&] {
+            if (!interruptible)
+                return;
+            checkCancelled();
+            validateSession();
+            Application::Reschedule(false);
+            invokeTestHook(PdfFastDocument::TestPhase::Staging);
+            checkCancelled();
+            validateSession();
+        };
         // A retry after a later staging phase only needs BurnIn/Clone: the
         // page already reached the native model before the session paused.
         const auto started = Clock::now();
         bool imported = true;
         if (!(resume && stagingSession->imported))
         {
+            validateSession();
             imported = result.success ? stagingSession->filter->filter(replayProperties)
                                       : stagingSession->filter->filter(fallbackProperties);
-            const auto filterMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                      Clock::now() - started)
-                                      .count();
-            // Input delivered while the filter ran may already be older than
-            // the 50ms window by the time the replay has unwound; any input
-            // within the call's own duration still means it stopped because
-            // of user input, not because the page failed to convert.
-            const bool inputDuring = Application::GetLastInputInterval()
-                                     < sal_uInt64(std::max<sal_Int64>(filterMs, 0));
-            // The replay already stopped on input; stop before the remaining
-            // staging phases too instead of paying for objects nobody will use.
-            if (interruptible && (inputDuring || stagingInputPending()))
-            {
-                // A command replay chain survives the retry; a native fallback
-                // re-parses from the frozen source and is simply abandoned.
-                keepSession = result.success;
-                throw StagingInterrupted();
-            }
+            // The replay already stopped on invalidation; stop before the
+            // remaining staging phases too instead of paying for objects
+            // nobody will use. A command replay chain survives the retry; a
+            // native fallback re-parses from the frozen source.
+            checkCancelled();
+            pumpAndCheck();
         }
+        validateSession();
         auto& nativeDoc = *nativeShell->GetDoc();
         const auto count = nativeDoc.GetSdPageCount(PageKind::Standard);
         SAL_INFO("pdffast", "native-edit-import backend="
                                 << (result.success ? "session" : "native-fallback")
-                                << " pdf_page="
-                                << graphic.getPageNumber() << " resumed=" << resume
+                                << " pdf_page=" << graphic.getPageNumber() << " resumed=" << resume
                                 << " success=" << imported << " pages=" << count << " total_us="
                                 << std::chrono::duration_cast<std::chrono::microseconds>(
                                        Clock::now() - started)
@@ -937,24 +1085,18 @@ struct PdfFastDocument::Impl : public SfxListener
         // PDF styles have no external semantic identity. Materialize them using
         // Draw's own style-to-hard-attributes implementation before crossing
         // models; otherwise a same-name destination style can change rendering.
+        pumpAndCheck();
         const auto burnInStart = Clock::now();
         nativeDoc.BurnInStyleSheetAttributes();
-        if (interruptible && stagingInputPending())
-        {
-            keepSession = result.success; // the imported page survives the retry
-            throw StagingInterrupted(); // before cloning thousands of objects
-        }
+        pumpAndCheck();
         const auto burnInUs = micros(Clock::now() - burnInStart);
         const auto cloneStart = Clock::now();
+        validateSession();
         auto staged = nativeDoc.GetSdPage(0, PageKind::Standard)->CloneSdrPage(doc);
         const auto cloneUs = micros(Clock::now() - cloneStart);
         if (!staged.is())
             throw std::runtime_error("Cannot stage native PDF page objects");
-        if (interruptible && stagingInputPending())
-        {
-            keepSession = result.success;
-            throw StagingInterrupted();
-        }
+        pumpAndCheck();
         const auto flattenStart = Clock::now();
         // Never retain the temporary document through a master-page reference.
         if (staged->TRG_HasMasterPage())
@@ -1006,8 +1148,7 @@ struct PdfFastDocument::Impl : public SfxListener
         SAL_INFO("pdffast", "native-edit-staging pdf_page="
                                 << graphic.getPageNumber() << " burnin_us=" << burnInUs
                                 << " clone_us=" << cloneUs << " flatten_us=" << flattenUs
-                                << " layer_us=" << layerUs
-                                << " objects=" << staged->GetObjCount());
+                                << " layer_us=" << layerUs << " objects=" << staged->GetObjCount());
         return staged;
     }
 
@@ -1079,7 +1220,7 @@ struct PdfFastDocument::Impl : public SfxListener
             else
                 ++it;
         auto add = [&](const TileKey& key, bool speculative) {
-            if (!cache.contains(key) && queued.insert(key).second)
+            if (!cache.contains(key) && !tileBlocked(key, now) && queued.insert(key).second)
                 requests.push_back({ key.page, key, speculative });
         };
         for (const auto& entry : viewports)
@@ -1156,11 +1297,15 @@ struct PdfFastDocument::Impl : public SfxListener
                         }
         session->request(std::move(requests));
         if (!failed)
+        {
+            armTileRetry();
             wake();
+        }
     }
 
     DECL_LINK(Deliver, Timer*, void);
     DECL_LINK(ReadMetadata, Timer*, void);
+    DECL_LINK(TileRetry, Timer*, void);
 };
 
 IMPL_LINK_NOARG(PdfFastDocument::Impl, ReadMetadata, Timer*, void)
@@ -1175,8 +1320,8 @@ IMPL_LINK_NOARG(PdfFastDocument::Impl, ReadMetadata, Timer*, void)
         auto result = finishMetadataRead(entry);
         auto* page
             = entry && entry->original.is() ? entry->original->getSdrPageFromSdrObject() : nullptr;
-        if (page && page->GetUniqueID() == entry->pageId
-            && &page->getSdrModelFromSdrPage() == &doc && !entry->metadataReady)
+        if (page && page->GetUniqueID() == entry->pageId && &page->getSdrModelFromSdrPage() == &doc
+            && !entry->metadataReady)
         {
             if (result)
                 applyMetadata(*entry, *page, *result);
@@ -1242,6 +1387,7 @@ IMPL_LINK_NOARG(PdfFastDocument::Impl, Deliver, Timer*, void)
                                            != entry.second.visible.end();
                          });
                 cache.put(result->tile, std::move(bitmap), cost(result->tile), !visible);
+                noteTileSuccess(result->tile);
                 firstContent = true;
                 previewDelivered
                     |= std::any_of(viewports.begin(), viewports.end(), [&](const auto& entry) {
@@ -1249,9 +1395,12 @@ IMPL_LINK_NOARG(PdfFastDocument::Impl, Deliver, Timer*, void)
                        });
             }
             else
-                failed = true;
+                noteTileFailure(result->tile, u"Cannot allocate the page image"_ustr);
             SAL_INFO("pdffast", "native-ui-image page="
-                                    << result->page << " allocation_us="
+                                    << result->page << " kind="
+                                    << (pdffast::isFullPageTile(result->tile) ? "preview" : "tile")
+                                    << " width=" << result->pixels.width
+                                    << " height=" << result->pixels.height << " allocation_us="
                                     << std::chrono::duration_cast<std::chrono::microseconds>(
                                            allocatedAt - imageStart)
                                            .count()
@@ -1273,6 +1422,18 @@ IMPL_LINK_NOARG(PdfFastDocument::Impl, Deliver, Timer*, void)
         else if (result->kind == pdffast::Result::Kind::Error
                  || result->kind == pdffast::Result::Kind::Password)
         {
+            if (result->local)
+            {
+                // A single rejected/failed region must not permanently disable
+                // tiled rendering for the whole document. Keep the readable
+                // preview and retry this key later with bounded backoff.
+                if (result->tile.width > 0 && result->tile.height > 0)
+                    noteTileFailure(result->tile, result->message);
+                else
+                    SAL_WARN("pdffast", "PDF preview request failed page="
+                                            << result->page << " reason=" << result->message);
+                continue;
+            }
             failed = true;
             SAL_WARN("pdffast", "Native tiled preview unavailable: " << result->message);
             for (std::size_t i = 0; i < pages.size(); ++i)
@@ -1308,10 +1469,20 @@ IMPL_LINK_NOARG(PdfFastDocument::Impl, Deliver, Timer*, void)
         }
     if (resume || previewDelivered)
         schedule();
+    else
+        armTileRetry();
     if (editsPending || (!failed && (settling || !session->idle())))
         wake();
     else if (metadata && firstContent)
         metadataIdle.Start();
+}
+
+IMPL_LINK_NOARG(PdfFastDocument::Impl, TileRetry, Timer*, void)
+{
+    tileRetry.Stop();
+    if (failed)
+        return;
+    schedule();
 }
 
 PdfFastDocument::PdfFastDocument(SdDrawDocument& doc)
@@ -1568,12 +1739,20 @@ void PdfFastDocument::PrepareCurrentPage(SdrView& view)
     if (!pageView || pageView->GetPage()->IsMasterPage())
         return;
     // Synchronous barrier: a suspended incremental commit is finished here
-    // rather than raced by a second replay of the same page.
-    m_impl->finishCommitNow();
+    // rather than raced by a second replay of the same page. Staging still
+    // owns the page and its resources on this UI thread; refuse to re-enter it.
+    if (!m_impl->finishCommitNow())
+        return;
     m_impl->preparePage(*pageView->GetPage(), &view);
 }
 
 void PdfFastDocument::SetEditMode(bool enabled) { m_impl->setEditMode(enabled); }
+
+void PdfFastDocument::SetTestHook(TestHook hook, void* userData)
+{
+    m_impl->testHook = hook;
+    m_impl->testHookData = userData;
+}
 
 bool PdfFastDocument::IsEditMode() const { return m_impl->editMode; }
 
@@ -1597,38 +1776,128 @@ void PdfFastDocument::RequestCurrentPage(SdrView& view, const Link<bool, void>& 
         // Direct callers (including UNO/tests) use this method as the explicit
         // edit entry point. Page-change setup no longer calls it automatically.
         impl.setEditMode(true);
-    impl.intents.erase(&view);
     if (changed.IsSet())
         impl.gates[&view].changed = changed;
-    impl.setGate(view, EditState::Ready);
-    if (!impl.editMode)
-        return;
     const auto* pageView = view.GetSdrPageView();
-    if (!pageView || pageView->GetPage()->IsMasterPage()
-        || (impl.doc.GetDocSh() && impl.doc.GetDocSh()->IsReadOnly()))
+    const bool validPage = impl.editMode && pageView && !pageView->GetPage()->IsMasterPage()
+                           && !(impl.doc.GetDocSh() && impl.doc.GetDocSh()->IsReadOnly());
+    if (!validPage)
+    {
+        impl.intents.erase(&view);
+        // Only invalidate shared work when no other view still requests it.
+        if (impl.activeControl && !impl.hasIntentFor(impl.activeOriginal))
+            impl.invalidateActiveTask("target-invalid");
+        if (impl.running.is())
+        {
+            if (impl.runningPrefetch)
+            {
+                if (!impl.hasIntentFor(impl.running))
+                {
+                    if (auto* page = impl.running->getSdrPageFromSdrObject())
+                        impl.prefetchAttempted.erase(page->GetUniqueID());
+                    impl.invokeTestHook(PdfFastDocument::TestPhase::PrefetchCancelled);
+                    impl.importer->cancel();
+                }
+            }
+            else if (!impl.hasIntentFor(impl.running))
+                impl.importer->cancel();
+        }
+        impl.setGate(view, EditState::Ready);
+        impl.schedule();
+        impl.wake();
         return;
+    }
     const int index = (int(pageView->GetPage()->GetPageNum()) - 1) / 2;
     if (impl.previousEditPage >= 0 && index != impl.previousEditPage)
         impl.navigationDirection = index > impl.previousEditPage ? 1 : -1;
     impl.previousEditPage = index;
-    if (impl.runningPrefetch && impl.running.is()
-        && impl.running->getSdrPageFromSdrObject() != pageView->GetPage())
-    {
-        if (auto* page = impl.running->getSdrPageFromSdrObject())
-            impl.prefetchAttempted.erase(page->GetUniqueID());
-        impl.importer->cancel();
-    }
-    impl.wake();
     auto* entry = impl.findPage(*pageView->GetPage());
-    if (!entry || entry->prepared)
+    const rtl::Reference<SdrGrafObj> target
+        = entry && entry->original.is() ? entry->original : rtl::Reference<SdrGrafObj>();
+    if (!entry || entry->prepared || !target.is())
+    {
+        impl.intents.erase(&view);
+        if (impl.activeControl && !impl.hasIntentFor(impl.activeOriginal))
+            impl.invalidateActiveTask("target-prepared");
+        if (impl.running.is())
+        {
+            if (impl.runningPrefetch)
+            {
+                if (!impl.hasIntentFor(impl.running))
+                {
+                    if (auto* page = impl.running->getSdrPageFromSdrObject())
+                        impl.prefetchAttempted.erase(page->GetUniqueID());
+                    impl.invokeTestHook(PdfFastDocument::TestPhase::PrefetchCancelled);
+                    impl.importer->cancel();
+                }
+            }
+            else if (!impl.hasIntentFor(impl.running))
+                impl.importer->cancel();
+        }
+        impl.setGate(view, EditState::Ready);
+        impl.schedule();
+        impl.wake();
         return;
+    }
     entry->failed = false; // Revisiting the page is a retry.
-    // Navigation keeps the page in its read-only preview (Waiting, no wait
-    // cursor); an explicit edit action blocks it (Preparing). Both start
-    // conversion after the same short debounce, and the replay abandons
-    // itself as soon as input arrives, so browsing never waits for it.
-    impl.setGate(view, settle ? EditState::Waiting : EditState::Preparing);
-    impl.intents[&view] = { entry->original, Clock::now() + REQUEST_DEBOUNCE, settle };
+    const auto now = Clock::now();
+    auto old = impl.intents.find(&view);
+    const bool sameTarget = old != impl.intents.end() && old->second.original == target;
+    if (!sameTarget)
+    {
+        // A conversion request is shared by every view asking for the same
+        // original PDF page object. Reuse the peer's task generation instead
+        // of starting a competing task that would invalidate the first one.
+        sal_uInt64 generation = 0;
+        for (const auto& intent : impl.intents)
+            if (intent.first != &view && intent.second.original == target)
+            {
+                generation = intent.second.generation;
+                break;
+            }
+        if (!generation)
+            generation = ++impl.editGeneration;
+        impl.intents[&view] = { target, now + REQUEST_DEBOUNCE, settle, generation };
+        SAL_INFO("pdffast", "native-edit-request page="
+                                << ((pageView->GetPage()->GetPageNum() - 1) / 2) + 1
+                                << " pdf_page=" << target->GetGraphic().getPageNumber()
+                                << " navigation=" << settle << " generation=" << generation);
+    }
+    else
+    {
+        // Explicit edit upgrades a pending navigation request without
+        // restarting it; repeated requests keep the existing debounce/state.
+        if (!settle)
+            old->second.settle = false;
+    }
+    // A view switching away only invalidates a shared replay/transport when no
+    // remaining view intent still requests that page.
+    if (impl.activeControl && !impl.hasIntentFor(impl.activeOriginal))
+        impl.invalidateActiveTask("page-changed");
+    if (impl.running.is())
+    {
+        if (impl.runningPrefetch)
+        {
+            if (impl.running != target && !impl.hasIntentFor(impl.running))
+            {
+                if (auto* page = impl.running->getSdrPageFromSdrObject())
+                    impl.prefetchAttempted.erase(page->GetUniqueID());
+                impl.invokeTestHook(PdfFastDocument::TestPhase::PrefetchCancelled);
+                impl.importer->cancel();
+            }
+        }
+        else if (!impl.hasIntentFor(impl.running))
+            impl.importer->cancel();
+    }
+    EditState desired = settle ? EditState::Waiting : EditState::Preparing;
+    const auto gate = impl.gates.find(&view);
+    const EditState previous = gate != impl.gates.end() ? gate->second.state : EditState::Ready;
+    if (sameTarget && previous == EditState::Preparing && desired == EditState::Waiting)
+        desired = EditState::Preparing;
+    if (!sameTarget || previous != desired)
+        impl.setGate(view, desired);
+    else if (changed.IsSet())
+        impl.gates[&view].changed.Call(desired != EditState::Ready);
     // Remove stale high-resolution PDF work immediately. The conversion
     // helper and the native Draw renderer must not compete with old tiles.
     impl.schedule();
@@ -1660,13 +1929,23 @@ void PdfFastDocument::ForgetView(const SdrView& view)
         }
         else
             ++it;
+    // Closing one window must not cancel work another view still needs.
+    if (impl.activeControl && !impl.hasIntentFor(impl.activeOriginal))
+        impl.invalidateActiveTask("view-destroyed");
+    if (impl.running.is() && !impl.runningPrefetch && !impl.hasIntentFor(impl.running))
+        impl.importer->cancel();
     if (impl.gates.empty())
     {
         impl.prefetchedEdits.clear();
         impl.prefetchAttempted.clear();
-        impl.dropStagedResult();
-        impl.dropStaging();
-        if (impl.runningPrefetch)
+        if (impl.preparing || impl.advancingCommit)
+            impl.pendingInteractiveCleanup = true;
+        else
+        {
+            impl.dropStagedResult();
+            impl.dropStaging();
+        }
+        if (impl.running.is())
             impl.importer->cancel();
     }
     impl.schedule();
@@ -1681,53 +1960,58 @@ bool PdfFastDocument::Impl::processEdits()
     // outer frame has finished and rescheduled then.
     if (preparing || advancingCommit)
         return true;
+    arrangeInteractiveCleanup();
     // View destruction unregisters synchronously. Never retain page pointers in
     // jobs: the original object's current model membership is authoritative.
     for (auto it = intents.begin(); it != intents.end();)
     {
         const auto* current = it->first->GetSdrPageView();
         const auto* page = it->second.original->getSdrPageFromSdrObject();
-        if (!current || !page || current->GetPage() != page
-            || &page->getSdrModelFromSdrPage() != &doc
-            || (doc.GetDocSh() && doc.GetDocSh()->IsReadOnly()))
+        const bool valid = current && page && current->GetPage() == page
+                           && &page->getSdrModelFromSdrPage() == &doc
+                           && !(doc.GetDocSh() && doc.GetDocSh()->IsReadOnly());
+        if (!valid)
         {
+            const auto oldOriginal = it->second.original;
             setGate(*it->first, PdfFastDocument::EditState::Ready);
             it = intents.erase(it);
+            if (activeControl && activeOriginal == oldOriginal && !hasIntentFor(oldOriginal))
+                invalidateActiveTask("intent-invalid");
         }
         else
             ++it;
     }
     // A suspended incremental commit is advanced first; slices are bounded and
-    // pause whenever input arrives, so flips never wait for the whole replay.
+    // pump the event loop between them so scrolling/zooming stay responsive.
     if (commit)
     {
-        // A request for a different page wins over the partially inserted one,
-        // navigation included: the user is already looking elsewhere, so the
-        // remaining slices must not delay that page's conversion. Its
-        // placeholder is still complete, so dropping the staged objects keeps
-        // the page valid and editing responsive. No intent at all means the
-        // same: navigation to an already prepared page creates none, and the
-        // commit must not keep its view windows frozen while the user is
-        // already somewhere else.
+        // Requests for other pages wait for this valid commit instead of
+        // superseding it; otherwise two windows would cancel each other in a
+        // loop. Only a stale target/generation of this same page aborts it.
         const bool wanted = std::any_of(intents.begin(), intents.end(), [&](const auto& intent) {
-            return intent.second.original == commit->original;
+            return intent.second.original == commit->original
+                   && intent.second.generation == commit->generation;
         });
-        const bool superseded = std::any_of(intents.begin(), intents.end(), [&](const auto& intent) {
-            return intent.second.original != commit->original;
-        });
-        if (wanted && !superseded)
+        const bool anySameTarget
+            = std::any_of(intents.begin(), intents.end(), [&](const auto& intent) {
+                  return intent.second.original == commit->original;
+              });
+        if (wanted)
         {
             advanceCommit();
             return true;
         }
-        abortCommit(false, "superseded");
+        // The placeholder is still complete, so dropping the staged objects
+        // keeps the page valid and never exposes a half-converted page.
+        abortCommit(false, anySameTarget ? "superseded" : "target-gone");
     }
     for (auto it = prefetchedEdits.begin(); it != prefetchedEdits.end();)
     {
         auto* page = it->original->getSdrPageFromSdrObject();
-        const bool wanted = std::any_of(intents.begin(), intents.end(), [&](const auto& intent) {
-            return intent.second.original == it->original;
+        const auto intent = std::find_if(intents.begin(), intents.end(), [&](const auto& entry) {
+            return entry.second.original == it->original;
         });
+        const bool wanted = intent != intents.end();
         const auto link = it->original->GetGraphic().GetSharedGfxLink();
         if (!page || &page->getSdrModelFromSdrPage() != &doc || !editMode || !link
             || link->getDataContainer().getDataShared() != source
@@ -1736,37 +2020,50 @@ bool PdfFastDocument::Impl::processEdits()
             it = prefetchedEdits.erase(it);
             continue;
         }
-        if (wanted)
+        if (wanted && Clock::now() >= intent->second.due)
         {
-            if (inputQuiet(COMMIT_QUIET))
+            const sal_uInt64 generation = intent->second.generation;
+            auto cached = std::move(*it);
+            it = prefetchedEdits.erase(it);
+            SAL_INFO("pdffast", "native-edit-prefetch-hit page=" << cached.result.page
+                                                                 << " generation=" << generation);
+            // A speculative transport may still run for another page; cancel
+            // it only when no view still needs that page. A foreground task
+            // for another window must keep running instead of being killed
+            // just because this page commits from its prefetch cache.
+            if (running.is() && running != cached.original && runningPrefetch
+                && !hasIntentFor(running))
             {
-                auto cached = std::move(*it);
-                it = prefetchedEdits.erase(it);
-                SAL_INFO("pdffast", "native-edit-prefetch-hit page=" << cached.result.page);
-                // A speculative transport may still run for another page; it
-                // must not hold the helper while this page commits.
-                if (running.is() && running != cached.original)
-                    importer->cancel();
-                startCommit(cached.original, cached.result);
-                if (stagingInterrupted)
+                invokeTestHook(PdfFastDocument::TestPhase::PrefetchCancelled);
+                importer->cancel();
+            }
+            startCommit(cached.original, cached.result, generation);
+            if (stagingInterrupted)
+            {
+                if (!stagingCancelled)
                 {
-                    // Input abandoned the replay. The spool is detached, so no
-                    // lease is held; the intent replays it once input settles.
+                    // Retained detached spool; no lease is held.
                     dropStagedResult();
                     stagedResult = std::move(cached.result);
+                    stagedOriginal = cached.original;
+                    stagedGeneration = generation;
                     stagedLease = false;
                 }
-                schedule();
-                return true;
             }
+            schedule();
+            return true;
         }
         ++it;
     }
     if (running.is())
     {
-        const bool wanted = std::any_of(intents.begin(), intents.end(), [&](const auto& intent) {
-            return intent.second.original == running;
+        const auto intent = std::find_if(intents.begin(), intents.end(), [&](const auto& entry) {
+            if (entry.second.original != running)
+                return false;
+            return runningPrefetch || entry.second.generation == runningGeneration;
         });
+        const bool wanted = intent != intents.end();
+        const sal_uInt64 wantedGeneration = wanted ? intent->second.generation : 0;
         if (!wanted
             && (!runningPrefetch || !editMode || !intents.empty() || gates.empty()
                 || (doc.GetDocSh()
@@ -1774,18 +2071,19 @@ bool PdfFastDocument::Impl::processEdits()
             importer->cancel();
         if (!pendingEditResult)
             pendingEditResult = importer->takeResult();
-        if (pendingEditResult && wanted && pendingEditResult->success
-            && !inputQuiet(COMMIT_QUIET))
-            return true;
         if (pendingEditResult)
         {
-            auto result = std::move(pendingEditResult);
+            auto result = std::move(*pendingEditResult);
             pendingEditResult.reset();
             auto original = running;
+            const bool wasPrefetch = runningPrefetch;
+            const sal_uInt64 completedGeneration = runningGeneration;
             running.clear();
+            runningPrefetch = false;
+            runningGeneration = 0;
             // The helper lease is released when the result is consumed, except
-            // when input abandons the replay: then the spool is retained so
-            // the retry does not need another transport round trip.
+            // when the replay is cancelled at a staging phase and the spool is
+            // retained for the same valid target's retry.
             bool keepLease = false;
             comphelper::ScopeGuard release([&] {
                 if (!keepLease)
@@ -1793,49 +2091,62 @@ bool PdfFastDocument::Impl::processEdits()
             });
             auto* page = original->getSdrPageFromSdrObject();
             const auto link = original->GetGraphic().GetSharedGfxLink();
-            if (runningPrefetch && !wanted && editMode && intents.empty() && page
-                && &page->getSdrModelFromSdrPage() == &doc && result->success && result->storage)
+            if (wasPrefetch && !wanted && editMode && intents.empty() && page
+                && &page->getSdrModelFromSdrPage() == &doc && result.success && result.storage)
             {
                 if (prefetchedEdits.size() == 2)
                     prefetchedEdits.pop_front();
                 // Publishing the transport result must stay cheap. Replaying it
                 // into Draw objects happens only on the commit path.
-                SAL_INFO("pdffast", "native-edit-prefetch-ready page=" << result->page);
-                prefetchedEdits.push_back(PrefetchedEdit{ original, std::move(*result) });
+                SAL_INFO("pdffast", "native-edit-prefetch-ready page=" << result.page);
+                prefetchedEdits.push_back(PrefetchedEdit{ original, std::move(result) });
             }
-            runningPrefetch = false;
             if (wanted && page && &page->getSdrModelFromSdrPage() == &doc && link
-                && link->getDataContainer().getDataShared() == source && result->page == runningPage
-                && result->page == original->GetGraphic().getPageNumber())
+                && link->getDataContainer().getDataShared() == source && result.page == runningPage
+                && result.page == original->GetGraphic().getPageNumber())
             {
-                if (!result->success)
-                    SAL_WARN("pdffast", "Native page transport failed, using Draw fallback: "
-                                              << result->error);
-                // A navigation gate stays Waiting until startCommit promotes
-                // it: the wait cursor must track the actual UI-thread commit,
-                // not the background replay.
-                startCommit(original, *result);
+                if (!result.success)
+                    SAL_WARN("pdffast",
+                             "Native page transport failed, using Draw fallback: " << result.error);
+                startCommit(original, result, wantedGeneration);
                 if (stagingInterrupted)
                 {
-                    dropStagedResult();
-                    stagedResult = std::move(*result);
-                    stagedLease = true;
-                    keepLease = true;
+                    if (!stagingCancelled)
+                    {
+                        dropStagedResult();
+                        stagedResult = std::move(result);
+                        stagedOriginal = original;
+                        stagedGeneration = wantedGeneration;
+                        stagedLease = true;
+                        keepLease = true;
+                    }
                 }
                 original->ActionChanged();
                 schedule();
                 return true;
             }
-            // Complete/fail only this intent; edits made elsewhere while the
-            // worker ran keep their undo history and current modified state.
-            for (auto it = intents.begin(); it != intents.end();)
-                if (it->second.original == original)
-                {
-                    setGate(*it->first, PdfFastDocument::EditState::Failed);
-                    it = intents.erase(it);
-                }
-                else
-                    ++it;
+            // Complete/fail only the matching intent; edits made elsewhere
+            // while the worker ran keep their undo history and state. A stale
+            // result (older generation) must not fail a newer request.
+            if (!wasPrefetch)
+            {
+                for (auto it = intents.begin(); it != intents.end();)
+                    if (it->second.original == original
+                        && it->second.generation == completedGeneration)
+                    {
+                        const auto failedOriginal = it->second.original;
+                        SAL_WARN("pdffast", "native-edit-failed pdf_page="
+                                                << original->GetGraphic().getPageNumber()
+                                                << " reason=transport-result-invalid");
+                        setGate(*it->first, PdfFastDocument::EditState::Failed);
+                        it = intents.erase(it);
+                        if (activeControl && activeOriginal == failedOriginal
+                            && !hasIntentFor(failedOriginal))
+                            invalidateActiveTask("conversion-failed");
+                    }
+                    else
+                        ++it;
+            }
             // A failed conversion may continue displaying the read-only PDF;
             // rebuild demand after removing the edit intent.
             schedule();
@@ -1843,13 +2154,16 @@ bool PdfFastDocument::Impl::processEdits()
     }
     if (!running.is())
     {
-        // Drop a retained replay source that no pending intent targets any
-        // more, releasing its helper lease so a fresh transport can start.
-        if (stagedResult
-            && std::none_of(intents.begin(), intents.end(), [&](const auto& intent) {
-                   return intent.second.original->GetGraphic().getPageNumber()
-                          == stagedResult->page;
-               }))
+        // Drop a retained replay source that no matching pending intent
+        // targets anymore, releasing its helper lease so a fresh transport
+        // can start for the new target.
+        const bool retainedWanted
+            = stagedResult && stagedOriginal.is()
+              && std::any_of(intents.begin(), intents.end(), [&](const auto& entry) {
+                     return entry.second.original == stagedOriginal
+                            && entry.second.generation == stagedGeneration;
+                 });
+        if (stagedResult && !retainedWanted)
         {
             dropStagedResult();
             dropStaging();
@@ -1858,32 +2172,40 @@ bool PdfFastDocument::Impl::processEdits()
         {
             const auto original = entry.second.original;
             const int page = original->GetGraphic().getPageNumber();
-            if (stagedResult && stagedResult->page == page)
+            if (stagedResult && stagedOriginal == original
+                && stagedGeneration == entry.second.generation)
             {
                 // The helper already produced this page; replay the retained
                 // spool instead of asking for another transport round trip.
-                // Wait for quiet so the retry is not interrupted again at once.
-                if (inputQuiet(COMMIT_QUIET))
+                auto result = std::move(*stagedResult);
+                stagedResult.reset();
+                stagedOriginal.clear();
+                stagedGeneration = 0;
+                stagingInterrupted = false;
+                startCommit(original, result, entry.second.generation);
+                if (stagingInterrupted)
                 {
-                    auto result = std::move(*stagedResult);
-                    stagedResult.reset();
-                    stagingInterrupted = false;
-                    startCommit(original, result);
-                    if (stagingInterrupted)
+                    if (!stagingCancelled)
                     {
-                        // Keep the spool for the next attempt; a held lease
-                        // (stagedLease) stays held too.
+                        // Keep the spool for the same valid target's retry; a
+                        // held lease stays held too.
                         stagedResult = std::move(result);
+                        stagedOriginal = original;
+                        stagedGeneration = entry.second.generation;
                     }
                     else if (stagedLease)
                     {
                         stagedLease = false;
                         importer->release();
                     }
-                    schedule();
-                    return true;
                 }
-                continue;
+                else if (stagedLease)
+                {
+                    stagedLease = false;
+                    importer->release();
+                }
+                schedule();
+                return true;
             }
             if (Clock::now() >= entry.second.due
                 && std::none_of(prefetchedEdits.begin(), prefetchedEdits.end(),
@@ -1896,6 +2218,10 @@ bool PdfFastDocument::Impl::processEdits()
                     running = original;
                     runningPage = page;
                     runningPrefetch = false;
+                    runningGeneration = entry.second.generation;
+                    invokeTestHook(PdfFastDocument::TestPhase::TransportStarted);
+                    SAL_INFO("pdffast", "native-edit-request-start pdf_page="
+                                            << page << " generation=" << runningGeneration);
                 }
                 break;
             }
@@ -1954,10 +2280,9 @@ bool PdfFastDocument::Impl::prefetchEdits()
                            [&](const auto& cached) { return cached.original == original; }))
             continue;
         // The transport runs in another process and only fills helper spools,
-        // so it may start as soon as the input queue is empty. Its result is
-        // replayed on the UI thread only after the commit gate opens.
-        if (Application::AnyInput(VclInputFlags::MOUSE | VclInputFlags::KEYBOARD))
-            return true;
+        // so it may start independently of mouse/repaint traffic. Its result
+        // is replayed on the UI thread only after the commit gate opens and
+        // never triggers the foreground wait cursor.
         // One transport at a time. Foreground navigation cancels speculative
         // work; immutable results are bounded to two 32 MiB disk spools.
         if (importer->request(original->GetGraphic().getPageNumber(), true))
@@ -1966,6 +2291,8 @@ bool PdfFastDocument::Impl::prefetchEdits()
             running = original;
             runningPage = original->GetGraphic().getPageNumber();
             runningPrefetch = true;
+            runningGeneration = 0;
+            invokeTestHook(PdfFastDocument::TestPhase::TransportStarted);
             SAL_INFO("pdffast", "native-edit-prefetch-start page=" << runningPage);
         }
         return running.is();
@@ -1997,8 +2324,15 @@ IMPL_LINK_NOARG(PdfFastDocument::Impl, MetadataReady, void*, void)
 bool PdfFastDocument::PrepareForSave()
 {
     // An unfinished incremental commit must be part of the saved document;
-    // complete it before the full synchronous conversion below.
-    m_impl->finishCommitNow();
+    // complete it before the full synchronous conversion below. If staging is
+    // still running on this UI thread (a re-entrant save triggered by the
+    // replay's event pump), report failure instead of silently saving an
+    // incomplete/blank page; the caller can retry after conversion returns.
+    if (!m_impl->finishCommitNow())
+    {
+        SAL_INFO("pdffast", "native-edit-save-deferred reason=staging");
+        return false;
+    }
     comphelper::ScopeGuard refresh([&] {
         for (const auto& gate : m_impl->gates)
         {
@@ -2047,7 +2381,9 @@ const std::shared_ptr<const std::vector<sal_uInt8>>& PdfFastDocument::GetSourceD
 const SdrGrafObj* PdfFastDocument::GetUnchangedPageGraphic(const SdrPage& page,
                                                            const SdrPageView& view)
 {
-    // Export sees a complete page: finish a suspended commit first.
+    // Export sees a complete page: finish a suspended insertion commit first.
+    // During staging no live page object has been replaced yet, so the
+    // unchanged source placeholder below is already the complete page.
     m_impl->finishCommitNow();
     // Notes still need native Draw annotation output. Unchanged links are copied
     // once by the existing external-page writer; shape replay is suppressed.
@@ -2178,8 +2514,10 @@ PdfFastDocument::GetPagePreview(const SdrPage& page, const Size& size, Bitmap& b
     // Preserve aspect ratio and keep a single result below the worker's
     // bounded output budget, even for oversized preview requests.
     const double scale
-        = std::min(double(std::min<tools::Long>(size.Width(), 1024)) / page.GetSize().Width(),
-                   double(std::min<tools::Long>(size.Height(), 1024)) / page.GetSize().Height());
+        = std::min(double(std::min<tools::Long>(size.Width(), pdffast::MaxThumbnailDimension))
+                       / page.GetSize().Width(),
+                   double(std::min<tools::Long>(size.Height(), pdffast::MaxThumbnailDimension))
+                       / page.GetSize().Height());
     const int width = std::max(1, int(page.GetSize().Width() * scale));
     const int height = std::max(1, int(page.GetSize().Height() * scale));
     const auto preview = pdffast::pagePreview(entry->original->GetGraphic().getPageNumber(),
@@ -2207,8 +2545,8 @@ void PdfFastDocument::Impl::completeCommitViews(const rtl::Reference<SdrGrafObj>
     for (auto it = intents.begin(); it != intents.end();)
         if (it->second.original == original)
         {
-            setGate(*it->first, ready ? PdfFastDocument::EditState::Ready
-                                      : PdfFastDocument::EditState::Failed);
+            setGate(*it->first,
+                    ready ? PdfFastDocument::EditState::Ready : PdfFastDocument::EditState::Failed);
             it = intents.erase(it);
         }
         else
@@ -2220,15 +2558,17 @@ void PdfFastDocument::Impl::completeCommitViews(const rtl::Reference<SdrGrafObj>
         auto* pageView = view->GetSdrPageView();
         if (pageView && pageView->GetPage()->GetUniqueID() == pageId
             && gate.state != PdfFastDocument::EditState::Ready)
-            setGate(*view, ready ? PdfFastDocument::EditState::Ready
-                                 : PdfFastDocument::EditState::Failed);
+            setGate(*view,
+                    ready ? PdfFastDocument::EditState::Ready : PdfFastDocument::EditState::Failed);
     }
 }
 
 bool PdfFastDocument::Impl::startCommit(const rtl::Reference<SdrGrafObj>& original,
-                                        const pdffast::NativeImport::Result& result)
+                                        const pdffast::NativeImport::Result& result,
+                                        sal_uInt64 generation)
 {
     stagingInterrupted = false;
+    stagingCancelled = false;
     if (commit || !original.is())
         return false;
     auto* page = original->getSdrPageFromSdrObject();
@@ -2249,6 +2589,13 @@ bool PdfFastDocument::Impl::startCommit(const rtl::Reference<SdrGrafObj>& origin
         completeCommitViews(original, entry->pageId, false);
         return false;
     }
+    if (!taskWanted(original, entry->pageId, generation))
+    {
+        SAL_INFO("pdffast", "native-edit-cancel pdf_page="
+                                << original->GetGraphic().getPageNumber()
+                                << " reason=stale-before-staging generation=" << generation);
+        return false;
+    }
     const auto started = Clock::now();
     const auto metadataStart = Clock::now();
     const bool metadataOk = ensureMetadata(*page);
@@ -2261,11 +2608,21 @@ bool PdfFastDocument::Impl::startCommit(const rtl::Reference<SdrGrafObj>& origin
         completeCommitViews(original, entry->pageId, false);
         SAL_WARN("pdffast", "Native page conversion skipped, metadata failed: page="
                                 << original->GetGraphic().getPageNumber());
+        SAL_WARN("pdffast",
+                 "native-edit-failed pdf_page=" << original->GetGraphic().getPageNumber()
+                                                << " stage=metadata reason=metadata-failed");
+        return false;
+    }
+    if (!taskWanted(original, entry->pageId, generation))
+    {
+        SAL_INFO("pdffast", "native-edit-cancel pdf_page="
+                                << original->GetGraphic().getPageNumber()
+                                << " reason=stale-after-metadata generation=" << generation);
         return false;
     }
     // Staging (filter replay + clone) still runs in one UI-thread turn, but
-    // the replay checks for pending input and abandons itself within a few
-    // milliseconds; object insertion is sliced between event-loop turns.
+    // the replay pumps the event loop in slices and abandons only when the
+    // task token is invalidated; object insertion is sliced between turns.
     const bool wasPreparing = preparing;
     preparing = true;
     comphelper::ScopeGuard resetPreparing([&] { preparing = wasPreparing; });
@@ -2303,20 +2660,44 @@ bool PdfFastDocument::Impl::startCommit(const rtl::Reference<SdrGrafObj>& origin
     commit.emplace();
     commit->original = original;
     commit->pageId = entry->pageId;
+    commit->generation = generation;
     commit->entry = entry;
     commit->originalPosition = original->GetOrdNum();
     commit->metadataUs = metadataUs;
     commit->started = started;
+    commit->phase = Commit::Phase::Staging;
+    pdffast::EditTaskControl control;
+    activeControl = &control;
+    activeOriginal = original;
+    activeGeneration = generation;
+    activePageId = entry->pageId;
+    const auto clearActiveNow = [&] {
+        if (activeControl == &control)
+        {
+            activeControl = nullptr;
+            activeOriginal.clear();
+            activeGeneration = 0;
+            activePageId = 0;
+        }
+    };
+    comphelper::ScopeGuard clearActive([&] { clearActiveNow(); });
+    const auto ownsCommit = [&] {
+        return commit && commit->phase == Commit::Phase::Staging && commit->original == original
+               && commit->generation == generation;
+    };
     const auto stagingStart = Clock::now();
     bool staged = false;
+    std::vector<rtl::Reference<SdrObject>> stagedObjects;
     try
     {
-        commit->objects = stagePageObjects(original, result, true);
+        stagedObjects = stagePageObjects(original, result, true, &control);
         staged = true;
     }
     catch (const StagingInterrupted&)
     {
         stagingInterrupted = true;
+        stagingCancelled
+            = control.isCancelled() || !taskWanted(original, entry->pageId, generation);
     }
     catch (const css::uno::Exception& error)
     {
@@ -2325,27 +2706,48 @@ bool PdfFastDocument::Impl::startCommit(const rtl::Reference<SdrGrafObj>& origin
     catch (const std::exception& error)
     {
         SAL_WARN("pdffast", "Native page staging failed: " << error.what());
+        SAL_WARN("pdffast", "native-edit-failed pdf_page=" << original->GetGraphic().getPageNumber()
+                                                           << " stage=staging"
+                                                           << " reason=" << error.what());
     }
-    commit->stagingUs
+    const auto stagingUs
         = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - stagingStart)
               .count();
+    if (!ownsCommit())
+    {
+        // Defensive: never touch a commit created by another task. A valid
+        // staging frame owns this slot for its whole duration.
+        SAL_WARN("pdffast", "native-edit-staging-owner-lost pdf_page="
+                                << original->GetGraphic().getPageNumber());
+        return false;
+    }
     if (!staged)
     {
         commit.reset();
         if (stagingInterrupted)
         {
-            // User input arrived while the page was being replayed. Nothing is
-            // broken: stay in the read-only preview without a wait cursor and
-            // let the intent retry after the debounce. The transport result may
-            // have been retained, so the retry need not replan everything.
-            for (auto & [ view, intent ] : intents)
-                if (intent.original == original)
-                {
-                    intent.due = Clock::now() + REQUEST_DEBOUNCE;
-                    setGate(*view, PdfFastDocument::EditState::Waiting);
-                }
-            SAL_INFO("pdffast", "native-edit-interrupt pdf_page="
-                                    << original->GetGraphic().getPageNumber());
+            if (stagingCancelled)
+            {
+                // The target changed/was closed while the replay ran. Keep the
+                // old page's preview untouched; the new request proceeds on
+                // its own and old partial work is discarded.
+                dropStagedResult();
+                dropStaging();
+                SAL_INFO("pdffast", "native-edit-cancel pdf_page="
+                                        << original->GetGraphic().getPageNumber()
+                                        << " reason=target-invalidated generation=" << generation);
+            }
+            else
+            {
+                // A same-target pause keeps the existing gate state (including
+                // Preparing and its wait cursor) and retries after the debounce.
+                for (auto & [ view, intent ] : intents)
+                    if (intent.original == original && intent.generation == generation)
+                        intent.due = Clock::now() + REQUEST_DEBOUNCE;
+                SAL_INFO("pdffast",
+                         "native-edit-interrupt pdf_page=" << original->GetGraphic().getPageNumber()
+                                                           << " reason=paused");
+            }
             schedule();
             return false;
         }
@@ -2354,11 +2756,33 @@ bool PdfFastDocument::Impl::startCommit(const rtl::Reference<SdrGrafObj>& origin
         schedule();
         return false;
     }
+    // Revalidate every resource after the staging pumps before publishing the
+    // object vector to any synchronous barrier.
+    auto* currentPage = original->getSdrPageFromSdrObject();
+    if (control.isCancelled() || !taskWanted(original, entry->pageId, generation) || !currentPage
+        || currentPage->GetUniqueID() != entry->pageId
+        || &currentPage->getSdrModelFromSdrPage() != &doc || !dynamic_cast<SdPage*>(currentPage))
+    {
+        stagingInterrupted = true;
+        stagingCancelled = true;
+        commit.reset();
+        dropStagedResult();
+        dropStaging();
+        SAL_INFO("pdffast", "native-edit-cancel pdf_page="
+                                << original->GetGraphic().getPageNumber()
+                                << " reason=stale-after-staging generation=" << generation);
+        schedule();
+        return false;
+    }
+    commit->objects = std::move(stagedObjects);
+    commit->stagingUs = sal_uInt64(stagingUs);
+    commit->phase = Commit::Phase::ReadyToInsert;
+    clearActiveNow();
     // The staging page is gone once staging returns; rebind presentation
     // callbacks now instead of at the end, so no suspended slice ever holds a
     // dangling callback.
     const auto rebindStart = Clock::now();
-    if (auto* stagedTarget = dynamic_cast<SdPage*>(page))
+    if (auto* stagedTarget = dynamic_cast<SdPage*>(currentPage))
         for (const auto& object : commit->objects)
         {
             SdrObjListIter children(*object, SdrIterMode::DeepWithGroups);
@@ -2372,8 +2796,8 @@ bool PdfFastDocument::Impl::startCommit(const rtl::Reference<SdrGrafObj>& origin
     SAL_INFO("pdffast", "native-edit-rebind pdf_page="
                             << original->GetGraphic().getPageNumber()
                             << " objects=" << commit->objects.size() << " rebind_us="
-                            << std::chrono::duration_cast<std::chrono::microseconds>(
-                                   Clock::now() - rebindStart)
+                            << std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()
+                                                                                     - rebindStart)
                                    .count());
     // Promote a Waiting navigation gate only now: the wait cursor must track
     // the actual UI-thread commit, not the background replay.
@@ -2385,11 +2809,9 @@ bool PdfFastDocument::Impl::startCommit(const rtl::Reference<SdrGrafObj>& origin
             setGate(*view, PdfFastDocument::EditState::Preparing);
     }
     // Insertion happens below the opaque placeholder, so every slice repaint
-    // would recompose the same visible page. Keep the windows frozen for the
-    // whole insert and repaint once when the placeholder is replaced.
+    // would recompose the same visible page. Windows are frozen during each
+    // short chain and thawed when it yields to the event loop/repaint.
     freezeCommitPaint(*commit);
-    // The first slice runs now; input was quiet when the caller decided to
-    // commit, and later slices pause as soon as the user interacts again.
     advanceCommit();
     return true;
 }
@@ -2400,7 +2822,7 @@ void PdfFastDocument::Impl::freezeCommitPaint(Commit& current)
     // SdrPaintWindow for the main view. vcl::Window no longer derives from
     // OutputDevice, so map each registered output device back to its window
     // through GetOwnerWindow() and suspend painting on the window itself.
-    for (const auto& [device, view] : devices)
+    for (const auto & [ device, view ] : devices)
         if (auto* window = device->GetOwnerWindow())
             if (window->IsPaintEnabled())
             {
@@ -2422,8 +2844,7 @@ void PdfFastDocument::Impl::thawCommitPaint(Commit& current)
 bool PdfFastDocument::Impl::insertCommitSlice(Commit& current, bool unlimited)
 {
     auto* page = current.original.is() ? current.original->getSdrPageFromSdrObject() : nullptr;
-    if (!page || page->GetUniqueID() != current.pageId
-        || &page->getSdrModelFromSdrPage() != &doc)
+    if (!page || page->GetUniqueID() != current.pageId || &page->getSdrModelFromSdrPage() != &doc)
         return false;
     if (current.next >= current.objects.size())
         return true;
@@ -2437,10 +2858,9 @@ bool PdfFastDocument::Impl::insertCommitSlice(Commit& current, bool unlimited)
     comphelper::ScopeGuard restore([&] {
         const auto unlockStart = Clock::now();
         doc.setLock(wasLocked);
-        current.unlockUs
-            += sal_uInt64(std::chrono::duration_cast<std::chrono::microseconds>(
-                              Clock::now() - unlockStart)
-                              .count());
+        current.unlockUs += sal_uInt64(
+            std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - unlockStart)
+                .count());
         doc.EnableUndo(undo);
         doc.SetChanged(changed);
         if (auto* shell = doc.GetDocSh())
@@ -2486,8 +2906,7 @@ void PdfFastDocument::Impl::finalizeCommit()
         return;
     auto& current = *commit;
     auto* page = current.original.is() ? current.original->getSdrPageFromSdrObject() : nullptr;
-    if (!page || page->GetUniqueID() != current.pageId
-        || &page->getSdrModelFromSdrPage() != &doc)
+    if (!page || page->GetUniqueID() != current.pageId || &page->getSdrModelFromSdrPage() != &doc)
     {
         abortCommit(true, "page-gone");
         return;
@@ -2522,17 +2941,17 @@ void PdfFastDocument::Impl::finalizeCommit()
     const auto original = current.original;
     const auto pageId = current.pageId;
     const auto objectCount = page->GetObjCount();
-    SAL_INFO("pdffast",
-             "native-edit-prepare page="
-                 << page->GetPageNum() << " success=1 objects=" << objectCount
-                 << " metadata_us=" << current.metadataUs << " staging_us=" << current.stagingUs
-                 << " insert_us=" << current.insertUs << " unlock_us=" << current.unlockUs
-                 << " slices=" << current.slices << " max_slice_us=" << current.maxSliceUs
-                 << " remember_us=" << rememberUs
-                 << " total_us="
-                 << std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()
-                                                                          - current.started)
-                        .count());
+    SAL_INFO(
+        "pdffast",
+        "native-edit-prepare page="
+            << page->GetPageNum() << " success=1 objects=" << objectCount
+            << " metadata_us=" << current.metadataUs << " staging_us=" << current.stagingUs
+            << " insert_us=" << current.insertUs << " unlock_us=" << current.unlockUs
+            << " slices=" << current.slices << " max_slice_us=" << current.maxSliceUs
+            << " remember_us=" << rememberUs << " total_us="
+            << std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - current.started)
+                   .count());
+    current.phase = Commit::Phase::Completed;
     thawCommitPaint(current);
     commit.reset();
     completeCommitViews(original, pageId, true);
@@ -2543,11 +2962,15 @@ void PdfFastDocument::Impl::abortCommit(bool failure, const char* reason)
 {
     if (!commit)
         return;
+    // The outer staging frame still owns a Staging commit and its resources;
+    // cancellation is signaled through activeControl and handled on return.
+    if (commit->phase == Commit::Phase::Staging)
+        return;
     auto current = std::move(*commit);
     commit.reset();
     auto* page = current.original.is() ? current.original->getSdrPageFromSdrObject() : nullptr;
-    const bool valid = page && page->GetUniqueID() == current.pageId
-                       && &page->getSdrModelFromSdrPage() == &doc;
+    const bool valid
+        = page && page->GetUniqueID() == current.pageId && &page->getSdrModelFromSdrPage() == &doc;
     if (current.next)
     {
         // The placeholder was never removed: drop the partially inserted
@@ -2567,8 +2990,7 @@ void PdfFastDocument::Impl::abortCommit(bool failure, const char* reason)
         doc.EnableUndo(false);
         if (valid)
         {
-            for (auto object = current.objects.rbegin(); object != current.objects.rend();
-                 ++object)
+            for (auto object = current.objects.rbegin(); object != current.objects.rend(); ++object)
                 if ((*object)->getSdrPageFromSdrObject() == page)
                     page->NbcRemoveObject((*object)->GetOrdNum());
             page->GetViewContact().ActionChanged();
@@ -2586,35 +3008,45 @@ void PdfFastDocument::Impl::abortCommit(bool failure, const char* reason)
         current.entry->failed = true;
     thawCommitPaint(current);
     SAL_INFO("pdffast", "native-edit-abort pdf_page="
-                            << current.original->GetGraphic().getPageNumber()
-                            << " inserted=" << current.next << " failed=" << failure
-                            << " reason=" << reason);
+                            << current.original->GetGraphic().getPageNumber() << " inserted="
+                            << current.next << " failed=" << failure << " reason=" << reason);
     if (failure)
         completeCommitViews(current.original, current.pageId, false);
     schedule();
 }
 
-void PdfFastDocument::Impl::finishCommitNow()
+bool PdfFastDocument::Impl::finishCommitNow()
 {
     if (!commit)
-        return;
+        return true;
+    // An incomplete staging object vector is never a valid blank page. A
+    // re-entrant save/export/barrier must not consume it; its caller either
+    // fails explicitly or leaves the live placeholder untouched.
+    if (commit->phase == Commit::Phase::Staging)
+        return false;
+    commit->phase = Commit::Phase::Inserting;
     if (!insertCommitSlice(*commit, true))
     {
         abortCommit(true, "sync-insert-failed");
-        return;
+        return true;
     }
     finalizeCommit();
+    return true;
 }
 
 bool PdfFastDocument::Impl::advanceCommit()
 {
     if (!commit)
         return false;
+    if (commit->phase == Commit::Phase::Staging)
+        return false; // A staging object vector is never ready for insertion.
     if (advancingCommit)
         return true; // Nested delivery re-entered; the outer loop owns the commit.
     advancingCommit = true;
     comphelper::ScopeGuard resetAdvancing([&] { advancingCommit = false; });
+    commit->phase = Commit::Phase::Inserting;
     const auto chainedAt = Clock::now();
+    freezeCommitPaint(*commit);
     for (;;)
     {
         // A pumped event may have finished the commit through a barrier
@@ -2622,6 +3054,29 @@ bool PdfFastDocument::Impl::advanceCommit()
         if (!commit)
             return false;
         auto& current = *commit;
+        if (!editMode)
+        {
+            abortCommit(false, "edit-mode-off");
+            return false;
+        }
+        // Other valid page requests wait for this task to finish; only loss
+        // of this exact target/generation invalidates the commit.
+        bool wanted = false;
+        bool anySameTarget = false;
+        for (const auto & [ view, intent ] : intents)
+        {
+            if (intent.original == current.original)
+            {
+                anySameTarget = true;
+                if (intent.generation == current.generation)
+                    wanted = true;
+            }
+        }
+        if (!wanted)
+        {
+            abortCommit(false, anySameTarget ? "superseded" : "target-gone");
+            return false;
+        }
         auto* page = current.original.is() ? current.original->getSdrPageFromSdrObject() : nullptr;
         // The page may have been deleted by the slide sorter while the commit
         // was suspended between slices; never touch a stale page pointer.
@@ -2631,19 +3086,6 @@ bool PdfFastDocument::Impl::advanceCommit()
             abortCommit(true, "page-gone");
             return false;
         }
-        if (current.next < current.objects.size() && !inputQuiet(COMMIT_SLICE))
-        {
-            // Input has priority; the next poll tick resumes. Hand the view
-            // its paints back now: a frozen window would make scrolling or
-            // flipping look stuck for the rest of the commit.
-            thawCommitPaint(current);
-            return true;
-        }
-        // Input settled again: re-apply the freeze the pause lifted. Without
-        // this, one interaction early in the insert makes every remaining
-        // slice recompose the whole growing page (the multi-second commit
-        // wall). freezeCommitPaint is idempotent; frozen windows are skipped.
-        freezeCommitPaint(current);
         if (!insertCommitSlice(current, false))
         {
             abortCommit(true, "insert-failed");
@@ -2655,30 +3097,27 @@ bool PdfFastDocument::Impl::advanceCommit()
             return true;
         }
         if (Clock::now() - chainedAt >= COMMIT_CHAIN_BUDGET)
-            return true; // Let the next poll tick run the other delivery work.
-        // Pump the loop between slices like the replay emitter does: the Qt
-        // backend cannot peek at undelivered input, so only a dispatched
-        // event makes the flip/scroll visible. A pumped event may also finish
-        // or cancel the commit (save barrier, leaving the edit mode), so the
-        // owner is re-read before touching it again.
-        const sal_uInt64 before = Application::GetLastInputInterval();
-        Application::Reschedule(false);
-        if (!commit)
-            return false;
-        if (Application::GetLastInputInterval() < before)
         {
-            // Input was dispatched, so the iteration's quiet check would pause
-            // anyway; stop chaining now and hand the paints back. The next
-            // poll tick decides whether the commit is still wanted.
-            thawCommitPaint(*commit);
+            // Hand the windows their paints back while waiting for the next
+            // poll tick so scrolling/zooming can repaint; the next chain
+            // re-applies the freeze.
+            thawCommitPaint(current);
             return true;
         }
+        // Pump the loop between slices: a real page switch or edit-mode exit
+        // updates intents/editMode and is noticed at the top of the next
+        // iteration. Mouse/repaint traffic is dispatched normally and never
+        // cancels the conversion.
+        Application::Reschedule(false);
+        if (commit)
+            invokeTestHook(PdfFastDocument::TestPhase::Inserting);
     }
 }
 
-std::vector<rtl::Reference<SdrObject>> PdfFastDocument::Impl::stagePageObjects(
-    const rtl::Reference<SdrGrafObj>& original, const pdffast::NativeImport::Result& result,
-    bool interruptible)
+std::vector<rtl::Reference<SdrObject>>
+PdfFastDocument::Impl::stagePageObjects(const rtl::Reference<SdrGrafObj>& original,
+                                        const pdffast::NativeImport::Result& result,
+                                        bool interruptible, const pdffast::EditTaskControl* control)
 {
     const bool changed = doc.IsChanged();
     const bool modified = doc.GetDocSh() && doc.GetDocSh()->IsModified();
@@ -2690,7 +3129,7 @@ std::vector<rtl::Reference<SdrObject>> PdfFastDocument::Impl::stagePageObjects(
             shell->SetModified(modified);
     });
     doc.EnableUndo(false);
-    auto staged = importEditablePage(original, result, interruptible);
+    auto staged = importEditablePage(original, result, interruptible, control);
     if (!staged)
         throw std::runtime_error("Missing staged PDF page");
     const auto unlinkStart = Clock::now();
@@ -2701,8 +3140,8 @@ std::vector<rtl::Reference<SdrObject>> PdfFastDocument::Impl::stagePageObjects(
     SAL_INFO("pdffast", "native-edit-unlink pdf_page="
                             << original->GetGraphic().getPageNumber()
                             << " objects=" << objects.size() << " unlink_us="
-                            << std::chrono::duration_cast<std::chrono::microseconds>(
-                                   Clock::now() - unlinkStart)
+                            << std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()
+                                                                                     - unlinkStart)
                                    .count());
     return objects;
 }
@@ -2804,9 +3243,10 @@ bool PdfFastDocument::Impl::preparePage(SdrPage& target, SdrView* view,
         // Synchronous barrier (save/tests): keep the replay atomic here so a
         // stray mouse movement cannot abort a save or the public API.
         std::vector<rtl::Reference<SdrObject>> objects
-            = impl.stagePageObjects(it->original, *completed, false);
-        stagingUs = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - stagingStart)
-                        .count();
+            = impl.stagePageObjects(it->original, *completed, false, nullptr);
+        stagingUs
+            = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - stagingStart)
+                  .count();
         bool committed = false;
         comphelper::ScopeGuard rollback([&] {
             if (committed)
@@ -2848,9 +3288,9 @@ bool PdfFastDocument::Impl::preparePage(SdrPage& target, SdrView* view,
               - stagingUs;
         const auto rememberStart = Clock::now();
         impl.rememberContent(*it, *page);
-        rememberUs = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()
-                                                                          - rememberStart)
-                         .count();
+        rememberUs
+            = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - rememberStart)
+                  .count();
         // Page geometry, background and annotations already belong to the live
         // Draw document. Materialization replaces only the source graphic;
         // importing must preserve page-format changes and edits made elsewhere.
@@ -2868,9 +3308,9 @@ bool PdfFastDocument::Impl::preparePage(SdrPage& target, SdrView* view,
     SAL_INFO("pdffast",
              "native-edit-prepare page="
                  << page->GetPageNum() << " success=" << it->prepared
-                 << " objects=" << page->GetObjCount()
-                 << " metadata_us=" << metadataUs << " staging_us=" << stagingUs
-                 << " insert_us=" << insertUs << " remember_us=" << rememberUs << " total_us="
+                 << " objects=" << page->GetObjCount() << " metadata_us=" << metadataUs
+                 << " staging_us=" << stagingUs << " insert_us=" << insertUs
+                 << " remember_us=" << rememberUs << " total_us="
                  << std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started)
                         .count());
     return it->prepared;

@@ -303,4 +303,51 @@ CPPUNIT_TEST_FIXTURE(RenderTest, testNativeImportSessionAndSpoolOwnership)
     CPPUNIT_ASSERT(closing.request(0));
 }
 
+CPPUNIT_TEST_FIXTURE(RenderTest, testPreviewGeometryAndRecoverableTileError)
+{
+    auto engine = vcl::pdf::PDFiumLibrary::get();
+    if (!engine)
+        return;
+    SvFileStream stream(url(), StreamMode::READ);
+    BinaryDataContainer bytes(stream, stream.remainingSize());
+    pdffast::Session session(bytes);
+    wait(session, pdffast::Result::Kind::Opened);
+    // The A4 portrait preview dimensions exceed the ordinary 1024 tile edge
+    // and must still be accepted as a full-page preview.
+    const pdffast::TileKey preview{ 0, 768, 1086, 0, 0, 768, 1086 };
+    session.request({ { 0, preview } });
+    auto previewResult = wait(session, pdffast::Result::Kind::Tile);
+    CPPUNIT_ASSERT(previewResult.tile == preview);
+    CPPUNIT_ASSERT_EQUAL(768, previewResult.pixels.width);
+    CPPUNIT_ASSERT_EQUAL(1086, previewResult.pixels.height);
+
+    // An invalid ordinary tile must fail only that request, not kill the
+    // document worker or its ability to deliver subsequent previews/tiles.
+    const pdffast::TileKey invalid{ 0, 2000, 2000, 0, 0, 768, 1086 };
+    session.request({ { 0, invalid } });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    bool rejected = false;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (auto result = session.takeResult())
+        {
+            if (result->kind == pdffast::Result::Kind::Error && result->local && result->requested
+                && result->tile == invalid)
+            {
+                rejected = true;
+                break;
+            }
+            if (result->kind == pdffast::Result::Kind::Tile && result->tile == invalid)
+                CPPUNIT_FAIL("Invalid tile geometry was rendered");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CPPUNIT_ASSERT(rejected);
+    const pdffast::TileKey valid{ 0, 1024, 1448, 0, 0, 512, 512 };
+    session.request({ { 0, valid } });
+    auto validResult = wait(session, pdffast::Result::Kind::Tile);
+    CPPUNIT_ASSERT(validResult.tile == valid);
+    CPPUNIT_ASSERT_EQUAL(513, validResult.pixels.width);
+}
+
 CPPUNIT_PLUGIN_IMPLEMENT();

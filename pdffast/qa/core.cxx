@@ -9,10 +9,12 @@
 #include "demand.hxx"
 #include "transfer.hxx"
 #include "viewpolicy.hxx"
+#include "tilefailure.hxx"
 #include <cppunit/TestFixture.h>
 #include <cppunit/extensions/HelperMacros.h>
 #include <cppunit/plugin/TestPlugIn.h>
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <map>
 #include <vector>
@@ -31,6 +33,8 @@ class CoreTest final : public CppUnit::TestFixture
     CPPUNIT_TEST(testRegionBatchAndPreemption);
     CPPUNIT_TEST(testRegionBoundaries);
     CPPUNIT_TEST(testTileGutters);
+    CPPUNIT_TEST(testTileGeometryLimits);
+    CPPUNIT_TEST(testTileFailureRetention);
     CPPUNIT_TEST(testTransferBudget);
     CPPUNIT_TEST(testCacheSelectiveInvalidation);
     CPPUNIT_TEST(testVisibleCacheProtection);
@@ -54,6 +58,94 @@ public:
         const auto full = TileKey{ 0, 256, 362, 0, 0, 256, 362 };
         CPPUNIT_ASSERT(pdffast::tileWithGutter(full) == full);
     }
+    void testTileGeometryLimits()
+    {
+        const auto preview = pdffast::pagePreview(0, 21000, 29700);
+        CPPUNIT_ASSERT(!pdffast::tileGeometryError(preview));
+        CPPUNIT_ASSERT(pdffast::isFullPageTile(preview));
+        const pdffast::TileKey maxPreview{ 0, 768, 1536, 0, 0, 768, 1536 };
+        CPPUNIT_ASSERT(!pdffast::tileGeometryError(maxPreview));
+        const pdffast::TileKey thumb{ 0, 1024, 1024, 0, 0, 1024, 1024 };
+        CPPUNIT_ASSERT(!pdffast::tileGeometryError(thumb));
+        const pdffast::TileKey tile{ 0, 4096, 4096, 0, 0, 1024, 1024 };
+        CPPUNIT_ASSERT(!pdffast::tileGeometryError(tile));
+        // The same dimensions are rejected when they are an ordinary tile.
+        const pdffast::TileKey tallTile{ 0, 4096, 4096, 0, 0, 768, 1086 };
+        CPPUNIT_ASSERT(pdffast::tileGeometryError(tallTile) != nullptr);
+        const pdffast::TileKey tooWide{ 0, 4096, 4096, 0, 0, 1025, 512 };
+        CPPUNIT_ASSERT(pdffast::tileGeometryError(tooWide) != nullptr);
+        const pdffast::TileKey tooLargePreview{ 0, 1536, 1536, 0, 0, 1536, 1536 };
+        CPPUNIT_ASSERT(pdffast::tileGeometryError(tooLargePreview) != nullptr);
+        const pdffast::TileKey overflow{ 0, 4096, 4096, 4095, 0, 512, 512 };
+        CPPUNIT_ASSERT(pdffast::tileGeometryError(overflow) != nullptr);
+        const pdffast::TileKey negative{ 0, 4096, 4096, -1, 0, 512, 512 };
+        CPPUNIT_ASSERT(pdffast::tileGeometryError(negative) != nullptr);
+        CPPUNIT_ASSERT(!pdffast::regionGeometryError(pdffast::tileWithGutter(preview)));
+        const pdffast::TileKey hugeRegion{ 0, 4096, 4096, 0, 0, 4096, 4096 };
+        CPPUNIT_ASSERT(pdffast::regionGeometryError(hugeRegion) != nullptr);
+    }
+
+    void testTileFailureRetention()
+    {
+        using Tracker = pdffast::TileFailureTracker;
+        using Clock = Tracker::Clock;
+        const auto start = Clock::time_point(std::chrono::seconds(100));
+        const auto keyFor
+            = [](int page) { return pdffast::TileKey{ page, 1024, 1024, 0, 0, 512, 512 }; };
+        Tracker tracker;
+        for (int page = 1; page <= 512; ++page)
+            CPPUNIT_ASSERT_EQUAL(1u, tracker.noteFailure(keyFor(page), start));
+        CPPUNIT_ASSERT_EQUAL(Tracker::MaxEntries, tracker.size());
+        // The newly inserted key sorts first in the map; all older records are
+        // still unexpired. Eviction must keep the current key and its backoff.
+        const auto current = keyFor(0);
+        CPPUNIT_ASSERT_EQUAL(1u, tracker.noteFailure(current, start));
+        CPPUNIT_ASSERT_EQUAL(Tracker::MaxEntries, tracker.size());
+        CPPUNIT_ASSERT(tracker.blocked(current, start));
+        CPPUNIT_ASSERT(tracker.attempts(current) && *tracker.attempts(current) == 1u);
+        CPPUNIT_ASSERT(tracker.retryAfter(current) == start + std::chrono::milliseconds(500));
+        CPPUNIT_ASSERT(!tracker.attempts(keyFor(1)));
+        // Consecutive failures return the accumulated attempt count and back
+        // off exponentially; logging uses the returned value, not a map ref.
+        const auto second = start + std::chrono::milliseconds(600);
+        CPPUNIT_ASSERT_EQUAL(2u, tracker.noteFailure(current, second));
+        CPPUNIT_ASSERT(tracker.retryAfter(current) == second + std::chrono::milliseconds(1000));
+        CPPUNIT_ASSERT(tracker.blocked(current, second + std::chrono::milliseconds(999)));
+        CPPUNIT_ASSERT(!tracker.blocked(current, second + std::chrono::milliseconds(1000)));
+        CPPUNIT_ASSERT_EQUAL(3u, tracker.noteFailure(current, second));
+        CPPUNIT_ASSERT(tracker.retryAfter(current) == second + std::chrono::milliseconds(2000));
+        // A successful render clears the record; a later failure starts over.
+        tracker.noteSuccess(current);
+        CPPUNIT_ASSERT(!tracker.attempts(current));
+        CPPUNIT_ASSERT(!tracker.blocked(current, second));
+        CPPUNIT_ASSERT_EQUAL(1u, tracker.noteFailure(current, second));
+
+        // With expired records, pruning must drop those and still retain the
+        // current map-first key at the size limit.
+        Tracker expiring;
+        for (int page = 2; page <= 513; ++page)
+            expiring.noteFailure(keyFor(page), start);
+        CPPUNIT_ASSERT_EQUAL(Tracker::MaxEntries, expiring.size());
+        const auto expiredNow = start + std::chrono::seconds(30);
+        CPPUNIT_ASSERT_EQUAL(1u, expiring.noteFailure(keyFor(0), expiredNow));
+        CPPUNIT_ASSERT_EQUAL(std::size_t(1), expiring.size());
+        CPPUNIT_ASSERT(expiring.blocked(keyFor(0), expiredNow));
+        CPPUNIT_ASSERT(expiring.attempts(keyFor(0)) && *expiring.attempts(keyFor(0)) == 1u);
+        CPPUNIT_ASSERT(!expiring.attempts(keyFor(2)));
+
+        // Repeatedly inserting new keys never exceeds the bound and keeps each
+        // newly recorded key visible.
+        Tracker growing;
+        for (int n = 0; n < 600; ++n)
+        {
+            const auto key = keyFor(1000 - n);
+            CPPUNIT_ASSERT_EQUAL(1u, growing.noteFailure(key, start));
+            CPPUNIT_ASSERT(growing.size() <= Tracker::MaxEntries);
+            CPPUNIT_ASSERT(growing.attempts(key));
+        }
+        CPPUNIT_ASSERT_EQUAL(Tracker::MaxEntries, growing.size());
+    }
+
     void testSharedPagePreview()
     {
         const auto preview = pdffast::pagePreview(399, 21000, 29700);

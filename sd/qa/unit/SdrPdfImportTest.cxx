@@ -83,6 +83,134 @@ void dumpPdfBitmap(const OUString& name, const Bitmap& bitmap)
     }
 }
 
+// Deterministic checkpoints fired immediately after an event-loop pump inside
+// the UI-thread staging/insertion phases. Tests use them to reproduce
+// re-entrant save/export and page switches exactly while a page is incomplete.
+struct PdfTestHookState
+{
+    sd::PdfFastDocument* fast = nullptr;
+    SdPage* page = nullptr;
+    SdrPageView* pageView = nullptr;
+    SdrObject* original = nullptr;
+    SdrView* view = nullptr;
+    SdrView* joinView = nullptr;
+    SdPage* joinPage = nullptr;
+    SdrView* closeView = nullptr;
+    SdrView* switchView = nullptr;
+    SdPage* switchPage = nullptr;
+    SdPage* switchAgainPage = nullptr;
+    bool attemptSave = false;
+    bool attemptExport = false;
+    bool attemptPrepareCurrent = false;
+    bool attemptOdgSave = false;
+    bool attemptPdfExport = false;
+    uno::Reference<lang::XComponent> component;
+    OUString odgSaveUrl;
+    OUString exportUrl;
+    bool fired = false;
+    int stagingCalls = 0;
+    bool originalStillOnPage = false;
+    size_t objectCountDuringAttempt = 0;
+    bool prepareForSaveReturn = true;
+    bool exportSourcePresent = false;
+    bool prepareCurrentReturned = false;
+    bool joined = false;
+    sd::PdfFastDocument::EditState joinState = sd::PdfFastDocument::EditState::Ready;
+    bool closed = false;
+    bool switched = false;
+    bool switchedTwice = false;
+    bool odgSaveAttempted = false;
+    bool odgSaveSucceeded = false;
+    bool odgSaveThrew = false;
+    bool pdfExportAttempted = false;
+    bool pdfExportSucceeded = false;
+    bool pdfExportThrew = false;
+};
+
+void pdfTestStagingHook(void* userData, sd::PdfFastDocument::TestPhase phase)
+{
+    auto& state = *static_cast<PdfTestHookState*>(userData);
+    if (phase != sd::PdfFastDocument::TestPhase::Staging)
+        return;
+    ++state.stagingCalls;
+    if (state.fired)
+        return;
+    state.fired = true;
+    if (state.page && state.original)
+    {
+        state.originalStillOnPage = state.original->getSdrPageFromSdrObject() == state.page;
+        state.objectCountDuringAttempt = state.page->GetObjCount();
+    }
+    if (state.fast && state.page && state.pageView && state.attemptExport)
+        state.exportSourcePresent
+            = state.fast->GetUnchangedPageGraphic(*state.page, *state.pageView) != nullptr;
+    if (state.fast && state.attemptSave)
+        state.prepareForSaveReturn = state.fast->PrepareForSave();
+    if (state.fast && state.view && state.attemptPrepareCurrent)
+    {
+        state.fast->PrepareCurrentPage(*state.view);
+        state.prepareCurrentReturned = true;
+    }
+    if (state.fast && state.joinView && state.joinPage)
+    {
+        state.joinView->ShowSdrPage(state.joinPage);
+        state.fast->RequestCurrentPage(*state.joinView, {}, true);
+        state.joinState = state.fast->GetEditState(*state.joinView);
+        state.joined = true;
+    }
+    if (state.fast && state.closeView)
+    {
+        state.fast->ForgetView(*state.closeView);
+        state.closed = true;
+    }
+    if (state.fast && state.switchView && state.switchPage)
+    {
+        state.switchView->ShowSdrPage(state.switchPage);
+        state.fast->RequestCurrentPage(*state.switchView, {}, true);
+        state.switched = true;
+        if (state.switchAgainPage)
+        {
+            state.switchView->ShowSdrPage(state.switchAgainPage);
+            state.fast->RequestCurrentPage(*state.switchView, {}, true);
+            state.switchedTwice = true;
+        }
+    }
+    if (state.attemptOdgSave && state.component.is() && !state.odgSaveUrl.isEmpty())
+    {
+        state.odgSaveAttempted = true;
+        try
+        {
+            uno::Reference<frame::XStorable> xStorable(state.component, uno::UNO_QUERY_THROW);
+            xStorable->storeToURL(state.odgSaveUrl, { comphelper::makePropertyValue(
+                                                        u"FilterName"_ustr, u"draw8"_ustr) });
+            state.odgSaveSucceeded = true;
+        }
+        catch (...)
+        {
+            state.odgSaveThrew = true;
+        }
+    }
+    if (state.attemptPdfExport && state.component.is() && !state.exportUrl.isEmpty())
+    {
+        state.pdfExportAttempted = true;
+        try
+        {
+            uno::Reference<frame::XStorable> xStorable(state.component, uno::UNO_QUERY_THROW);
+            uno::Sequence<beans::PropertyValue> filterData{ comphelper::makePropertyValue(
+                u"ExportBookmarks"_ustr, false) };
+            xStorable->storeToURL(
+                state.exportUrl,
+                { comphelper::makePropertyValue(u"FilterName"_ustr, u"draw_pdf_Export"_ustr),
+                  comphelper::makePropertyValue(u"FilterData"_ustr, filterData) });
+            state.pdfExportSucceeded = true;
+        }
+        catch (...)
+        {
+            state.pdfExportThrew = true;
+        }
+    }
+}
+
 #endif
 
 class EnvVarGuard
@@ -1186,17 +1314,13 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testDeferredEditRequestTracksViewAndReadO
     // separate view on page 2, so cancel that independent request.
     controller->ForgetView(*shell->GetViewShell()->GetDrawView());
     controller->RequestCurrentPage(view);
-    for (int n = 0; n < 8; ++n)
-    {
-        controller->NoteScroll();
-        Application::Reschedule();
-        std::this_thread::sleep_for(std::chrono::milliseconds(60));
-        CPPUNIT_ASSERT(secondOriginal->getSdrPageFromSdrObject() == second);
-    }
+    // Same-page scrolling must not cancel or indefinitely pause the current
+    // conversion; keep scrolling while it runs to completion.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (secondOriginal->getSdrPageFromSdrObject() == second
            && std::chrono::steady_clock::now() < deadline)
     {
+        controller->NoteScroll();
         Application::Reschedule();
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
@@ -1301,7 +1425,247 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testAdjacentEditPrefetchDoesNotMaterializ
     CPPUNIT_ASSERT(lastOriginal->getSdrPageFromSdrObject() == last);
 }
 
-CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testSaveWhileScrollDefersEdit)
+struct PdfPrefetchHitHookState
+{
+    sd::PdfFastDocument* fast = nullptr;
+    SdrView* cachedView = nullptr;
+    SdPage* cachedPage = nullptr;
+    bool transportStarted = false;
+    bool prefetchCancelled = false;
+};
+
+void pdfPrefetchHitHook(void* userData, sd::PdfFastDocument::TestPhase phase)
+{
+    auto& state = *static_cast<PdfPrefetchHitHookState*>(userData);
+    if (phase == sd::PdfFastDocument::TestPhase::PrefetchCancelled)
+    {
+        state.prefetchCancelled = true;
+        return;
+    }
+    if (phase != sd::PdfFastDocument::TestPhase::TransportStarted || state.transportStarted)
+        return;
+    state.transportStarted = true;
+    // While one window's foreground transport is running, a second window
+    // requests a cached adjacent page. Hold the UI until the debounce expires
+    // so the next delivery hits the cache while the foreground task is still
+    // registered as running.
+    state.cachedView->ShowSdrPage(state.cachedPage);
+    state.fast->RequestCurrentPage(*state.cachedView);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+}
+
+CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testTwoViewPrefetchHitPreservesForegroundConversion)
+{
+    EnvVarGuard preview("LO_IMPORT_USE_PDFIUM", "1");
+    loadFromFile(u"pdf/multipage.pdf");
+    auto* model = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
+    CPPUNIT_ASSERT(model);
+    auto* shell = model->GetDocShell();
+    auto* doc = shell->GetDoc();
+    CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
+    auto* fast = doc->GetPdfFastDocument();
+    shell->SetReadOnlyUI(false);
+    fast->ForgetView(*shell->GetViewShell()->GetDrawView());
+    CPPUNIT_ASSERT(doc->GetSdPageCount(PageKind::Standard) >= 5);
+    auto* keeperPage = doc->GetSdPage(1, PageKind::Standard);
+    auto* cachedPage = doc->GetSdPage(0, PageKind::Standard);
+    auto* neighborPage = doc->GetSdPage(2, PageKind::Standard);
+    auto* foregroundPage = doc->GetSdPage(4, PageKind::Standard);
+    rtl::Reference<SdrObject> cachedOriginal = cachedPage->GetObj(0);
+    rtl::Reference<SdrObject> foregroundOriginal = foregroundPage->GetObj(0);
+    SdrView cachedView(*doc);
+    SdrView foregroundView(*doc);
+    comphelper::ScopeGuard forget([&] {
+        fast->ForgetView(cachedView);
+        fast->ForgetView(foregroundView);
+    });
+    auto pumpUntil = [&](auto condition) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (!condition() && std::chrono::steady_clock::now() < deadline)
+        {
+            Application::Reschedule();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CPPUNIT_ASSERT(condition());
+    };
+    cachedView.ShowSdrPage(keeperPage);
+    fast->PrepareCurrentPage(cachedView);
+    fast->RequestCurrentPage(cachedView);
+    pumpUntil([&] {
+        return fast->HasPrefetchedPage(*cachedPage) && fast->HasPrefetchedPage(*neighborPage);
+    });
+    PdfPrefetchHitHookState state;
+    state.fast = fast;
+    state.cachedView = &cachedView;
+    state.cachedPage = cachedPage;
+    fast->SetTestHook(&pdfPrefetchHitHook, &state);
+    comphelper::ScopeGuard clearHook([&] { fast->SetTestHook(nullptr, nullptr); });
+    foregroundView.ShowSdrPage(foregroundPage);
+    fast->RequestCurrentPage(foregroundView);
+    pumpUntil([&] {
+        return state.transportStarted && cachedOriginal->getSdrPageFromSdrObject() != cachedPage
+               && foregroundOriginal->getSdrPageFromSdrObject() != foregroundPage
+               && fast->GetEditState(cachedView) == sd::PdfFastDocument::EditState::Ready
+               && fast->GetEditState(foregroundView) == sd::PdfFastDocument::EditState::Ready;
+    });
+    CPPUNIT_ASSERT(state.transportStarted);
+    CPPUNIT_ASSERT(!state.prefetchCancelled);
+    CPPUNIT_ASSERT(cachedOriginal->getSdrPageFromSdrObject() != cachedPage);
+    CPPUNIT_ASSERT(foregroundOriginal->getSdrPageFromSdrObject() != foregroundPage);
+    CPPUNIT_ASSERT(fast->GetEditState(cachedView) == sd::PdfFastDocument::EditState::Ready);
+    CPPUNIT_ASSERT(fast->GetEditState(foregroundView) == sd::PdfFastDocument::EditState::Ready);
+    CPPUNIT_ASSERT(cachedPage->GetObjCount() > 0);
+    CPPUNIT_ASSERT(foregroundPage->GetObjCount() > 0);
+}
+
+struct PdfPrefetchCancelHookState
+{
+    sd::PdfFastDocument* fast = nullptr;
+    SdrView* requestingView = nullptr;
+    SdrView* otherView = nullptr;
+    SdPage* prefetchedPage = nullptr;
+    SdPage* otherPage = nullptr;
+    bool prefetchStarted = false;
+    bool prefetchCancelled = false;
+};
+
+void pdfPrefetchCancelHook(void* userData, sd::PdfFastDocument::TestPhase phase)
+{
+    auto& state = *static_cast<PdfPrefetchCancelHookState*>(userData);
+    if (phase == sd::PdfFastDocument::TestPhase::PrefetchCancelled)
+    {
+        state.prefetchCancelled = true;
+        return;
+    }
+    if (phase != sd::PdfFastDocument::TestPhase::TransportStarted || state.prefetchStarted)
+        return;
+    state.prefetchStarted = true;
+    // One window claims the page currently being prefetched. A second window
+    // then switches to another page; that must not cancel the first window's
+    // still-needed transport.
+    state.requestingView->ShowSdrPage(state.prefetchedPage);
+    state.fast->RequestCurrentPage(*state.requestingView);
+    state.otherView->ShowSdrPage(state.otherPage);
+    state.fast->RequestCurrentPage(*state.otherView);
+}
+
+CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testTwoViewSwitchKeepsNeededPrefetch)
+{
+    EnvVarGuard preview("LO_IMPORT_USE_PDFIUM", "1");
+    loadFromFile(u"pdf/pdffast-native-pages.pdf");
+    auto* model = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
+    CPPUNIT_ASSERT(model);
+    auto* shell = model->GetDocShell();
+    auto* doc = shell->GetDoc();
+    CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
+    auto* fast = doc->GetPdfFastDocument();
+    shell->SetReadOnlyUI(false);
+    fast->ForgetView(*shell->GetViewShell()->GetDrawView());
+    auto* first = doc->GetSdPage(0, PageKind::Standard);
+    auto* middle = doc->GetSdPage(1, PageKind::Standard);
+    auto* last = doc->GetSdPage(2, PageKind::Standard);
+    rtl::Reference<SdrObject> firstOriginal = first->GetObj(0);
+    rtl::Reference<SdrObject> lastOriginal = last->GetObj(0);
+    SdrView requestingView(*doc);
+    SdrView otherView(*doc);
+    comphelper::ScopeGuard forget([&] {
+        fast->ForgetView(requestingView);
+        fast->ForgetView(otherView);
+    });
+    auto pumpUntil = [&](auto condition) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (!condition() && std::chrono::steady_clock::now() < deadline)
+        {
+            Application::Reschedule();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CPPUNIT_ASSERT(condition());
+    };
+    requestingView.ShowSdrPage(middle);
+    fast->PrepareCurrentPage(requestingView);
+    PdfPrefetchCancelHookState state;
+    state.fast = fast;
+    state.requestingView = &requestingView;
+    state.otherView = &otherView;
+    state.prefetchedPage = last;
+    state.otherPage = first;
+    fast->SetTestHook(&pdfPrefetchCancelHook, &state);
+    comphelper::ScopeGuard clearHook([&] { fast->SetTestHook(nullptr, nullptr); });
+    fast->RequestCurrentPage(requestingView);
+    pumpUntil([&] {
+        return state.prefetchStarted && firstOriginal->getSdrPageFromSdrObject() != first
+               && lastOriginal->getSdrPageFromSdrObject() != last
+               && fast->GetEditState(requestingView) == sd::PdfFastDocument::EditState::Ready
+               && fast->GetEditState(otherView) == sd::PdfFastDocument::EditState::Ready;
+    });
+    CPPUNIT_ASSERT(state.prefetchStarted);
+    CPPUNIT_ASSERT(!state.prefetchCancelled);
+    CPPUNIT_ASSERT(firstOriginal->getSdrPageFromSdrObject() != first);
+    CPPUNIT_ASSERT(lastOriginal->getSdrPageFromSdrObject() != last);
+    CPPUNIT_ASSERT(fast->GetEditState(requestingView) == sd::PdfFastDocument::EditState::Ready);
+    CPPUNIT_ASSERT(fast->GetEditState(otherView) == sd::PdfFastDocument::EditState::Ready);
+}
+
+CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testRapidPageSwitchCompletesFinalPageAndRetriggersOldPage)
+{
+    EnvVarGuard preview("LO_IMPORT_USE_PDFIUM", "1");
+    loadFromFile(u"pdf/pdffast-native-pages.pdf");
+    auto* model = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
+    CPPUNIT_ASSERT(model);
+    auto* shell = model->GetDocShell();
+    auto* doc = shell->GetDoc();
+    CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
+    auto* fast = doc->GetPdfFastDocument();
+    shell->SetReadOnlyUI(false);
+    fast->ForgetView(*shell->GetViewShell()->GetDrawView());
+    SdrView view(*doc);
+    comphelper::ScopeGuard forget([&] { fast->ForgetView(view); });
+    auto* first = doc->GetSdPage(0, PageKind::Standard);
+    auto* second = doc->GetSdPage(1, PageKind::Standard);
+    auto* third = doc->GetSdPage(2, PageKind::Standard);
+    rtl::Reference<SdrObject> firstOriginal = first->GetObj(0);
+    rtl::Reference<SdrObject> secondOriginal = second->GetObj(0);
+    rtl::Reference<SdrObject> thirdOriginal = third->GetObj(0);
+    auto pumpUntil = [&](auto condition) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (!condition() && std::chrono::steady_clock::now() < deadline)
+        {
+            Application::Reschedule();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CPPUNIT_ASSERT(condition());
+    };
+    // Rapid 1 -> 2 -> 3 navigation before any debounce elapses: only the
+    // final page may commit; stale intents must not touch earlier pages.
+    view.ShowSdrPage(first);
+    fast->RequestCurrentPage(view, {}, true);
+    view.ShowSdrPage(second);
+    fast->RequestCurrentPage(view, {}, true);
+    view.ShowSdrPage(third);
+    fast->RequestCurrentPage(view, {}, true);
+    pumpUntil([&] {
+        return thirdOriginal->getSdrPageFromSdrObject() != third
+               && fast->GetEditState(view) == sd::PdfFastDocument::EditState::Ready;
+    });
+    CPPUNIT_ASSERT(firstOriginal->getSdrPageFromSdrObject() == first);
+    CPPUNIT_ASSERT(secondOriginal->getSdrPageFromSdrObject() == second);
+    // Returning to the skipped page reliably retriggers its conversion.
+    view.ShowSdrPage(first);
+    fast->RequestCurrentPage(view, {}, true);
+    pumpUntil([&] {
+        return firstOriginal->getSdrPageFromSdrObject() != first
+               && fast->GetEditState(view) == sd::PdfFastDocument::EditState::Ready;
+    });
+    CPPUNIT_ASSERT(secondOriginal->getSdrPageFromSdrObject() == second);
+    // Returning to a materialized page reuses objects without reconversion.
+    const auto thirdCount = third->GetObjCount();
+    view.ShowSdrPage(third);
+    fast->RequestCurrentPage(view, {}, true);
+    pumpUntil([&] { return fast->GetEditState(view) == sd::PdfFastDocument::EditState::Ready; });
+    CPPUNIT_ASSERT_EQUAL(thirdCount, third->GetObjCount());
+}
+
+CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testConversionCompletesWhileScrolling)
 {
     EnvVarGuard preview("LO_IMPORT_USE_PDFIUM", "1");
     loadFromFile(u"pdf/pdffast-native-pages.pdf");
@@ -1319,17 +1683,499 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testSaveWhileScrollDefersEdit)
     comphelper::ScopeGuard forget([&] { controller->ForgetView(view); });
     view.ShowSdrPage(page);
     controller->RequestCurrentPage(view);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (std::chrono::steady_clock::now() < deadline)
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (original->getSdrPageFromSdrObject() == page
+           && std::chrono::steady_clock::now() < deadline)
     {
         controller->NoteScroll();
         Application::Reschedule();
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    CPPUNIT_ASSERT(original->getSdrPageFromSdrObject() == page);
-    CPPUNIT_ASSERT(controller->PrepareForSave());
     CPPUNIT_ASSERT(original->getSdrPageFromSdrObject() != page);
     CPPUNIT_ASSERT(controller->GetEditState(view) == sd::PdfFastDocument::EditState::Ready);
+    CPPUNIT_ASSERT(controller->PrepareForSave());
+}
+
+CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testReentrantSaveExportDuringStaging)
+{
+    EnvVarGuard preview("LO_IMPORT_USE_PDFIUM", "1");
+    loadFromFile(u"pdf/pdffast-native-pages.pdf");
+    auto* model = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
+    CPPUNIT_ASSERT(model);
+    auto* shell = model->GetDocShell();
+    auto* doc = shell->GetDoc();
+    CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
+    auto* fast = doc->GetPdfFastDocument();
+    shell->SetReadOnlyUI(false);
+    fast->ForgetView(*shell->GetViewShell()->GetDrawView());
+    auto* page = doc->GetSdPage(0, PageKind::Standard);
+    const auto initialUndo = doc->GetSdrUndoManager()->GetUndoActionCount();
+    size_t convertedCount = 0;
+    {
+        rtl::Reference<SdrObject> original = page->GetObj(0);
+        SdrView view(*doc);
+        auto* pageView = view.ShowSdrPage(page);
+        PdfTestHookState state;
+        state.fast = fast;
+        state.page = page;
+        state.pageView = pageView;
+        state.original = original.get();
+        state.view = &view;
+        state.attemptSave = true;
+        state.attemptExport = true;
+        state.attemptPrepareCurrent = true;
+        fast->SetTestHook(&pdfTestStagingHook, &state);
+        comphelper::ScopeGuard clearHook([&] { fast->SetTestHook(nullptr, nullptr); });
+        comphelper::ScopeGuard forget([&] { fast->ForgetView(view); });
+        fast->RequestCurrentPage(view);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while ((original->getSdrPageFromSdrObject() == page
+                || fast->GetEditState(view) != sd::PdfFastDocument::EditState::Ready)
+               && std::chrono::steady_clock::now() < deadline)
+        {
+            Application::Reschedule();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CPPUNIT_ASSERT(original->getSdrPageFromSdrObject() != page);
+        CPPUNIT_ASSERT(fast->GetEditState(view) == sd::PdfFastDocument::EditState::Ready);
+        CPPUNIT_ASSERT(state.fired);
+        CPPUNIT_ASSERT(state.stagingCalls >= 1);
+        CPPUNIT_ASSERT(state.originalStillOnPage);
+        CPPUNIT_ASSERT_EQUAL(size_t(1), state.objectCountDuringAttempt);
+        // This callback ran inside the UI-thread staging phase, so save must
+        // fail explicitly instead of committing an empty object vector.
+        CPPUNIT_ASSERT(!state.prepareForSaveReturn);
+        CPPUNIT_ASSERT(state.exportSourcePresent);
+        CPPUNIT_ASSERT(state.prepareCurrentReturned);
+        CPPUNIT_ASSERT(page->GetObjCount() > 1);
+        CPPUNIT_ASSERT_EQUAL(initialUndo, doc->GetSdrUndoManager()->GetUndoActionCount());
+        CPPUNIT_ASSERT(fast->PrepareForSave());
+        convertedCount = page->GetObjCount();
+        view.HideSdrPage();
+        fast->SetTestHook(nullptr, nullptr);
+        fast->ForgetView(view);
+    }
+    // A real ODG save succeeds after staging completes and reopens complete.
+    saveAndReload(TestFilter::ODG);
+    model = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
+    CPPUNIT_ASSERT(model);
+    doc = model->GetDocShell()->GetDoc();
+    CPPUNIT_ASSERT(!doc->GetPdfFastDocument());
+    CPPUNIT_ASSERT_EQUAL(convertedCount, doc->GetSdPage(0, PageKind::Standard)->GetObjCount());
+    for (sal_uInt16 n = 0; n < doc->GetSdPageCount(PageKind::Standard); ++n)
+    {
+        auto* savedPage = doc->GetSdPage(n, PageKind::Standard);
+        if (n < 2)
+            CPPUNIT_ASSERT(savedPage->GetObjCount() > 1);
+        for (size_t object = 0; object < savedPage->GetObjCount(); ++object)
+        {
+            const auto* graphic = dynamic_cast<const SdrGrafObj*>(savedPage->GetObj(object));
+            const auto link = graphic ? graphic->GetGraphic().GetSharedGfxLink() : nullptr;
+            CPPUNIT_ASSERT(!link || link->GetType() != GfxLinkType::NativePdf);
+        }
+    }
+}
+
+CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testReentrantPdfExportDuringStagingIsComplete)
+{
+    if (!vcl::pdf::PDFiumLibrary::get())
+        return;
+    EnvVarGuard preview("LO_IMPORT_USE_PDFIUM", "1");
+    loadFromFile(u"pdf/pdffast-native-pages.pdf");
+    auto* model = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
+    CPPUNIT_ASSERT(model);
+    auto* shell = model->GetDocShell();
+    auto* doc = shell->GetDoc();
+    CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
+    auto* fast = doc->GetPdfFastDocument();
+    shell->SetReadOnlyUI(false);
+    fast->ForgetView(*shell->GetViewShell()->GetDrawView());
+    auto* page = doc->GetSdPage(0, PageKind::Standard);
+    rtl::Reference<SdrObject> original = page->GetObj(0);
+    SdrView view(*doc);
+    auto* pageView = view.ShowSdrPage(page);
+    PdfTestHookState state;
+    state.fast = fast;
+    state.page = page;
+    state.pageView = pageView;
+    state.original = original.get();
+    state.attemptExport = true;
+    state.attemptPdfExport = true;
+    state.component = mxComponent;
+    state.exportUrl = maTempFile.GetURL();
+    fast->SetTestHook(&pdfTestStagingHook, &state);
+    comphelper::ScopeGuard clearHook([&] { fast->SetTestHook(nullptr, nullptr); });
+    comphelper::ScopeGuard forget([&] { fast->ForgetView(view); });
+    fast->RequestCurrentPage(view);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while ((original->getSdrPageFromSdrObject() == page
+            || fast->GetEditState(view) != sd::PdfFastDocument::EditState::Ready)
+           && std::chrono::steady_clock::now() < deadline)
+    {
+        Application::Reschedule();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CPPUNIT_ASSERT(original->getSdrPageFromSdrObject() != page);
+    CPPUNIT_ASSERT(fast->GetEditState(view) == sd::PdfFastDocument::EditState::Ready);
+    CPPUNIT_ASSERT(state.fired);
+    CPPUNIT_ASSERT(state.originalStillOnPage);
+    CPPUNIT_ASSERT_EQUAL(size_t(1), state.objectCountDuringAttempt);
+    CPPUNIT_ASSERT(state.exportSourcePresent);
+    CPPUNIT_ASSERT(state.pdfExportAttempted);
+    CPPUNIT_ASSERT(state.pdfExportSucceeded);
+    CPPUNIT_ASSERT(!state.pdfExportThrew);
+    fast->SetTestHook(nullptr, nullptr);
+    fast->ForgetView(view);
+
+    // The PDF written while page 1 was still staging must contain complete
+    // source page content, not an empty converted page.
+    auto pdf = parsePDFExport();
+    CPPUNIT_ASSERT(pdf);
+    CPPUNIT_ASSERT_EQUAL(3, pdf->getPageCount());
+    auto first = pdf->openPage(0);
+    CPPUNIT_ASSERT(first);
+    auto library = vcl::pdf::PDFiumLibrary::get();
+    CPPUNIT_ASSERT(library);
+    int width = 400;
+    int height = 300;
+    auto blank = library->createBitmap(width, height, false);
+    CPPUNIT_ASSERT(blank);
+    blank->fillRect(0, 0, width, height, 0xffffffff);
+    const auto white = blank->createBitmapFromBuffer().GetChecksum();
+    auto rendered = library->createBitmap(width, height, false);
+    CPPUNIT_ASSERT(rendered);
+    rendered->fillRect(0, 0, width, height, 0xffffffff);
+    rendered->renderPageBitmap(pdf.get(), first.get(), 0, 0, width, height);
+    CPPUNIT_ASSERT(rendered->createBitmapFromBuffer().GetChecksum() != white);
+}
+
+CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testReentrantOdgSaveDuringStagingIsRejected)
+{
+    EnvVarGuard preview("LO_IMPORT_USE_PDFIUM", "1");
+    loadFromFile(u"pdf/pdffast-native-pages.pdf");
+    auto* model = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
+    CPPUNIT_ASSERT(model);
+    auto* shell = model->GetDocShell();
+    auto* doc = shell->GetDoc();
+    CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
+    auto* fast = doc->GetPdfFastDocument();
+    shell->SetReadOnlyUI(false);
+    fast->ForgetView(*shell->GetViewShell()->GetDrawView());
+    auto* page = doc->GetSdPage(0, PageKind::Standard);
+    rtl::Reference<SdrObject> original = page->GetObj(0);
+    utl::TempFileNamed rejectedTarget;
+    SdrView view(*doc);
+    auto* pageView = view.ShowSdrPage(page);
+    PdfTestHookState state;
+    state.fast = fast;
+    state.page = page;
+    state.pageView = pageView;
+    state.original = original.get();
+    state.attemptOdgSave = true;
+    state.component = mxComponent;
+    state.odgSaveUrl = rejectedTarget.GetURL();
+    fast->SetTestHook(&pdfTestStagingHook, &state);
+    comphelper::ScopeGuard clearHook([&] { fast->SetTestHook(nullptr, nullptr); });
+    comphelper::ScopeGuard forget([&] { fast->ForgetView(view); });
+    fast->RequestCurrentPage(view);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while ((original->getSdrPageFromSdrObject() == page
+            || fast->GetEditState(view) != sd::PdfFastDocument::EditState::Ready)
+           && std::chrono::steady_clock::now() < deadline)
+    {
+        Application::Reschedule();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CPPUNIT_ASSERT(original->getSdrPageFromSdrObject() != page);
+    CPPUNIT_ASSERT(fast->GetEditState(view) == sd::PdfFastDocument::EditState::Ready);
+    CPPUNIT_ASSERT(state.fired);
+    CPPUNIT_ASSERT(state.originalStillOnPage);
+    CPPUNIT_ASSERT(state.odgSaveAttempted);
+    CPPUNIT_ASSERT(!state.odgSaveSucceeded);
+    CPPUNIT_ASSERT(state.odgSaveThrew);
+    CPPUNIT_ASSERT(page->GetObjCount() > 1);
+    fast->SetTestHook(nullptr, nullptr);
+    fast->ForgetView(view);
+}
+
+CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testMultiViewSamePageSharesConversion)
+{
+    EnvVarGuard preview("LO_IMPORT_USE_PDFIUM", "1");
+    loadFromFile(u"pdf/pdffast-native-pages.pdf");
+    auto* model = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
+    CPPUNIT_ASSERT(model);
+    auto* shell = model->GetDocShell();
+    auto* doc = shell->GetDoc();
+    CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
+    auto* fast = doc->GetPdfFastDocument();
+    shell->SetReadOnlyUI(false);
+    fast->ForgetView(*shell->GetViewShell()->GetDrawView());
+    auto* first = doc->GetSdPage(0, PageKind::Standard);
+    rtl::Reference<SdrObject> firstOriginal = first->GetObj(0);
+    SdrView viewA(*doc);
+    SdrView viewB(*doc);
+    comphelper::ScopeGuard forget([&] {
+        fast->ForgetView(viewA);
+        fast->ForgetView(viewB);
+    });
+    viewA.ShowSdrPage(first);
+    viewB.ShowSdrPage(first);
+    PdfTestHookState state;
+    state.fast = fast;
+    state.joinView = &viewB;
+    state.joinPage = first;
+    fast->SetTestHook(&pdfTestStagingHook, &state);
+    comphelper::ScopeGuard clearHook([&] { fast->SetTestHook(nullptr, nullptr); });
+    fast->RequestCurrentPage(viewA);
+    CPPUNIT_ASSERT(fast->GetEditState(viewA) == sd::PdfFastDocument::EditState::Preparing);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while ((firstOriginal->getSdrPageFromSdrObject() == first
+            || fast->GetEditState(viewA) != sd::PdfFastDocument::EditState::Ready
+            || fast->GetEditState(viewB) != sd::PdfFastDocument::EditState::Ready)
+           && std::chrono::steady_clock::now() < deadline)
+    {
+        Application::Reschedule();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CPPUNIT_ASSERT(firstOriginal->getSdrPageFromSdrObject() != first);
+    CPPUNIT_ASSERT(state.fired);
+    CPPUNIT_ASSERT(state.joined);
+    CPPUNIT_ASSERT(state.joinState == sd::PdfFastDocument::EditState::Waiting);
+    CPPUNIT_ASSERT(fast->GetEditState(viewA) == sd::PdfFastDocument::EditState::Ready);
+    CPPUNIT_ASSERT(fast->GetEditState(viewB) == sd::PdfFastDocument::EditState::Ready);
+    const auto count = first->GetObjCount();
+    CPPUNIT_ASSERT(count > 1);
+    // No duplicate conversion/insertion after both views observe Ready.
+    const auto settleUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    while (std::chrono::steady_clock::now() < settleUntil)
+    {
+        Application::Reschedule();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CPPUNIT_ASSERT_EQUAL(count, first->GetObjCount());
+    CPPUNIT_ASSERT(firstOriginal->getSdrPageFromSdrObject() != first);
+    fast->SetTestHook(nullptr, nullptr);
+}
+
+CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testMultiViewSamePageSurvivesOneViewClosing)
+{
+    EnvVarGuard preview("LO_IMPORT_USE_PDFIUM", "1");
+    loadFromFile(u"pdf/pdffast-native-pages.pdf");
+    auto* model = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
+    CPPUNIT_ASSERT(model);
+    auto* shell = model->GetDocShell();
+    auto* doc = shell->GetDoc();
+    CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
+    auto* fast = doc->GetPdfFastDocument();
+    shell->SetReadOnlyUI(false);
+    fast->ForgetView(*shell->GetViewShell()->GetDrawView());
+    auto* first = doc->GetSdPage(0, PageKind::Standard);
+    rtl::Reference<SdrObject> firstOriginal = first->GetObj(0);
+    SdrView viewA(*doc);
+    SdrView viewB(*doc);
+    comphelper::ScopeGuard forget([&] { fast->ForgetView(viewA); });
+    viewA.ShowSdrPage(first);
+    viewB.ShowSdrPage(first);
+    fast->RequestCurrentPage(viewA);
+    fast->RequestCurrentPage(viewB, {}, true);
+    PdfTestHookState state;
+    state.fast = fast;
+    state.closeView = &viewB;
+    fast->SetTestHook(&pdfTestStagingHook, &state);
+    comphelper::ScopeGuard clearHook([&] { fast->SetTestHook(nullptr, nullptr); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while ((firstOriginal->getSdrPageFromSdrObject() == first
+            || fast->GetEditState(viewA) != sd::PdfFastDocument::EditState::Ready)
+           && std::chrono::steady_clock::now() < deadline)
+    {
+        Application::Reschedule();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CPPUNIT_ASSERT(firstOriginal->getSdrPageFromSdrObject() != first);
+    CPPUNIT_ASSERT(state.fired);
+    CPPUNIT_ASSERT(state.closed);
+    CPPUNIT_ASSERT(fast->GetEditState(viewA) == sd::PdfFastDocument::EditState::Ready);
+    CPPUNIT_ASSERT(fast->GetEditState(viewB) == sd::PdfFastDocument::EditState::Ready);
+    const auto count = first->GetObjCount();
+    CPPUNIT_ASSERT(count > 1);
+    viewB.HideSdrPage();
+    fast->SetTestHook(nullptr, nullptr);
+}
+
+CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testMultiViewSamePageSurvivesOneViewSwitching)
+{
+    EnvVarGuard preview("LO_IMPORT_USE_PDFIUM", "1");
+    loadFromFile(u"pdf/pdffast-native-pages.pdf");
+    auto* model = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
+    CPPUNIT_ASSERT(model);
+    auto* shell = model->GetDocShell();
+    auto* doc = shell->GetDoc();
+    CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
+    auto* fast = doc->GetPdfFastDocument();
+    shell->SetReadOnlyUI(false);
+    fast->ForgetView(*shell->GetViewShell()->GetDrawView());
+    auto* first = doc->GetSdPage(0, PageKind::Standard);
+    auto* second = doc->GetSdPage(1, PageKind::Standard);
+    rtl::Reference<SdrObject> firstOriginal = first->GetObj(0);
+    rtl::Reference<SdrObject> secondOriginal = second->GetObj(0);
+    SdrView viewA(*doc);
+    SdrView viewB(*doc);
+    comphelper::ScopeGuard forget([&] {
+        fast->ForgetView(viewA);
+        fast->ForgetView(viewB);
+    });
+    viewA.ShowSdrPage(first);
+    viewB.ShowSdrPage(first);
+    fast->RequestCurrentPage(viewA);
+    fast->RequestCurrentPage(viewB, {}, true);
+    PdfTestHookState state;
+    state.fast = fast;
+    state.switchView = &viewB;
+    state.switchPage = second;
+    fast->SetTestHook(&pdfTestStagingHook, &state);
+    comphelper::ScopeGuard clearHook([&] { fast->SetTestHook(nullptr, nullptr); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while ((firstOriginal->getSdrPageFromSdrObject() == first
+            || secondOriginal->getSdrPageFromSdrObject() == second
+            || fast->GetEditState(viewA) != sd::PdfFastDocument::EditState::Ready
+            || fast->GetEditState(viewB) != sd::PdfFastDocument::EditState::Ready)
+           && std::chrono::steady_clock::now() < deadline)
+    {
+        Application::Reschedule();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CPPUNIT_ASSERT(firstOriginal->getSdrPageFromSdrObject() != first);
+    CPPUNIT_ASSERT(secondOriginal->getSdrPageFromSdrObject() != second);
+    CPPUNIT_ASSERT(state.fired);
+    CPPUNIT_ASSERT(state.switched);
+    CPPUNIT_ASSERT(fast->GetEditState(viewA) == sd::PdfFastDocument::EditState::Ready);
+    CPPUNIT_ASSERT(fast->GetEditState(viewB) == sd::PdfFastDocument::EditState::Ready);
+    CPPUNIT_ASSERT(first->GetObjCount() > 1);
+    CPPUNIT_ASSERT(second->GetObjCount() > 1);
+    fast->SetTestHook(nullptr, nullptr);
+}
+
+CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testTwoViewsDifferentPagesBothComplete)
+{
+    EnvVarGuard preview("LO_IMPORT_USE_PDFIUM", "1");
+    loadFromFile(u"pdf/pdffast-native-pages.pdf");
+    auto* model = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
+    CPPUNIT_ASSERT(model);
+    auto* shell = model->GetDocShell();
+    auto* doc = shell->GetDoc();
+    CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
+    auto* fast = doc->GetPdfFastDocument();
+    shell->SetReadOnlyUI(false);
+    fast->ForgetView(*shell->GetViewShell()->GetDrawView());
+    auto* first = doc->GetSdPage(0, PageKind::Standard);
+    auto* second = doc->GetSdPage(1, PageKind::Standard);
+    auto* third = doc->GetSdPage(2, PageKind::Standard);
+    rtl::Reference<SdrObject> firstOriginal = first->GetObj(0);
+    rtl::Reference<SdrObject> secondOriginal = second->GetObj(0);
+    rtl::Reference<SdrObject> thirdOriginal = third->GetObj(0);
+    SdrView viewA(*doc);
+    SdrView viewB(*doc);
+    comphelper::ScopeGuard forget([&] {
+        fast->ForgetView(viewA);
+        fast->ForgetView(viewB);
+    });
+    viewA.ShowSdrPage(first);
+    viewB.ShowSdrPage(second);
+    fast->RequestCurrentPage(viewA);
+    fast->RequestCurrentPage(viewB);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while ((firstOriginal->getSdrPageFromSdrObject() == first
+            || secondOriginal->getSdrPageFromSdrObject() == second
+            || fast->GetEditState(viewA) != sd::PdfFastDocument::EditState::Ready
+            || fast->GetEditState(viewB) != sd::PdfFastDocument::EditState::Ready)
+           && std::chrono::steady_clock::now() < deadline)
+    {
+        Application::Reschedule();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CPPUNIT_ASSERT(firstOriginal->getSdrPageFromSdrObject() != first);
+    CPPUNIT_ASSERT(secondOriginal->getSdrPageFromSdrObject() != second);
+    CPPUNIT_ASSERT(fast->GetEditState(viewA) == sd::PdfFastDocument::EditState::Ready);
+    CPPUNIT_ASSERT(fast->GetEditState(viewB) == sd::PdfFastDocument::EditState::Ready);
+    CPPUNIT_ASSERT(thirdOriginal->getSdrPageFromSdrObject() == third);
+    const auto firstCount = first->GetObjCount();
+    const auto secondCount = second->GetObjCount();
+    CPPUNIT_ASSERT(firstCount > 1);
+    CPPUNIT_ASSERT(secondCount > 1);
+    const auto settleUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    while (std::chrono::steady_clock::now() < settleUntil)
+    {
+        Application::Reschedule();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CPPUNIT_ASSERT_EQUAL(firstCount, first->GetObjCount());
+    CPPUNIT_ASSERT_EQUAL(secondCount, second->GetObjCount());
+}
+
+CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testRapidSwitchDuringStagingAbortsStaleAndRetriggers)
+{
+    EnvVarGuard preview("LO_IMPORT_USE_PDFIUM", "1");
+    loadFromFile(u"pdf/pdffast-native-pages.pdf");
+    auto* model = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
+    CPPUNIT_ASSERT(model);
+    auto* shell = model->GetDocShell();
+    auto* doc = shell->GetDoc();
+    CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
+    auto* fast = doc->GetPdfFastDocument();
+    shell->SetReadOnlyUI(false);
+    fast->ForgetView(*shell->GetViewShell()->GetDrawView());
+    auto* first = doc->GetSdPage(0, PageKind::Standard);
+    auto* second = doc->GetSdPage(1, PageKind::Standard);
+    auto* third = doc->GetSdPage(2, PageKind::Standard);
+    rtl::Reference<SdrObject> firstOriginal = first->GetObj(0);
+    rtl::Reference<SdrObject> secondOriginal = second->GetObj(0);
+    rtl::Reference<SdrObject> thirdOriginal = third->GetObj(0);
+    SdrView view(*doc);
+    comphelper::ScopeGuard forget([&] { fast->ForgetView(view); });
+    view.ShowSdrPage(first);
+    PdfTestHookState state;
+    state.fast = fast;
+    state.switchView = &view;
+    state.switchPage = second;
+    state.switchAgainPage = third;
+    fast->SetTestHook(&pdfTestStagingHook, &state);
+    comphelper::ScopeGuard clearHook([&] { fast->SetTestHook(nullptr, nullptr); });
+    fast->RequestCurrentPage(view, {}, true);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while ((thirdOriginal->getSdrPageFromSdrObject() == third
+            || fast->GetEditState(view) != sd::PdfFastDocument::EditState::Ready)
+           && std::chrono::steady_clock::now() < deadline)
+    {
+        Application::Reschedule();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CPPUNIT_ASSERT(thirdOriginal->getSdrPageFromSdrObject() != third);
+    CPPUNIT_ASSERT(state.fired);
+    CPPUNIT_ASSERT(state.switched);
+    CPPUNIT_ASSERT(state.switchedTwice);
+    // The stale page 1 staging must not touch either skipped page.
+    CPPUNIT_ASSERT(firstOriginal->getSdrPageFromSdrObject() == first);
+    CPPUNIT_ASSERT(secondOriginal->getSdrPageFromSdrObject() == second);
+    CPPUNIT_ASSERT(fast->GetEditState(view) == sd::PdfFastDocument::EditState::Ready);
+    const auto thirdCount = third->GetObjCount();
+    CPPUNIT_ASSERT_EQUAL(size_t(0), thirdCount); // The valid blank page stays empty.
+    // Returning to page 1 retriggers a clean conversion.
+    view.ShowSdrPage(first);
+    fast->RequestCurrentPage(view, {}, true);
+    const auto returnDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while ((firstOriginal->getSdrPageFromSdrObject() == first
+            || fast->GetEditState(view) != sd::PdfFastDocument::EditState::Ready)
+           && std::chrono::steady_clock::now() < returnDeadline)
+    {
+        Application::Reschedule();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CPPUNIT_ASSERT(firstOriginal->getSdrPageFromSdrObject() != first);
+    CPPUNIT_ASSERT(secondOriginal->getSdrPageFromSdrObject() == second);
+    CPPUNIT_ASSERT_EQUAL(thirdCount, third->GetObjCount());
+    CPPUNIT_ASSERT(first->GetObjCount() > 1);
+    CPPUNIT_ASSERT(fast->GetEditState(view) == sd::PdfFastDocument::EditState::Ready);
+    fast->SetTestHook(nullptr, nullptr);
 }
 
 CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testNativeDeferredPageEditing)

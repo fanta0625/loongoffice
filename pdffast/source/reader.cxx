@@ -403,12 +403,9 @@ tools::Rectangle ReaderWindow::pageRect(int page) const
 TileKey ReaderWindow::preview(int page) const
 {
     const auto size = m_layout.size(page);
-    // Match the shared PDF preview policy. This image is only a transient
-    // fallback, so it should be large enough for a full-page 1080p view.
-    const double scale = std::min(768.0 / size.width, 1536.0 / size.height);
-    const int width = std::max(1, int(std::ceil(size.width * scale)));
-    const int height = std::max(1, int(std::ceil(size.height * scale)));
-    return { page, width, height, 0, 0, width, height };
+    // Use the shared preview policy so the standalone reader and Draw can
+    // never drift from the worker's geometry validation again.
+    return pagePreview(page, size.width, size.height);
 }
 
 void ReaderWindow::scrollbars()

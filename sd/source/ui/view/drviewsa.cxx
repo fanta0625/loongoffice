@@ -165,11 +165,10 @@ DrawViewShell::~DrawViewShell()
 void DrawViewShell::ImplDestroy()
 {
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
-    if (mbPdfFastWaiting && mpContentWindow)
-    {
+    if (mbPdfFastWaitShown && mpContentWindow)
         mpContentWindow->LeaveWait();
-        mbPdfFastWaiting = false;
-    }
+    mbPdfFastWaitShown = false;
+    mbPdfFastWaiting = false;
 #endif
     if (mbOfdFastWaiting && mpContentWindow)
     {

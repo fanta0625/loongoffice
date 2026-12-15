@@ -50,6 +50,10 @@ struct Result
     };
     Kind kind = Kind::Error;
     bool requested = false;
+    // A per-request/region failure (invalid tile geometry or a single failed
+    // render) is recoverable: the document worker stays alive for preview and
+    // other pages. Global open/password/source failures leave this false.
+    bool local = false;
     int pageCount = 0;
     int page = 0;
     PageSize size;

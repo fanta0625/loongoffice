@@ -21,6 +21,7 @@
 #define INCLUDED_SDEXT_SOURCE_PDFIMPORT_INC_WRAPPER_HXX
 
 #include "contentsink.hxx"
+#include <config_features.h>
 #include <com/sun/star/uno/Reference.hxx>
 #include <com/sun/star/task/XInteractionHandler.hpp>
 
@@ -33,21 +34,34 @@ namespace com::sun::star {
     }
 }
 
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+namespace pdffast
+{
+    struct EditTaskControl;
+}
+#endif
+
 namespace pdfi
 {
-    // Cheap, non-dispatching peek: true when input or paint events are already
-    // queued or sitting in the display connection. Used to abandon a long
-    // UI-thread PDF replay so user input never waits for it.
+    // Cheap, non-dispatching peek at queued mouse/keyboard input. Kept for
+    // callers without an edit-task token; the private pdf-fast replay uses
+    // pdffast::EditTaskControl instead so mouse movement does not cancel it.
     bool inputPending();
 
     // Replay a completed native helper job on the UI thread. The caller owns
     // both immutable spool files until this function and PDFIProcessor::emit end.
     // With interruptible set (private pdf-fast replay only), the command parse
-    // aborts as soon as inputPending() reports user activity.
+    // yields in short slices and stops only when `control` reports task
+    // invalidation (page switch/edit exit); queued mouse input alone never
+    // aborts it. The extra task-token parameter only exists in PDF Fast builds.
     bool xpdf_ImportFromRecorded(const OUString& commands, const OUString& binary,
                                 const ContentSinkSharedPtr& sink,
                                 const css::uno::Reference<css::uno::XComponentContext>& context,
-                                bool interruptible = false);
+                                bool interruptible = false
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+                                , const pdffast::EditTaskControl* control = nullptr
+#endif
+    );
     bool xpdf_ImportFromFile( const OUString&                               rURL,
                               const ContentSinkSharedPtr&                        rSink,
                               const css::uno::Reference<

@@ -15,10 +15,18 @@ $(eval $(call gb_Library_use_sdk_api,pdfimport))
 
 $(eval $(call gb_Library_use_custom_headers,pdfimport,sdext/pdfimport))
 
+ifeq ($(ENABLE_LOONGOFFICE_PDF_FAST),TRUE)
+$(eval $(call gb_Library_set_include,pdfimport,\
+    -I$(SRCDIR)/sdext/source/pdfimport/inc \
+    -I$(SRCDIR)/pdffast/inc \
+    $$(INCLUDE) \
+))
+else
 $(eval $(call gb_Library_set_include,pdfimport,\
     -I$(SRCDIR)/sdext/source/pdfimport/inc \
     $$(INCLUDE) \
 ))
+endif
 
 $(eval $(call gb_Library_use_libraries,pdfimport,\
     basegfx \

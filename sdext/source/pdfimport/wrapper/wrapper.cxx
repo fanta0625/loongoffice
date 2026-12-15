@@ -18,9 +18,13 @@
  */
 
 #include <config_folders.h>
+#include <config_features.h>
 
 #include <contentsink.hxx>
 #include <wrapper.hxx>
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+#include <editcontrol.hxx>
+#endif
 
 #include <o3tl/string_view.hxx>
 #include <osl/file.h>
@@ -1057,7 +1061,12 @@ bool inputPending()
 bool xpdf_ImportFromRecorded(const OUString& commands, const OUString& binary,
                            const ContentSinkSharedPtr& sink,
                            const uno::Reference<uno::XComponentContext>& context,
-                           bool interruptible)
+                           bool interruptible
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+                           ,
+                           const pdffast::EditTaskControl* control
+#endif
+)
 {
     struct Handle
     {
@@ -1073,6 +1082,9 @@ bool xpdf_ImportFromRecorded(const OUString& commands, const OUString& binary,
     OStringBuffer line;
     unsigned pages = 0, ends = 0, parsed = 0;
     auto polled = std::chrono::steady_clock::now();
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+    auto yielded = polled;
+#endif
     try
     {
         for (;;)
@@ -1089,19 +1101,35 @@ bool xpdf_ImportFromRecorded(const OUString& commands, const OUString& binary,
                 ++ends;
             parser.parseLine(line);
             // Only the private pdf-fast replay opts in; ordinary PDF import
-            // never takes this branch. Look at the clock every few commands:
-            // a single page can contain fewer than 256 commands, so a
-            // command-count gate would leave long replays completely
-            // uninterruptible. The display poll itself stays limited to one
-            // per 8 ms.
+            // never takes this branch. Invalidation comes from the owner's
+            // task token (page switch/exit), never from ordinary mouse or
+            // repaint traffic. Pump the event loop between bounded parse slices
+            // so a real navigation request can update the token.
             if (interruptible && (++parsed & 0xF) == 0)
             {
                 const auto now = std::chrono::steady_clock::now();
                 if (now - polled >= std::chrono::milliseconds(8))
                 {
                     polled = now;
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+                    if (control)
+                    {
+                        if (control->isCancelled())
+                            return false;
+                        if (now - yielded >= std::chrono::milliseconds(24))
+                        {
+                            yielded = now;
+                            Application::Reschedule(false);
+                            if (control->isCancelled())
+                                return false;
+                        }
+                    }
+                    else if (inputPending())
+                        return false;
+#else
                     if (inputPending())
                         return false;
+#endif
                 }
             }
         }

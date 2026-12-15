@@ -65,8 +65,9 @@ public:
     {
         Ready,
         // The page shows its read-only PDF preview while conversion is
-        // scheduled or running. The replay polls for input and abandons
-        // itself, so flipping pages never waits for Draw object replay.
+        // scheduled or running. Only a stale target (page switch/edit exit)
+        // abandons the replay, so ordinary interaction never waits for Draw
+        // object replay or cancels it.
         Waiting,
         // An explicit edit action is waiting for its page conversion; the
         // page is blocked and a wait cursor may appear.
@@ -75,9 +76,23 @@ public:
     };
     // Converts the page now: `settle` only selects the gate state (Waiting
     // for navigation, Preparing for explicit edits) and the debounce is the
-    // same. The replay itself abandons on pending input and is retried.
+    // same. The replay itself yields between short slices and abandons only
+    // when its page/task target becomes stale.
     void RequestCurrentPage(SdrView&, const Link<bool, void>& = {}, bool settle = false);
     EditState GetEditState(const SdrView&) const;
+    // Deterministic UI-thread checkpoints for regression tests. Production
+    // leaves the hook unset; a set hook runs immediately after an event-loop
+    // pump inside staging or sliced insertion, when a page transport is
+    // requested, and when obsolete background prefetch work is cancelled.
+    enum class TestPhase
+    {
+        Staging,
+        Inserting,
+        TransportStarted,
+        PrefetchCancelled
+    };
+    using TestHook = void (*)(void* userData, TestPhase phase);
+    void SetTestHook(TestHook hook, void* userData = nullptr);
     void ForgetView(const SdrView&);
     bool PrepareForSave();
     // Immutable imported bytes, borrowed for the duration of PDF export.

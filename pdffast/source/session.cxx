@@ -257,9 +257,29 @@ void Session::run() noexcept
             const auto renderStarted = std::chrono::steady_clock::now();
             std::vector<Result> results;
             bool aborted = false;
+            bool fatalFailure = false;
+            const auto& firstRequest = batch.front();
+            const auto localError = [&](const Request& child, const char* reason) {
+                Result result;
+                result.kind = Result::Kind::Error;
+                result.local = true;
+                result.requested = true;
+                result.page = child.page;
+                result.tile = child.tile;
+                result.message = OUString::fromUtf8(reason);
+                results.push_back(std::move(result));
+                SAL_WARN("pdffast",
+                         "PDF tile rejected page="
+                             << child.page << " kind="
+                             << (pdffast::isFullPageTile(child.tile) ? "preview" : "tile")
+                             << " request=" << child.tile.width << 'x' << child.tile.height << '@'
+                             << child.tile.x << ',' << child.tile.y
+                             << " page_size=" << child.tile.pageWidth << 'x'
+                             << child.tile.pageHeight << " reason=" << reason);
+            };
             try
             {
-                const auto& request = batch.front();
+                const auto& request = firstRequest;
                 if (!request.metadata() && cachedPageIndex != request.page)
                 {
                     cachedPage.reset();
@@ -267,102 +287,152 @@ void Session::run() noexcept
                 }
                 std::lock_guard guard(m_source->engineMutex);
                 if (m_source->input)
-                    m_source->input->validate();
-                if (request.page < 0 || request.page >= count)
-                    throw std::runtime_error("PDF page index out of range");
-                const auto size = document->getPageSize(request.page);
-                const PageSize pageSize{ size.getWidth(), size.getHeight() };
-                if (!pageSize.valid())
-                    throw std::runtime_error("Invalid PDF page geometry");
-                if (request.metadata())
                 {
-                    Result result;
-                    result.kind = Result::Kind::Page;
-                    result.requested = true;
-                    result.page = request.page;
-                    result.size = pageSize;
-                    results.push_back(std::move(result));
+                    try
+                    {
+                        m_source->input->validate();
+                    }
+                    catch (...)
+                    {
+                        fatalFailure = true;
+                        throw;
+                    }
+                }
+                if (request.page < 0 || request.page >= count)
+                {
+                    for (const auto& child : batch)
+                        localError(child, "PDF page index out of range");
                 }
                 else
                 {
-                    TileKey area = request.tile;
-                    for (std::size_t i = 0; i < batch.size(); ++i)
+                    basegfx::B2DSize size;
+                    try
                     {
-                        const auto& key = batch[i].tile;
-                        if (key.page != request.page || key.pageWidth <= 0 || key.pageHeight <= 0
-                            || key.pageWidth > 1000000 || key.pageHeight > 1000000 || key.x < 0
-                            || key.y < 0 || key.width <= 0 || key.height <= 0 || key.width > 1024
-                            || key.height > 1024 || key.x > key.pageWidth - key.width
-                            || key.y > key.pageHeight - key.height)
-                            throw std::runtime_error("Invalid PDF tile geometry");
-                        if (i)
-                        {
-                            const auto merged = mergeRegion(area, key);
-                            if (!merged)
-                                throw std::runtime_error("Invalid PDF region merge");
-                            area = *merged;
-                        }
+                        size = document->getPageSize(request.page);
                     }
-                    if (!cachedPage)
+                    catch (const std::exception&)
                     {
-                        cachedPage.reset(document->openPage(request.page).release());
-                        cachedPageIndex = request.page;
+                        for (const auto& child : batch)
+                            localError(child, "Cannot read PDF page geometry");
+                        size = basegfx::B2DSize();
                     }
-                    area = tileWithGutter(area);
-                    int width = area.width, height = area.height;
-                    auto bitmap = engine->createBitmap(width, height, 0);
-                    if (!cachedPage || !bitmap)
-                        throw std::runtime_error("Cannot render PDF page");
-                    bitmap->fillRect(0, 0, width, height, 0xffffffff);
-                    aborted = !bitmap->renderPageBitmapCancelable(document.get(), cachedPage.get(),
-                                                                  -area.x, -area.y, area.pageWidth,
-                                                                  area.pageHeight, cancelled);
-                    if (!aborted)
+                    const PageSize pageSize{ size.getWidth(), size.getHeight() };
+                    if (!pageSize.valid())
                     {
-                        if (m_source->input)
-                            m_source->input->validate();
+                        for (const auto& child : batch)
+                            localError(child, "Invalid PDF page geometry");
+                    }
+                    else if (request.metadata())
+                    {
+                        Result result;
+                        result.kind = Result::Kind::Page;
+                        result.requested = true;
+                        result.page = request.page;
+                        result.size = pageSize;
+                        results.push_back(std::move(result));
+                    }
+                    else
+                    {
+                        std::vector<Request> renderBatch;
                         for (const auto& child : batch)
                         {
-                            Result result;
-                            result.kind = Result::Kind::Tile;
-                            result.requested = true;
-                            result.page = child.page;
-                            result.tile = child.tile;
-                            result.size = pageSize;
-                            result.pixels = copyPixels(*bitmap, tileWithGutter(child.tile), area);
-                            results.push_back(std::move(result));
+                            const char* reason = pdffast::tileGeometryError(child.tile);
+                            if (!reason && child.tile.page != request.page)
+                                reason = "tile page index mismatch";
+                            if (reason)
+                                localError(child, reason);
+                            else
+                                renderBatch.push_back(child);
+                        }
+                        if (!renderBatch.empty())
+                        {
+                            try
+                            {
+                                std::vector<Result> rendered;
+                                TileKey area = renderBatch.front().tile;
+                                for (std::size_t i = 1; i < renderBatch.size(); ++i)
+                                {
+                                    const auto merged = mergeRegion(area, renderBatch[i].tile);
+                                    if (!merged)
+                                        throw std::runtime_error("Invalid PDF region merge");
+                                    area = *merged;
+                                }
+                                if (!cachedPage)
+                                {
+                                    cachedPage.reset(document->openPage(request.page).release());
+                                    cachedPageIndex = request.page;
+                                }
+                                area = tileWithGutter(area);
+                                if (const char* regionError = pdffast::regionGeometryError(area))
+                                    throw std::runtime_error(regionError);
+                                int width = area.width, height = area.height;
+                                auto bitmap = engine->createBitmap(width, height, 0);
+                                if (!cachedPage || !bitmap)
+                                    throw std::runtime_error("Cannot render PDF page");
+                                bitmap->fillRect(0, 0, width, height, 0xffffffff);
+                                aborted = !bitmap->renderPageBitmapCancelable(
+                                    document.get(), cachedPage.get(), -area.x, -area.y,
+                                    area.pageWidth, area.pageHeight, cancelled);
+                                if (!aborted)
+                                {
+                                    if (m_source->input)
+                                        m_source->input->validate();
+                                    for (const auto& child : renderBatch)
+                                    {
+                                        Result result;
+                                        result.kind = Result::Kind::Tile;
+                                        result.requested = true;
+                                        result.page = child.page;
+                                        result.tile = child.tile;
+                                        result.size = pageSize;
+                                        result.pixels
+                                            = copyPixels(*bitmap, tileWithGutter(child.tile), area);
+                                        rendered.push_back(std::move(result));
+                                    }
+                                }
+                                for (auto& result : rendered)
+                                    results.push_back(std::move(result));
+                            }
+                            catch (const std::exception& error)
+                            {
+                                // A single page/region can fail without breaking
+                                // the document's worker or other pages.
+                                for (const auto& child : renderBatch)
+                                    localError(child, error.what());
+                            }
                         }
                     }
                 }
             }
             catch (const std::exception& error)
             {
+                if (fatalFailure)
+                    throw;
                 results.clear();
                 for (const auto& child : batch)
-                {
-                    Result result;
-                    result.requested = true;
-                    result.page = child.page;
-                    result.tile = child.tile;
-                    result.message = OUString::fromUtf8(error.what());
-                    results.push_back(std::move(result));
-                }
+                    localError(child, error.what());
             }
             const auto elapsed = std::chrono::steady_clock::now() - renderStarted;
             if (!batch.front().metadata())
                 batchLimit = aborted || elapsed > std::chrono::milliseconds(12)
                                  ? 1
                                  : elapsed < std::chrono::milliseconds(4) ? 4 : 2;
-            SAL_INFO("pdffast", "PDF region children="
-                                    << batch.size() << " aborted=" << aborted << " in "
-                                    << std::chrono::duration_cast<std::chrono::microseconds>(
-                                           std::chrono::steady_clock::now() - renderStarted)
-                                           .count()
-                                    << " us"
-                                    << " page=" << batch.front().page
-                                    << " prefetch=" << batch.front().prefetch
-                                    << " page_width=" << batch.front().tile.pageWidth
-                                    << " page_height=" << batch.front().tile.pageHeight);
+            const auto& logKey = batch.front().tile;
+            SAL_INFO("pdffast",
+                     "PDF region children="
+                         << batch.size() << " aborted=" << aborted << " in "
+                         << std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - renderStarted)
+                                .count()
+                         << " us"
+                         << " kind="
+                         << (batch.front().metadata()
+                                 ? "metadata"
+                                 : (pdffast::isFullPageTile(logKey) ? "preview" : "tile"))
+                         << " page=" << batch.front().page << " prefetch=" << batch.front().prefetch
+                         << " request=" << logKey.width << 'x' << logKey.height << '@' << logKey.x
+                         << ',' << logKey.y << " page_width=" << logKey.pageWidth
+                         << " page_height=" << logKey.pageHeight << " results=" << results.size());
             for (auto& result : results)
                 if (!publish(std::move(result)))
                     break;

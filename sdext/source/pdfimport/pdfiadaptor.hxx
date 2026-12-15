@@ -41,6 +41,13 @@
 #include <memory>
 
 
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+namespace pdffast
+{
+    struct EditTaskControl;
+}
+#endif
+
 namespace pdfi
 {
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
@@ -115,7 +122,8 @@ namespace pdfi
         bool replayRecorded( const OUString&                            rCommands,
                              const OUString&                            rBinary,
                              const css::uno::Reference<css::task::XStatusIndicator>& xStatus,
-                             const css::uno::Reference<css::xml::sax::XDocumentHandler>& rHdl );
+                             const css::uno::Reference<css::xml::sax::XDocumentHandler>& rHdl,
+                             const ::pdffast::EditTaskControl* pControl );
         std::unique_ptr<Replay> m_pReplay;
         /// The SAX stream of this instance was opened; a session can only be
         /// started fresh while it is still pristine.

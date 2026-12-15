@@ -7,10 +7,26 @@
 #include <cstdint>
 #include <tuple>
 #include <algorithm>
+#include <limits>
 #include <optional>
 
 namespace pdffast
 {
+// Shared raster limits. A regular zoom tile keeps its 1024 px edge bound;
+// the zoom-independent full-page preview is allowed the taller 1536 px edge
+// used by viewpolicy::pagePreview, but still has a bounded pixel budget.
+inline constexpr int MaxPageDimension = 1000000;
+inline constexpr int MaxTileDimension = 1024;
+inline constexpr int PagePreviewWidth = 768;
+inline constexpr int PagePreviewHeight = 1536;
+inline constexpr int MaxPreviewDimension = PagePreviewHeight;
+inline constexpr int MaxThumbnailDimension = 1024;
+inline constexpr std::size_t MaxPreviewPixels
+    = std::size_t(PagePreviewWidth) * std::size_t(PagePreviewHeight);
+// A merged worker region can grow by two gutter pixels; 4 MiB pixels bounds
+// the transient PDFium bitmap to 16 MiB independently of the result budget.
+inline constexpr std::size_t MaxRenderPixels = 4u * 1024u * 1024u;
+
 struct PageSize
 {
     double width = 0;
@@ -35,6 +51,50 @@ struct TileKey
     bool operator<(const TileKey& other) const { return fields() < other.fields(); }
     bool operator==(const TileKey& other) const { return fields() == other.fields(); }
 };
+// A full-page image has its own size class (the page preview or a sidebar
+// thumbnail). It must be distinguished from an ordinary zoom tile before
+// applying the 1024 px tile edge bound.
+inline bool isFullPageTile(const TileKey& key)
+{
+    return key.pageWidth > 0 && key.pageHeight > 0 && key.x == 0 && key.y == 0
+           && key.width == key.pageWidth && key.height == key.pageHeight;
+}
+// Returns nullptr for a valid request, otherwise a stable diagnostic reason.
+// All checks are overflow-safe and enforce both the edge and memory budgets.
+inline const char* tileGeometryError(const TileKey& key)
+{
+    if (key.page < 0)
+        return "negative page index";
+    if (key.pageWidth <= 0 || key.pageHeight <= 0 || key.pageWidth > MaxPageDimension
+        || key.pageHeight > MaxPageDimension)
+        return "page dimensions out of range";
+    if (key.x < 0 || key.y < 0 || key.width <= 0 || key.height <= 0)
+        return "invalid tile bounds";
+    if (key.width > key.pageWidth || key.height > key.pageHeight
+        || key.x > key.pageWidth - key.width || key.y > key.pageHeight - key.height)
+        return "tile outside the page";
+    const bool fullPage = isFullPageTile(key);
+    const int maxEdge = fullPage ? MaxPreviewDimension : MaxTileDimension;
+    if (key.width > maxEdge || key.height > maxEdge)
+        return fullPage ? "full-page preview exceeds maximum edge" : "tile exceeds maximum edge";
+    const std::size_t pixels = std::size_t(key.width) * std::size_t(key.height);
+    if (fullPage)
+    {
+        if (pixels > MaxPreviewPixels)
+            return "full-page preview exceeds pixel budget";
+    }
+    else if (pixels > std::size_t(MaxTileDimension) * std::size_t(MaxTileDimension))
+        return "tile exceeds pixel budget";
+    return nullptr;
+}
+inline const char* regionGeometryError(const TileKey& key)
+{
+    if (key.width <= 0 || key.height <= 0 || key.width > 4096 || key.height > 4096)
+        return "PDF region dimensions out of range";
+    if (std::size_t(key.width) > MaxRenderPixels / std::size_t(key.height))
+        return "PDF region exceeds memory budget";
+    return nullptr;
+}
 // Render one extra source pixel at internal tile edges. Adjacent images then
 // overlap with real page pixels even when their transforms round differently.
 inline TileKey tileWithGutter(const TileKey& tile)

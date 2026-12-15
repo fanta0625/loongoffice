@@ -465,16 +465,15 @@ private:
     /// return true if "Edit Hyperlink" in context menu should be disabled
     bool ShouldDisableEditHyperlink() const;
     // `navigation` marks page changes while flipping pages: the page keeps its
-    // read-only preview (no wait cursor) while conversion runs. Either way the
-    // UI-thread replay abandons itself as soon as user input arrives, so a page
-    // flip is never blocked by it.
+    // read-only preview (no wait cursor) while conversion runs. Only a stale
+    // target (page switch/edit exit) cancels the UI-thread replay; ordinary
+    // mouse/scroll/zoom traffic does not.
     void RequestPdfPage(bool navigation = false);
     void RequestOfdPage();
     OUString GetPdfStatusText() const;
 
 private:
     DECL_LINK(PdfEditStateChanged, bool, void);
-    DECL_LINK(PdfFastWaitTimeout, Timer*, void);
     DECL_LINK(OfdEditStateChanged, bool, void);
     std::unique_ptr<DrawView> mpDrawView;
     SdPage*             mpActualPage;
@@ -519,12 +518,12 @@ private:
     bool                                                  mbMouseButtonDown;
     bool                                                  mbMouseSelecting;
     // PDF Fast preparation uses the native wait cursor only while the current
-    // page is being materialized. Ordinary Draw documents never set this flag.
+    // page is being materialized by an explicit edit request. Background
+    // prefetch and navigation previews never show it. Ordinary Draw documents
+    // never set these flags.
     bool                                                  mbPdfFastWaiting = false;
-    // The cursor is entered after a short delay (see PdfFastWaitTimeout) so a
-    // prefetched flip that commits quickly never flashes it.
+    // Tracks the actual EnterWait() so LeaveWait() is strictly paired.
     bool                                                  mbPdfFastWaitShown = false;
-    Timer                                                 maPdfFastWaitTimer{ "PDF fast wait cursor" };
     // Deferred OFD editing uses the same native wait cursor contract.
     bool                                                  mbOfdFastWaiting = false;
     std::unique_ptr<AnnotationManager> mpAnnotationManager;

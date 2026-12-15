@@ -39,6 +39,7 @@
 #include <svx/fmshell.hxx>
 #include <tools/debug.hxx>
 #include <comphelper/diagnose_ex.hxx>
+#include <sal/log.hxx>
 #include <vcl/graphicfilter.hxx>
 
 #include <view/viewoverlaymanager.hxx>
@@ -128,46 +129,40 @@ IMPL_LINK(DrawViewShell, OfdEditStateChanged, bool, blocked, void)
 IMPL_LINK(DrawViewShell, PdfEditStateChanged, bool, blocked, void)
 {
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
-    const bool preparing = blocked && mpDrawView && GetDoc()->GetPdfFastDocument()
-                           && GetDoc()->GetPdfFastDocument()->GetEditState(*mpDrawView)
-                                  == PdfFastDocument::EditState::Preparing;
-    if (preparing != mbPdfFastWaiting)
+    const auto state = mpDrawView && GetDoc()->GetPdfFastDocument()
+                           ? GetDoc()->GetPdfFastDocument()->GetEditState(*mpDrawView)
+                           : PdfFastDocument::EditState::Ready;
+    const bool preparing = blocked && state == PdfFastDocument::EditState::Preparing;
+    if (preparing != mbPdfFastWaiting || preparing != mbPdfFastWaitShown)
     {
-        mbPdfFastWaiting = preparing;
         if (preparing)
         {
-            // A prefetched page usually commits in a few hundred milliseconds.
-            // Delay the wait cursor so quick flips do not flash it; slow
-            // first-time preparation still gets feedback.
-            maPdfFastWaitTimer.SetTimeout(400);
-            maPdfFastWaitTimer.SetInvokeHandler(LINK(this, DrawViewShell, PdfFastWaitTimeout));
-            maPdfFastWaitTimer.Start();
-        }
-        else
-        {
-            maPdfFastWaitTimer.Stop();
-            if (mbPdfFastWaitShown && mpContentWindow)
+            // An explicit Edit action enters Preparing immediately and shows
+            // the wait cursor at once, matching OFD. Navigation uses Waiting
+            // (no cursor), so fast browsing never flashes it.
+            if (!mbPdfFastWaitShown && mpContentWindow)
             {
-                mpContentWindow->LeaveWait();
-                mbPdfFastWaitShown = false;
+                mpContentWindow->EnterWait();
+                mbPdfFastWaitShown = true;
             }
         }
+        else if (mbPdfFastWaitShown)
+        {
+            if (mpContentWindow)
+                mpContentWindow->LeaveWait();
+            mbPdfFastWaitShown = false;
+        }
+        mbPdfFastWaiting = preparing;
+        SAL_INFO("pdffast", "native-wait page=" << (mpActualPage ? mpActualPage->GetPageNum() : 0)
+                                                  << " state=" << int(state)
+                                                  << " preparing=" << preparing
+                                                  << " shown=" << mbPdfFastWaitShown);
     }
     GetViewFrame()->GetDispatcher()->SetContentReadOnly(blocked);
     GetViewFrame()->GetBindings().Invalidate(SID_CONTEXT);
+    GetViewFrame()->GetBindings().Invalidate(SID_STATUS_PAGE);
 #else
     (void)blocked;
-#endif
-}
-
-IMPL_LINK_NOARG(DrawViewShell, PdfFastWaitTimeout, Timer*, void)
-{
-#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
-    if (mbPdfFastWaiting && !mbPdfFastWaitShown && mpContentWindow)
-    {
-        mbPdfFastWaitShown = true;
-        mpContentWindow->EnterWait();
-    }
 #endif
 }
 
@@ -179,6 +174,7 @@ OUString DrawViewShell::GetPdfStatusText() const
             switch (fast->GetEditState(*mpDrawView))
             {
                 case PdfFastDocument::EditState::Preparing:
+                case PdfFastDocument::EditState::Waiting:
                     return SdResId(STR_PDF_PREPARING);
                 case PdfFastDocument::EditState::Failed:
                     return SdResId(STR_PDF_PREPARE_FAILED);
