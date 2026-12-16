@@ -2,8 +2,8 @@
 
 LO_DICTIONARIES_COMMIT=9925407d67e752a75cff6a1b2d7b713b7ef0380c
 LO_DICTIONARIES_URL=https://github.com/LibreOffice/dictionaries.git
-BATCH_PRINT_COMMIT=54d5d322661a6321d227fb1e13c6544fec7e74a0
-BATCH_PRINT_URL=https://github.com/loongson-community/libreoffice-batch-print.git
+BATCH_PRINT_COMMIT=f652321877c06433cea48482664a05bd988a318a
+BATCH_PRINT_URL=https://github.com/fanta0625/libreoffice-batch-print.git
 # Batch print's PDF rasterizer imports pypdfium2.  No distribution ships a
 # loong64 python3-pypdfium2 package, so vendor the upstream loongarch64 wheel
 # and install it next to the batch print sources instead.  Bump the version and
