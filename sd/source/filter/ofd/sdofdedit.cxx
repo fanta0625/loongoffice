@@ -763,8 +763,11 @@ bool importOfdPath(SdrModel& model, SdrObjList& destination, const OfdDrawObject
     auto geometry = readOfdPath(item.commands, item.command_count);
     const bool fill = item.flags & OFD_DRAW_FILL;
     const bool stroke = item.flags & OFD_DRAW_STROKE;
+    // Producers such as OFD R&W emit zero-size placeholder paths (for example
+    // "M x y Q x y x y C") that have no drawable contour. Skip them instead of
+    // failing the whole page conversion.
     if (!geometry.count())
-        return false;
+        return true;
     const bool normalizeFill = fill && !(item.flags & OFD_DRAW_EVEN_ODD);
     // Clips are applied by expanding the fill and the stroke to their exact
     // area: a clip path has no Draw counterpart on a path object. The SDK also

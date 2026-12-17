@@ -43,6 +43,7 @@
 #include <comphelper/lok.hxx>
 #include <comphelper/sequence.hxx>
 #include <comphelper/scopeguard.hxx>
+#include <algorithm>
 #include <string_view>
 #include <utility>
 
@@ -510,6 +511,7 @@ void TypeDetection::impl_checkResultsAndAddBestFilter(utl::MediaDescriptor& rDes
         try
         {
             OUString sRealType = sType;
+            OUString sPreferredFilter;
 
             // SAFE ->
             std::unique_lock aLock(m_aMutex);
@@ -524,27 +526,58 @@ void TypeDetection::impl_checkResultsAndAddBestFilter(utl::MediaDescriptor& rDes
                 { PROPNAME_TYPE, uno::Any(sRealType) } };
             std::vector<OUString> lFilters = cache.getMatchingItemsByProps(FilterCache::E_FILTER, lIProps);
 
+            try
+            {
+                CacheItem aType = cache.getItem(FilterCache::E_TYPE, sRealType);
+                aType[PROPNAME_PREFERREDFILTER] >>= sPreferredFilter;
+            }
+            catch(const css::uno::Exception&) {}
+
             aLock.unlock();
             // <- SAFE
 
-            for (auto const& filter : lFilters)
+            // Several filters can import the same type for the same document
+            // service (for example the OFD reading and editing filters). The
+            // cache list is unordered, so use the type's PreferredFilter when
+            // it is one of them rather than picking whatever comes last.
+            if (!sPreferredFilter.isEmpty()
+                && std::find(lFilters.begin(), lFilters.end(), sPreferredFilter) != lFilters.end())
             {
                 // SAFE ->
-                aLock.lock();
+                std::unique_lock aLock2(m_aMutex);
                 try
                 {
-                    CacheItem aFilter = cache.getItem(FilterCache::E_FILTER, filter);
+                    CacheItem aFilter = cache.getItem(FilterCache::E_FILTER, sPreferredFilter);
                     sal_Int32 nFlags  = 0;
                     aFilter[PROPNAME_FLAGS] >>= nFlags;
-
                     if (static_cast<SfxFilterFlags>(nFlags) & SfxFilterFlags::IMPORT)
-                        sFilter = filter;
-                    if (static_cast<SfxFilterFlags>(nFlags) & SfxFilterFlags::PREFERED)
-                        break;
+                        sFilter = sPreferredFilter;
                 }
                 catch(const css::uno::Exception&) {}
-                aLock.unlock();
                 // <- SAFE
+            }
+
+            if (sFilter.isEmpty())
+            {
+                for (auto const& filter : lFilters)
+                {
+                    // SAFE ->
+                    aLock.lock();
+                    try
+                    {
+                        CacheItem aFilter = cache.getItem(FilterCache::E_FILTER, filter);
+                        sal_Int32 nFlags  = 0;
+                        aFilter[PROPNAME_FLAGS] >>= nFlags;
+
+                        if (static_cast<SfxFilterFlags>(nFlags) & SfxFilterFlags::IMPORT)
+                            sFilter = filter;
+                        if (static_cast<SfxFilterFlags>(nFlags) & SfxFilterFlags::PREFERED)
+                            break;
+                    }
+                    catch(const css::uno::Exception&) {}
+                    aLock.unlock();
+                    // <- SAFE
+                }
             }
 
             if (!sFilter.isEmpty())
