@@ -1,65 +1,28 @@
-loongoffice (26.2.6.3-1.lnd.3) unstable; urgency=medium
+loongoffice (26.2.6.4-1.lnd.1.0.0001) unstable; urgency=medium
 
-  * Export fixed Qt6-only packaging and matching source inputs for Kylin V11
-    so distribution CI needs no extra build parameters.
-  * Omit KF6, Qt Multimedia and batch-print dependencies and integration in
-    Kylin builds while retaining OFD and normal CUPS printing.
-  * Validate exported packaging and both installed layouts.
+  * Optimized pdf-fast and native OFD support to improve the processing efficiency
+    and compatibility of PDF and OFD documents.
+  * Optimized Calc SMID-related features and input handling in Writer when idle.
+  * Optimized the batch printing workflow to improve printing efficiency, stability,
+    and exception handling capabilities.
 
- -- wangxin <wangxxin0625@gmail.com>  Wed, 11 Nov 2026 10:01:35 +0800
+ -- Loongson <service@loongson.cn>  Wed, 16 Dec 2026 10:05:00 +0800
 
-loongoffice (26.2.6.3-1.lnd.2) unstable; urgency=medium
+loongoffice (26.2.6.3-1.lnd.1.0.0001) unstable; urgency=medium
 
-  * Bundle and validate the refreshed prebuilt OFD OXT so public and offline
-    package builds do not require access to the private extension repository.
-  * Refresh the bundled-extension registry after package installation or
-    upgrade so existing user profiles detect the replacement.
-  * Keep the Math and Draw launchers exclusively in the Office menu category.
+  * Upgraded the LibreOffice baseline to 26.2.6,
+    integrating upstream feature improvements and bug fixes.
+  * Added OFD document support and integrated OFD extension components,
+    including reading, editing, and OFD export across all components.
+  * Added batch printing, with batch printing supported for all document formats.
 
- -- wangxin <wangxxin0625@gmail.com>  Mon, 21 Sep 2026 11:50:00 +0800
+ -- Loongson <service@loongson.cn>  Tue, 21 Oct 2026 11:05:00 +0800
 
-loongoffice (26.2.6.3-1.lnd.1) unstable; urgency=medium
+loongoffice (25.8.7.0.0-1.lnd.1.0.0003) unstable; urgency=medium
 
-  * Rebase LoongOffice customizations onto LibreOffice 26.2.6.3.
-  * Update dictionary, help, and translation locks to the upstream gitlinks.
-  * Refresh the Simplified Chinese rehearsal timing patch with only 16 entries.
-  * Adapt rehearsal timing to the upstream canvastools namespace and preserve
-    upstream menu styles while removing community help entries.
-  * Keep the libpng LoongArch LSX implementation, with per-file SIMD flags.
-  * Drop the obsolete EPM architecture naming customization from this branch.
-  * Require GNU Make 4.2, GTK 3.24, and ATK 2.36; keep experimental Rust features
-    disabled so the offline package does not require Cargo inputs.
-  * Replace the obsolete EPM build.sh workflow with dpkg-buildpackage.
-  * Retain the isolated single-package installation, prebuilt OFD extension,
-    pinned batch print sources, and Loongnix dwz workaround.
+  * remove duplicate categories from draw, math, and loongbatchprint desktop files
 
- -- wangxin <wangxxin0625@gmail.com>  Thu, 10 Sep 2026 17:00:00 +0800
-
-loongoffice (25.8.7.3-1.lnd.1) unstable; urgency=medium
-
-  * Build the all-in-one package directly with distro-pack-install and DESTDIR.
-  * Bundle a verified prebuilt OFD OXT without publishing its source code.
-  * Build the pinned batch print project from source without network.
-  * Prepare a self-contained orig tarball for offline system-source builds.
-  * Replace the bundled batch print executable with distribution Python modules.
-  * Use debhelper-generated MIME, desktop, and icon cache maintenance hooks.
-  * Let LibreOffice autogen.sh bootstrap the build instead of dh_autoreconf.
-  * Use the configure-derived loongoffice installation directory name.
-  * Prepare and validate dictionary, help, and translation submodules for
-    offline builds, including source trees carried over without Git metadata.
-  * Prepare and verify LibreOffice external tarballs as explicit offline input.
-  * Select and validate the LibreOffice tarball download client explicitly.
-  * Keep LoongOffice commands, user profiles, libraries, and Python UNO usage
-    isolated from a distribution LibreOffice installation.
-  * Brand Bash completion and AppStream component IDs as LoongOffice-only.
-  * Provide, replace, and conflict with every legacy LoongOffice split package
-    whose files and functionality are merged into this package.
-  * Skip the incompatible optional dwz debug-information optimization on
-    Loongnix for the private LibreOffice ELF set.
-  * Install desktop integration from the generated LoongOffice sysui path and
-    fail packaging when its required inputs are absent.
-
- -- Loongson <service@loongson.cn>  Mon, 31 Aug 2026 21:40:00 +0800
+ -- Loongson <service@loongson.cn>  Thu, 6 Aug 2026 18:02:01 +0800
 
 loongoffice (25.8.7.0.0-1.lnd.1.0.0002) unstable; urgency=medium
 
