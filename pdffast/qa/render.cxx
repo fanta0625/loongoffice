@@ -56,14 +56,16 @@ CPPUNIT_TEST_FIXTURE(RenderTest, testPixelsAndCancellation)
     CPPUNIT_ASSERT(progressive);
     progressive->fillRect(0, 0, width, height, 0xffffffff);
     int callbacks = 0;
-    CPPUNIT_ASSERT(!progressive->renderPageBitmapCancelable(
-        document.get(), page.get(), 0, 0, 1024, 1024, [&] { return ++callbacks >= 2; }));
+    CPPUNIT_ASSERT(!vcl::pdf::renderPageBitmapCancelable(
+        *progressive, document.get(), page.get(), 0, 0, 1024, 1024,
+        [&] { return ++callbacks >= 2; }));
     CPPUNIT_ASSERT(callbacks >= 2);
     // Reuse the SAME page after cancellation: leaked progressive state must not
     // affect a second render. The tiny fixture may finish before its first pause.
     progressive->fillRect(0, 0, width, height, 0xffffffff);
-    CPPUNIT_ASSERT(progressive->renderPageBitmapCancelable(document.get(), page.get(), 0, 0, 1024,
-                                                           1024, [] { return false; }));
+    CPPUNIT_ASSERT(vcl::pdf::renderPageBitmapCancelable(*progressive, document.get(), page.get(),
+                                                        0, 0, 1024, 1024,
+                                                        [] { return false; }));
     CPPUNIT_ASSERT(full->getFormat() == progressive->getFormat());
     const int channels = full->getFormat() == vcl::pdf::PDFBitmapType::BGR ? 3 : 4;
     for (int y = 0; y < 1024; ++y)
@@ -75,8 +77,9 @@ CPPUNIT_TEST_FIXTURE(RenderTest, testPixelsAndCancellation)
     auto crop = engine->createBitmap(cropWidth, cropHeight, 0);
     CPPUNIT_ASSERT(crop);
     crop->fillRect(0, 0, cropWidth, cropHeight, 0xffffffff);
-    CPPUNIT_ASSERT(crop->renderPageBitmapCancelable(document.get(), page.get(), -512, -512, 1024,
-                                                    1024, [] { return false; }));
+    CPPUNIT_ASSERT(vcl::pdf::renderPageBitmapCancelable(*crop, document.get(), page.get(), -512,
+                                                        -512, 1024, 1024,
+                                                        [] { return false; }));
     CPPUNIT_ASSERT(full->getFormat() == crop->getFormat());
     for (int y = 0; y < cropHeight; ++y)
         CPPUNIT_ASSERT(
@@ -92,7 +95,7 @@ CPPUNIT_TEST_FIXTURE(RenderTest, testRandomInputOwnershipAndFreeze)
     pdffast::Source source;
     source.input = pdffast::openInput(url(), source.stop);
     std::weak_ptr<pdffast::Input> weak = source.input;
-    auto document = engine->openDocument(source.input, OString());
+    auto document = vcl::pdf::openDocumentWithInput(*engine, source.input, OString());
     CPPUNIT_ASSERT(document);
     pdffast::materializeSource(source);
     CPPUNIT_ASSERT(!source.bytes.isEmpty());

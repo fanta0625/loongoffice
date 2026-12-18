@@ -179,12 +179,6 @@ struct ReferenceXObjectEmit
     /// PDF data from the graphic object, if not writing a reference XObject.
     sal_Int32 m_nExternalPDFDataIndex;
     sal_Int32 m_nExternalPDFPageIndex;
-    /// Page content streams copied and validated in advance, compressed the
-    /// same way writeReferenceXObject() would write them.  Set by
-    /// drawPdfFastPage() so the page can fall back to its replacement bitmap
-    /// if any stream cannot be copied; empty on the ordinary Draw path, which
-    /// copies the streams on writing.
-    std::shared_ptr<std::vector<sal_uInt8>> m_pPreparedPageStreams;
 
     ReferenceXObjectEmit()
         : m_nFormObject(0)
@@ -723,6 +717,10 @@ private:
     std::list< BitmapEmit >             m_aBitmaps;
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
     std::vector<ReferenceXObjectEmit> m_aPdfFastPages;
+    /// Page content streams copied and validated in advance for fast pages,
+    /// keyed by the Form XObject ID of the emitted ReferenceXObjectEmit.  Kept
+    /// out of ReferenceXObjectEmit so its public layout stays ABI-compatible.
+    std::map<sal_Int32, std::shared_ptr<std::vector<sal_uInt8>>> m_aPreparedPageStreams;
     // Empty for ordinary Draw. Keys pin immutable bytes for this writer only.
     std::map<std::shared_ptr<const std::vector<sal_uInt8>>, sal_Int32,
              std::owner_less<std::shared_ptr<const std::vector<sal_uInt8>>>>

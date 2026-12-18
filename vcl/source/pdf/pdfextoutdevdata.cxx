@@ -204,9 +204,11 @@ struct GlobalSyncData
 
     sal_Int32                   mCurrentStructElement;
     std::vector< sal_Int32 >    mStructParents;
+    bool                        mDecomposeGradients;
     GlobalSyncData() :
             mCurId ( 0 ),
-            mCurrentStructElement( 0 )
+            mCurrentStructElement( 0 ),
+            mDecomposeGradients( true )
     {
         mStructParents.push_back(0); // because PDFWriterImpl has a dummy root
     }
@@ -694,7 +696,6 @@ PDFExtOutDevData::PDFExtOutDevData( const OutputDevice& rOutDev ) :
     mbExportFormFields      ( false ),
     mbExportBookmarks       ( false ),
     mbExportHiddenSlides    ( false ),
-    mbDecomposeGradients    ( true ),
     mbSinglePageSheets      ( false ),
     mbExportNDests          ( false ),
     mnPage                  ( -1 ),
@@ -763,9 +764,13 @@ void PDFExtOutDevData::SetIsExportBookmarks( const bool bExportBookmarks )
 {
     mbExportBookmarks = bExportBookmarks;
 }
+bool PDFExtOutDevData::GetIsDecomposeGradients() const
+{
+    return mpGlobalSyncData->mDecomposeGradients;
+}
 void PDFExtOutDevData::SetIsDecomposeGradients( const bool bDecomposeGradients )
 {
-    mbDecomposeGradients = bDecomposeGradients;
+    mpGlobalSyncData->mDecomposeGradients = bDecomposeGradients;
 }
 void PDFExtOutDevData::SetIsExportHiddenSlides( const bool bExportHiddenSlides )
 {

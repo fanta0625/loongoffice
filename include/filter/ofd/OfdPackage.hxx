@@ -124,17 +124,13 @@ struct Gradient
 };
 
 /** One <ofd:TextCode>.  x/y is the baseline origin of the first character,
-    advances holds one width per character (UTF-16 index of the OFD text) and
-    verticalAdvances the advance along the column of a vertical run. */
+    advances holds one width per character (UTF-16 index of the OFD text). */
 struct TextCode
 {
     OUString text;
     double x = 0.0;
     double y = 0.0;
     std::vector<double> advances;
-    /** DeltaY: one advance per character of a vertical run.  Empty for
-        horizontal text, which keeps the existing DeltaX only output. */
-    std::vector<double> verticalAdvances;
 };
 
 /** Characters of one font.  One object carries one font, so that every run of
@@ -149,6 +145,23 @@ struct TextRun
     double charScale = 1.0;
     /** One or more text codes.  Positions are local millimetres. */
     std::vector<TextCode> codes;
+};
+
+/** Optional per-code advances of a text object, kept outside TextCode so that
+    adding vertical text does not change the layout of the public TextCode
+    structure. */
+struct TextCodeExtension
+{
+    /** DeltaY: one advance per character of a vertical run.  Empty for
+        horizontal text, which keeps the existing DeltaX only output. */
+    std::vector<double> verticalAdvances;
+};
+
+/** Optional direction of a text run, kept outside TextRun so that adding
+    vertical and RTL text does not change the layout of the public TextRun
+    structure. */
+struct TextRunExtension
+{
     /** The direction the run advances in, in degrees (OFD ReadDirection): 0 is
         horizontal left to right, 90 is vertical top to bottom, 180 is right to
         left.  Values other than 0 are written as an attribute. */
@@ -157,6 +170,17 @@ struct TextRun
         CharDirection).  A vertical run turns its Latin and digit glyphs with it
         and keeps the upright glyphs (CJK) in a separate object without it. */
     int charDirection = 0;
+};
+
+/** Optional metadata for a TextObject and its TextCode children.  Passed to the
+    extended Package::addText() overload; the original addText() call keeps its
+    behaviour and ABI. */
+struct TextObjectExtension
+{
+    TextRunExtension run;
+    /** Parallel to TextObject::run.codes; missing trailing entries mean no
+        extension data for that code. */
+    std::vector<TextCodeExtension> codes;
 };
 
 struct TextObject
@@ -289,6 +313,10 @@ public:
     void endPage();
 
     void addText(const TextObject& rObject);
+    /** Adds a text object with optional direction and vertical-advance
+        metadata, without changing the layout of TextObject or its nested
+        public structures. */
+    void addText(const TextObject& rObject, const TextObjectExtension& rExtension);
     void addPath(const PathObject& rObject);
     void addImage(const ImageObject& rObject);
 

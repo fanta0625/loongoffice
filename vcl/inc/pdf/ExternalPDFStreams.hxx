@@ -30,55 +30,13 @@ struct VCL_DLLPUBLIC ExternalPDFStream
 {
     BinaryDataContainer maDataContainer;
     std::shared_ptr<filter::PDFDocument> mpPDFDocument;
-    /// Whether parsing mpPDFDocument was already attempted.  The source data
-    /// never changes, so after a failed parse the empty document is cached as
-    /// well; otherwise every reused page would parse the whole sequence again
-    /// and only then fall back to its replacement bitmap.
-    bool mbPDFDocumentRead = false;
     std::map<sal_Int32, sal_Int32> maCopiedResources;
-    std::vector<filter::PDFObjectElement*> maPages;
-    bool mbPagesRead = false;
 
     std::map<sal_Int32, sal_Int32>& getCopiedResources() { return maCopiedResources; }
 
-    std::shared_ptr<filter::PDFDocument>& getPDFDocument()
-    {
-        if (!mbPDFDocumentRead)
-        {
-            mbPDFDocumentRead = true;
-            std::unique_ptr<SvStream> aPDFStream = maDataContainer.getAsStream();
-            auto pPDFDocument = std::make_shared<filter::PDFDocument>();
-            if (!pPDFDocument->ReadWithPossibleFixup(*aPDFStream))
-            {
-                SAL_WARN("vcl.pdfwriter",
-                         "PDFWriterImpl::writeReferenceXObject: reading the PDF document failed");
-            }
-            else
-            {
-                mpPDFDocument = std::move(pPDFDocument);
-            }
-        }
-        return mpPDFDocument;
-    }
-
-    /// Pages of the source document, parsed on first use and then cached.
-    /// PDFDocument::GetPages() walks the page tree on every call, and both the
-    /// embedding pre-check and the actual embedding need it for every reused
-    /// page, so without the cache printing N pages is O(N^2) page tree walks.
-    /// The returned pointers stay valid for the lifetime of this stream.
-    std::vector<filter::PDFObjectElement*>& getPages()
-    {
-        if (!mbPagesRead)
-        {
-            // Mark the attempt even for a failed parse: the source data is
-            // immutable, so the empty list is the final answer and later pages
-            // fall back to their replacement bitmap without parsing again.
-            mbPagesRead = true;
-            if (auto& pPDFDocument = getPDFDocument())
-                maPages = pPDFDocument->GetPages();
-        }
-        return maPages;
-    }
+    /// Parses the stream on first use and caches the result, including a failed
+    /// parse, for the life-cycle of the stream.
+    std::shared_ptr<filter::PDFDocument>& getPDFDocument();
 };
 
 // Class to manage external PDF streams, for the de-duplication purpose.
@@ -87,6 +45,12 @@ class ExternalPDFStreams
 private:
     std::map<std::vector<sal_uInt8>, sal_Int32> maStreamIndexMap;
     std::vector<ExternalPDFStream> maStreamList;
+    /// Pages of each source document, parsed on first use and then cached.
+    /// PDFDocument::GetPages() walks the page tree on every call, and both the
+    /// embedding pre-check and the actual embedding need it for every reused
+    /// page, so without the cache printing N pages is O(N^2) page tree walks.
+    /// Kept outside ExternalPDFStream so its public layout stays ABI-compatible.
+    std::map<sal_Int32, std::vector<filter::PDFObjectElement*>> maPagesCache;
 
 public:
     ExternalPDFStreams() {}
@@ -94,6 +58,10 @@ public:
     sal_Int32 store(BinaryDataContainer const& rDataContainer);
 
     ExternalPDFStream& get(sal_uInt32 nIndex);
+
+    /// Pages of the source document at nIndex, parsed and cached on first use.
+    /// The returned pointers stay valid for the lifetime of this collection.
+    std::vector<filter::PDFObjectElement*>& getPages(sal_Int32 nIndex);
 };
 }
 

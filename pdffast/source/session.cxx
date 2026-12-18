@@ -196,13 +196,14 @@ void Session::run() noexcept
                 Result opened;
                 {
                     std::lock_guard guard(m_source->engineMutex);
-                    document.reset(m_source->input
-                                       ? engine->openDocument(m_source->input, password).release()
-                                       : engine
-                                             ->openDocument(m_memory->data(),
-                                                            static_cast<int>(m_memory->size()),
-                                                            password)
-                                             .release());
+                    document.reset(
+                        m_source->input
+                            ? vcl::pdf::openDocumentWithInput(*engine, m_source->input, password)
+                                  .release()
+                            : engine
+                                  ->openDocument(m_memory->data(),
+                                                 static_cast<int>(m_memory->size()), password)
+                                  .release());
                     if (!document)
                     {
                         if (engine->getLastErrorCode() != vcl::pdf::PDFErrorType::Password)
@@ -370,8 +371,8 @@ void Session::run() noexcept
                                 if (!cachedPage || !bitmap)
                                     throw std::runtime_error("Cannot render PDF page");
                                 bitmap->fillRect(0, 0, width, height, 0xffffffff);
-                                aborted = !bitmap->renderPageBitmapCancelable(
-                                    document.get(), cachedPage.get(), -area.x, -area.y,
+                                aborted = !vcl::pdf::renderPageBitmapCancelable(
+                                    *bitmap, document.get(), cachedPage.get(), -area.x, -area.y,
                                     area.pageWidth, area.pageHeight, cancelled);
                                 if (!aborted)
                                 {

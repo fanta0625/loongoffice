@@ -287,7 +287,7 @@ namespace vcl::pdf
 {
 namespace
 {
-class PDFiumBitmapImpl final : public PDFiumBitmap
+class PDFiumBitmapImpl final : public PDFiumBitmap, public PDFiumCancelableRenderer
 {
 private:
     FPDF_BITMAP mpBitmap;
@@ -759,7 +759,7 @@ public:
     OUString getBookmarks() override;
 };
 
-class PDFiumImpl : public PDFium
+class PDFiumImpl : public PDFium, public PDFiumInputOpener
 {
 private:
     PDFiumImpl(const PDFiumImpl&) = delete;
@@ -2483,6 +2483,28 @@ std::shared_ptr<PDFium>& PDFiumLibrary::get()
 {
     static std::shared_ptr<PDFium> pInstance = std::make_shared<PDFiumImpl>();
     return pInstance;
+}
+
+std::unique_ptr<PDFiumDocument> openDocumentWithInput(PDFium& rPDFium,
+                                                       const std::shared_ptr<PDFiumInput>& rInput,
+                                                       const OString& rPassword)
+{
+    if (auto* pOpener = dynamic_cast<PDFiumInputOpener*>(&rPDFium))
+        return pOpener->openDocument(rInput, rPassword);
+    return nullptr;
+}
+
+bool renderPageBitmapCancelable(PDFiumBitmap& rBitmap, PDFiumDocument* pDoc, PDFiumPage* pPage,
+                                int nStartX, int nStartY, int nSizeX, int nSizeY,
+                                const std::function<bool()>& rCancelled)
+{
+    if (auto* pRenderer = dynamic_cast<PDFiumCancelableRenderer*>(&rBitmap))
+        return pRenderer->renderPageBitmapCancelable(pDoc, pPage, nStartX, nStartY, nSizeX, nSizeY,
+                                                     rCancelled);
+    if (rCancelled())
+        return false;
+    rBitmap.renderPageBitmap(pDoc, pPage, nStartX, nStartY, nSizeX, nSizeY);
+    return !rCancelled();
 }
 
 } // end vcl::pdf

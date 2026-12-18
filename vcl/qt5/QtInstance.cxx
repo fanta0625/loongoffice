@@ -270,6 +270,11 @@ OUString QtInstance::constructToolkitID(std::u16string_view sTKname)
     return sID;
 }
 
+namespace
+{
+bool lcl_canDetectQueuedInput();
+}
+
 QtInstance::QtInstance(std::unique_ptr<QApplication>& pQApp)
     : SalGenericInstance(std::make_unique<QtYieldMutex>())
     , m_bUseCairo(nullptr == getenv("SAL_VCL_QT_USE_QFONT"))
@@ -325,10 +330,14 @@ QtInstance::QtInstance(std::unique_ptr<QApplication>& pQApp)
 #elif !HAVE_EMSCRIPTEN_JSPI
     ImplGetSVData()->maAppData.m_bUseSystemLoop = true;
 #endif
+
+    SalSetCanDetectQueuedInputCallback(&lcl_canDetectQueuedInput);
 }
 
 QtInstance::~QtInstance()
 {
+    SalSetCanDetectQueuedInputCallback(nullptr);
+
     // force freeing the QApplication before freeing the arguments,
     // as it uses references to the provided arguments!
     m_pQApplication.reset();
@@ -732,13 +741,16 @@ bool QtInstance::AnyInput(VclInputFlags nType)
     return bResult;
 }
 
-bool QtInstance::CanDetectQueuedInput() const
+namespace
+{
+bool lcl_canDetectQueuedInput()
 {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0) && defined(HAVE_QT6_QPA_HEADERS)
     return lcl_getPeekEventQueueFn() != nullptr;
 #else
     return false;
 #endif
+}
 }
 
 void QtInstance::AddToRecentDocumentList(const OUString&, const OUString&, const OUString&) {}

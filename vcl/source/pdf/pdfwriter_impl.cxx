@@ -8388,7 +8388,7 @@ std::shared_ptr<std::vector<sal_uInt8>> lcl_prepareExternalPdfPageStreams(
     if (nDataIndex < 0)
         return nullptr;
 
-    std::vector<filter::PDFObjectElement*>& aPages = rStreams.get(nDataIndex).getPages();
+    std::vector<filter::PDFObjectElement*>& aPages = rStreams.getPages(nDataIndex);
     const size_t nPage = nPageIndex >= 0 ? static_cast<size_t>(nPageIndex) : 0;
     if (nPage >= aPages.size() || !aPages[nPage])
         return nullptr;
@@ -8472,7 +8472,8 @@ void PDFWriterImpl::writeReferenceXObject(const ReferenceXObjectEmit& rEmit)
 
         // Cached page list: drawPdfFastPage() already read it for the fast
         // path, ordinary Draw reads it here.
-        std::vector<filter::PDFObjectElement*>& aPages = rExternalPDFStream.getPages();
+        std::vector<filter::PDFObjectElement*>& aPages
+            = m_aExternalPDFStreams.getPages(rEmit.m_nExternalPDFDataIndex);
         if (aPages.empty())
         {
             SAL_WARN("vcl.pdfwriter", "PDFWriterImpl::writeReferenceXObject: no pages");
@@ -8600,12 +8601,20 @@ void PDFWriterImpl::writeReferenceXObject(const ReferenceXObjectEmit& rEmit)
 
         SvMemoryStream aStream;
         sal_Int32 nLength = 0;
-        if (rEmit.m_pPreparedPageStreams)
+        std::shared_ptr<std::vector<sal_uInt8>> pPreparedPageStreams;
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+        if (auto itPrepared = m_aPreparedPageStreams.find(rEmit.m_nFormObject);
+            itPrepared != m_aPreparedPageStreams.end())
+        {
+            pPreparedPageStreams = std::move(itPrepared->second);
+            m_aPreparedPageStreams.erase(itPrepared);
+        }
+#endif
+        if (pPreparedPageStreams)
         {
             // drawPdfFastPage() copied and validated the exact bytes already,
             // while the replacement bitmap could still have been drawn.
-            aStream.WriteBytes(rEmit.m_pPreparedPageStreams->data(),
-                               rEmit.m_pPreparedPageStreams->size());
+            aStream.WriteBytes(pPreparedPageStreams->data(), pPreparedPageStreams->size());
             nLength = aStream.Tell();
         }
         else
@@ -9185,10 +9194,10 @@ void PDFWriterImpl::drawPdfFastPage(const Graphic& graphic, const tools::Rectang
     // the streams now and fall back to the replacement bitmap while it can
     // still be drawn.  UseReferenceXObject is handled above, so the tagged
     // flag matches what writeReferenceXObject() will use.
-    reference.m_pPreparedPageStreams = lcl_prepareExternalPdfPageStreams(
+    auto pPreparedPageStreams = lcl_prepareExternalPdfPageStreams(
         m_aExternalPDFStreams, reference.m_nExternalPDFDataIndex,
         reference.m_nExternalPDFPageIndex, m_aContext.Tagged);
-    if (!reference.m_pPreparedPageStreams)
+    if (!pPreparedPageStreams)
     {
         SAL_INFO("vcl.pdfwriter", "PDFWriterImpl::drawPdfFastPage: source page not embeddable, "
                                   "using the replacement bitmap");
@@ -9196,6 +9205,7 @@ void PDFWriterImpl::drawPdfFastPage(const Graphic& graphic, const tools::Rectang
         return;
     }
     reference.m_nFormObject = createObject();
+    m_aPreparedPageStreams.emplace(reference.m_nFormObject, std::move(pPreparedPageStreams));
     // Same scale as ImportPDF, derived from the source page extent rather than
     // from the target: only the destination may be scaled (N-up, booklet, "fit
     // to page"), the source form keeps its own coordinate extent or the

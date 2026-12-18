@@ -160,6 +160,14 @@
 #include <officecfg/Office/Common.hxx>
 #include <unotxdoc.hxx>
 
+// Keep the SfxItemSetFixed instantiation used by FinalizeTextNode() emitted
+// explicitly in this translation unit. The template has hidden/local linkage,
+// so this does not add public ABI; it keeps the generated destructor symbols
+// stable regardless of optimization/inlining decisions.
+template class SfxItemSetFixed<RES_CHRATR_BEGIN, RES_CHRATR_END - 1,
+                               RES_TXTATR_CHARFMT, RES_TXTATR_CHARFMT,
+                               RES_UNKNOWNATR_BEGIN, RES_UNKNOWNATR_END - 1>;
+
 using namespace ::com::sun::star;
 using namespace sw::util;
 using namespace sw::types;

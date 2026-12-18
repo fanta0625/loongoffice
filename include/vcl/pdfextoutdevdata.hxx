@@ -138,7 +138,6 @@ class VCL_DLLPUBLIC PDFExtOutDevData final : public ExtOutDevData
     bool                        mbExportFormFields;
     bool                        mbExportBookmarks;
     bool                        mbExportHiddenSlides;
-    bool                        mbDecomposeGradients;
     bool                        mbSinglePageSheets;
     bool                        mbExportNDests; //i56629
     sal_Int32                   mnPage;
@@ -195,7 +194,7 @@ public:
         gradient itself keeps the gradient action, so that the fill stays one
         object: the OFD export writes it as a path with an AxialShd/RadialShd.
         The decomposition is the default, so the PDF export is unchanged. */
-    bool    GetIsDecomposeGradients() const { return mbDecomposeGradients;}
+    bool    GetIsDecomposeGradients() const;
     void        SetIsDecomposeGradients( const bool bDecomposeGradients );
 
     bool    GetIsExportHiddenSlides() const { return mbExportHiddenSlides;}

@@ -83,6 +83,7 @@
 #include <svl/itempool.hxx>
 #endif
 
+#include <atomic>
 #include <cassert>
 #include <limits>
 #include <string_view>
@@ -568,9 +569,21 @@ bool Application::AnyInput( VclInputFlags nType )
     return ImplGetSVData()->mpDefInst->AnyInput( nType );
 }
 
+namespace
+{
+std::atomic<SalCanDetectQueuedInputCallback> g_pCanDetectQueuedInputCallback{ nullptr };
+}
+
+void SalSetCanDetectQueuedInputCallback(SalCanDetectQueuedInputCallback pCallback)
+{
+    g_pCanDetectQueuedInputCallback.store(pCallback, std::memory_order_release);
+}
+
 bool Application::CanDetectQueuedInput()
 {
-    return ImplGetSVData()->mpDefInst->CanDetectQueuedInput();
+    if (auto pCallback = g_pCanDetectQueuedInputCallback.load(std::memory_order_acquire))
+        return pCallback();
+    return true;
 }
 
 sal_uInt64 Application::GetLastInputInterval()

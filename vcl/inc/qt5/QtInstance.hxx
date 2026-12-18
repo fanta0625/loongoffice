@@ -185,7 +185,6 @@ public:
 
     virtual bool DoYield(bool bWait, bool bHandleAllCurrentEvents) override;
     virtual bool AnyInput(VclInputFlags nType) override;
-    virtual bool CanDetectQueuedInput() const override;
 
     std::unique_ptr<weld::Builder> CreateBuilder(weld::Widget* pParent, const OUString& rUIRoot,
                                                  const OUString& rUIFile) override;

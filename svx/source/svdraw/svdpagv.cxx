@@ -29,6 +29,10 @@
 #include <svx/sdr/contact/viewobjectcontactredirector.hxx>
 
 #include <algorithm>
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+#include <mutex>
+#include <unordered_map>
+#endif
 
 #include <svx/sdrpagewindow.hxx>
 #include <svx/sdrpaintwindow.hxx>
@@ -39,6 +43,38 @@
 #include <osl/diagnose.h>
 
 using namespace ::com::sun::star;
+
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+namespace
+{
+// Keep per-view read-only state outside SdrPageView so that its public class
+// layout stays ABI-compatible with older releases.
+std::mutex g_aContentReadOnlyMutex;
+std::unordered_map<SdrPageView const*, bool> g_aContentReadOnly;
+
+bool isContentReadOnly(SdrPageView const* pPageView)
+{
+    std::lock_guard<std::mutex> aGuard(g_aContentReadOnlyMutex);
+    auto it = g_aContentReadOnly.find(pPageView);
+    return it != g_aContentReadOnly.end() && it->second;
+}
+
+void setPageViewContentReadOnly(SdrPageView* pPageView, bool bReadOnly)
+{
+    std::lock_guard<std::mutex> aGuard(g_aContentReadOnlyMutex);
+    if (bReadOnly)
+        g_aContentReadOnly[pPageView] = true;
+    else
+        g_aContentReadOnly.erase(pPageView);
+}
+
+void erasePageViewContentReadOnly(SdrPageView const* pPageView)
+{
+    std::lock_guard<std::mutex> aGuard(g_aContentReadOnlyMutex);
+    g_aContentReadOnly.erase(pPageView);
+}
+}
+#endif
 
 // interface to SdrPageWindow
 
@@ -121,6 +157,9 @@ SdrPageView::SdrPageView(SdrPage* pPage1, SdrView& rNewView)
 
 SdrPageView::~SdrPageView()
 {
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+    erasePageViewContentReadOnly(this);
+#endif
 }
 
 void SdrPageView::AddPaintWindowToPageView(SdrPaintWindow& rPaintWindow)
@@ -157,11 +196,18 @@ void SdrPageView::ModelHasChanged()
     if (GetCurrentGroup()!=nullptr) CheckCurrentGroup();
 }
 
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+void SdrPageView::SetContentReadOnly(bool bReadOnly)
+{
+    setPageViewContentReadOnly(this, bReadOnly);
+}
+#endif
+
 bool SdrPageView::IsReadOnly() const
 {
     return (
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
-        mbContentReadOnly ||
+        isContentReadOnly(this) ||
 #endif
         nullptr == GetPage() || GetView().GetModel().IsReadOnly() || GetPage()->IsReadOnly() || GetObjList()->IsReadOnly());
 }

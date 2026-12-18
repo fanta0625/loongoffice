@@ -3228,14 +3228,16 @@ bool MetaFileMapper::Impl::addVerticalTextObject(
             aCode.x = nAxis;
             aCode.y = nPad;
         }
+        TextObjectExtension aExtension;
+        aExtension.run.readDirection = 90;
+        aExtension.run.charDirection = nCharDirection;
+        aExtension.codes.resize(1);
         for (size_t i = nIndex; i < nEnd; ++i)
         {
             aCode.text += rCharacters[i];
-            aCode.verticalAdvances.push_back(rAdvances[i]);
+            aExtension.codes.front().verticalAdvances.push_back(rAdvances[i]);
         }
 
-        aObject.run.readDirection = 90;
-        aObject.run.charDirection = nCharDirection;
         aObject.run.familyName = familyNameOf(rFont, rText);
         aObject.run.size = nSize;
         aObject.run.charScale = nCharScale;
@@ -3247,7 +3249,7 @@ bool MetaFileMapper::Impl::addVerticalTextObject(
             aObject.fill = toColor(COL_BLACK);
         aObject.alpha = rState.alpha;
         aObject.clips = localClips(rState, aObject.placement);
-        package.addText(aObject);
+        package.addText(aObject, aExtension);
         ++mapped;
 
         nCumulative += nLength;
@@ -3519,9 +3521,10 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
                                           aPlacement.y + aPlacement.height),
                         rState))
             return;
+        TextObjectExtension aExtension;
         if (bRtl)
         {
-            aObject.run.readDirection = 180;
+            aExtension.run.readDirection = 180;
             double nCumulative = 0.0;
             for (size_t i = 0; i < aCharacters.size(); ++i)
             {
@@ -3553,7 +3556,10 @@ void MetaFileMapper::Impl::addTextObject(const OUString& rText,
         aObject.alpha = rState.alpha;
 
         aObject.clips = localClips(rState, aPlacement);
-        package.addText(aObject);
+        if (bRtl)
+            package.addText(aObject, aExtension);
+        else
+            package.addText(aObject);
         ++mapped;
     }
 

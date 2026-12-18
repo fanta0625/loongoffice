@@ -85,6 +85,17 @@ public:
     virtual bool read(sal_uInt64 offset, void* buffer, std::size_t length) noexcept = 0;
 };
 
+// Optional ABI-neutral extension implemented by PDFium implementations that
+// support opening documents from random-access input.
+class VCL_DLLPUBLIC PDFiumInputOpener
+{
+public:
+    virtual ~PDFiumInputOpener() = default;
+    virtual std::unique_ptr<PDFiumDocument> openDocument(const std::shared_ptr<PDFiumInput>& rInput,
+                                                         const OString& rPassword)
+        = 0;
+};
+
 class VCL_DLLPUBLIC PDFium
 {
 public:
@@ -95,9 +106,6 @@ public:
     virtual std::unique_ptr<PDFiumDocument> openDocument(const void* pData, int nSize,
                                                          const OString& rPassword)
         = 0;
-    // Optional additive entry point; existing memory callers remain unchanged.
-    virtual std::unique_ptr<PDFiumDocument> openDocument(const std::shared_ptr<PDFiumInput>&,
-                                                         const OString&);
     virtual PDFErrorType getLastErrorCode() = 0;
     /// createBitmap can reduce requested size to possible value
     virtual std::unique_ptr<PDFiumBitmap> createBitmap(int& nWidth, int& nHeight, int nAlpha) = 0;
@@ -113,18 +121,6 @@ public:
     virtual void renderPageBitmap(PDFiumDocument* pDoc, PDFiumPage* pPage, int nStartX, int nStartY,
                                   int nSizeX, int nSizeY)
         = 0;
-    // Return false on cooperative cancellation; no partial pixels may be used.
-    // Callback must not throw or re-enter PDFium. The default preserves support
-    // for alternate implementations that only provide synchronous rendering.
-    virtual bool renderPageBitmapCancelable(PDFiumDocument* doc, PDFiumPage* page, int x, int y,
-                                            int width, int height,
-                                            const std::function<bool()>& cancelled)
-    {
-        if (cancelled())
-            return false;
-        renderPageBitmap(doc, page, x, y, width, height);
-        return !cancelled();
-    }
     virtual ConstScanline getBuffer() = 0;
     virtual int getStride() = 0;
     virtual int getWidth() = 0;
@@ -132,6 +128,20 @@ public:
     virtual PDFBitmapType getFormat() = 0;
     /// Convert the bitmap buffer to a Bitmap
     virtual Bitmap createBitmapFromBuffer() = 0;
+};
+
+// Optional ABI-neutral extension implemented by bitmaps that support
+// cooperative cancellation during progressive rendering.
+class VCL_DLLPUBLIC PDFiumCancelableRenderer
+{
+public:
+    virtual ~PDFiumCancelableRenderer() = default;
+    // Return false on cooperative cancellation; no partial pixels may be used.
+    // Callback must not throw or re-enter PDFium.
+    virtual bool renderPageBitmapCancelable(PDFiumDocument* pDoc, PDFiumPage* pPage, int nStartX,
+                                            int nStartY, int nSizeX, int nSizeY,
+                                            const std::function<bool()>& rCancelled)
+        = 0;
 };
 
 class VCL_DLLPUBLIC PDFiumAnnotation
@@ -364,16 +374,22 @@ public:
     virtual OUString getBookmarks() = 0;
 };
 
-inline std::unique_ptr<PDFiumDocument> PDFium::openDocument(const std::shared_ptr<PDFiumInput>&,
-                                                            const OString&)
-{
-    return nullptr;
-}
-
 struct VCL_DLLPUBLIC PDFiumLibrary final
 {
     static std::shared_ptr<PDFium>& get();
 };
+
+// ABI-neutral extensions for PDFium capabilities added by PDF Fast. These
+// return nullptr / degrade to synchronous rendering for implementations that
+// do not implement the optional extension interfaces above.
+VCL_DLLPUBLIC std::unique_ptr<PDFiumDocument>
+openDocumentWithInput(PDFium& rPDFium, const std::shared_ptr<PDFiumInput>& rInput,
+                      const OString& rPassword);
+
+VCL_DLLPUBLIC bool renderPageBitmapCancelable(PDFiumBitmap& rBitmap, PDFiumDocument* pDoc,
+                                              PDFiumPage* pPage, int nStartX, int nStartY,
+                                              int nSizeX, int nSizeY,
+                                              const std::function<bool()>& rCancelled);
 
 // Tools
 

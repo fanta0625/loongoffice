@@ -166,14 +166,6 @@ public:
     virtual bool           DoYield(bool bWait, bool bHandleAllCurrentEvents) = 0;
     virtual bool           AnyInput( VclInputFlags nType ) = 0;
 
-    /**
-     * Whether AnyInput() can detect input that the toolkit has already read
-     * from the system but not dispatched yet. Backends that cannot (e.g. Qt
-     * on Wayland) should return false, so that code which blocks the event
-     * loop (idle layout) can yield to it regularly to stay responsive.
-     */
-    virtual bool           CanDetectQueuedInput() const { return true; }
-
     // menus
     virtual std::unique_ptr<SalMenu>     CreateMenu( bool bMenuBar, Menu* pMenu );
     virtual std::unique_ptr<SalMenuItem> CreateMenuItem( const SalItemParams& pItemData );
@@ -246,6 +238,16 @@ public:
 // called from SVMain
 SalInstance* CreateSalInstance();
 void DestroySalInstance( SalInstance* pInst );
+
+using SalCanDetectQueuedInputCallback = bool (*)();
+
+/** Register a backend callback reporting whether AnyInput() can detect input
+    that the toolkit has already read from the system but not dispatched yet.
+    Passing nullptr restores the default (true), so backends which cannot
+    detect queued input (e.g. Qt on Wayland or with an older Qt) register a
+    callback returning false without adding a virtual function to SalInstance.
+ */
+VCL_DLLPUBLIC void SalSetCanDetectQueuedInputCallback(SalCanDetectQueuedInputCallback pCallback);
 
 void SalAbort( const OUString& rErrorText, bool bDumpCore );
 

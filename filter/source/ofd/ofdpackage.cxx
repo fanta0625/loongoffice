@@ -619,6 +619,11 @@ void appendGradient(std::string& rTarget, const Gradient& rGradient, sal_Int32 n
 
 void Package::addText(const TextObject& rObject)
 {
+    addText(rObject, TextObjectExtension{});
+}
+
+void Package::addText(const TextObject& rObject, const TextObjectExtension& rExtension)
+{
     std::string& rOut = m_impl->objects();
     rOut += "<ofd:TextObject ID=\"";
     appendId(rOut, nextId(m_impl->maxUnitID));
@@ -635,16 +640,16 @@ void Package::addText(const TextObject& rObject)
         rOut += formatNumber(rRun.charScale, 4);
         rOut += "\"";
     }
-    if (rRun.readDirection != 0)
+    if (rExtension.run.readDirection != 0)
     {
         rOut += " ReadDirection=\"";
-        rOut += std::to_string(rRun.readDirection);
+        rOut += std::to_string(rExtension.run.readDirection);
         rOut += "\"";
     }
-    if (rRun.charDirection != 0)
+    if (rExtension.run.charDirection != 0)
     {
         rOut += " CharDirection=\"";
-        rOut += std::to_string(rRun.charDirection);
+        rOut += std::to_string(rExtension.run.charDirection);
         rOut += "\"";
     }
     if (rRun.bold)
@@ -671,8 +676,9 @@ void Package::addText(const TextObject& rObject)
     rOut += ">";
     appendColor(rOut, "FillColor", rObject.fill, m_impl->colorSpaceId);
     appendColor(rOut, "StrokeColor", rObject.stroke, m_impl->colorSpaceId);
-    for (const auto& code : rRun.codes)
+    for (size_t nCode = 0; nCode < rRun.codes.size(); ++nCode)
     {
+        const TextCode& code = rRun.codes[nCode];
         rOut += "<ofd:TextCode X=\"";
         rOut += formatNumber(code.x, 4);
         rOut += "\" Y=\"";
@@ -689,14 +695,17 @@ void Package::addText(const TextObject& rObject)
             }
             rOut += "\"";
         }
-        if (!code.verticalAdvances.empty())
+        if (nCode < rExtension.codes.size()
+            && !rExtension.codes[nCode].verticalAdvances.empty())
         {
+            const std::vector<double>& rVerticalAdvances
+                = rExtension.codes[nCode].verticalAdvances;
             rOut += " DeltaY=\"";
-            for (size_t i = 0; i < code.verticalAdvances.size(); ++i)
+            for (size_t i = 0; i < rVerticalAdvances.size(); ++i)
             {
                 if (i)
                     rOut += " ";
-                rOut += formatNumber(code.verticalAdvances[i], 4);
+                rOut += formatNumber(rVerticalAdvances[i], 4);
             }
             rOut += "\"";
         }
