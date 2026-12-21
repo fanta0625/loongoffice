@@ -23,16 +23,20 @@ namespace sd
 // reader. Reading keeps one preview object per page; the editable Draw objects
 // of a page are produced on demand. The document remains the authority for
 // objects, undo, serialization and export.
-class SD_DLLPUBLIC OfdFastDocument final
+// This is an implementation controller.  Keep the class itself hidden so its
+// RTTI and class-level C++ ABI are not published by libsdlo.  The individual
+// entry points below remain exported because sd's cppunit test links against
+// the shared library and exercises the controller directly.
+class SAL_DLLPRIVATE OfdFastDocument final
 {
     struct Impl;
     std::unique_ptr<Impl> m_impl;
     OfdFastDocument(SdDrawDocument&, SfxMedium&);
 
 public:
-    ~OfdFastDocument();
+    SD_DLLPUBLIC ~OfdFastDocument();
     // Attaches to a document whose pages already hold the reader preview objects.
-    static bool Attach(SdDrawDocument&, SfxMedium&);
+    SD_DLLPUBLIC static bool Attach(SdDrawDocument&, SfxMedium&);
     enum class EditState
     {
         Ready,
@@ -40,32 +44,32 @@ public:
         Failed
     };
     // Page conversion is only started while Draw is in its edit mode.
-    void SetEditMode(bool);
-    bool IsEditMode() const;
+    SD_DLLPUBLIC void SetEditMode(bool);
+    SD_DLLPUBLIC bool IsEditMode() const;
     // Registers the view and prepares its current page. Repeated requests for the
     // same page are merged; a new current page takes priority over older work.
-    void RequestCurrentPage(SdrView&, const Link<bool, void>& = {});
-    EditState GetEditState(const SdrView&) const;
-    void ForgetView(const SdrView&);
+    SD_DLLPUBLIC void RequestCurrentPage(SdrView&, const Link<bool, void>& = {});
+    SD_DLLPUBLIC EditState GetEditState(const SdrView&) const;
+    SD_DLLPUBLIC void ForgetView(const SdrView&);
     // Converts every remaining preview page before an ODG destination is written
     // and then stores the source outline. Pages the user added are kept as they
     // are, deleted pages are not converted and the current page order is
     // preserved. Calling it again after the document was edited stores the same
     // document again: the outline property is updated, not added twice.
-    bool PrepareForSave();
+    SD_DLLPUBLIC bool PrepareForSave();
     // Converts every remaining preview page without writing document properties;
     // used before the document is exported to another format. Page structure
     // changes are allowed here too: only previews of pages that still exist are
     // converted.
-    bool PrepareForExport();
+    SD_DLLPUBLIC bool PrepareForExport();
     // True while at least one page of the document still shows the reader
     // preview. Previews of pages the user deleted do not count.
-    bool HasPendingPages() const;
+    SD_DLLPUBLIC bool HasPendingPages() const;
     // Number of pages of the current document that still show the reader
     // preview.
-    sal_uInt16 GetPendingPageCount() const;
+    SD_DLLPUBLIC sal_uInt16 GetPendingPageCount() const;
     // Testing hook: the next conversion of this page fails after the objects and
     // metadata were swapped in, so the rollback path can be verified.
-    void FailNextConversionForTest(sal_uInt16 pageIndex);
+    SD_DLLPUBLIC void FailNextConversionForTest(sal_uInt16 pageIndex);
 };
 }
