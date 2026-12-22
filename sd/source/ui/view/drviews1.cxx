@@ -80,98 +80,154 @@
 #include <titledockwin.hxx>
 #include <strings.hrc>
 #include <sdresid.hxx>
+#include <unordered_map>
 
 using namespace com::sun::star;
 
 namespace sd {
 
-void DrawViewShell::RequestPdfPage(bool navigation)
+namespace
+{
+struct FastWaitState
+{
+    bool pdfWaiting = false;
+    bool pdfWaitShown = false;
+    bool ofdWaiting = false;
+};
+
+std::unordered_map<const DrawViewShell*, FastWaitState>& fastWaitStates()
+{
+    static std::unordered_map<const DrawViewShell*, FastWaitState> aStates;
+    return aStates;
+}
+
+void OfdEditStateTrampoline(void* instance, bool blocked)
+{
+    HandleOfdEditStateChanged(*static_cast<DrawViewShell*>(instance), blocked);
+}
+
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+void PdfEditStateTrampoline(void* instance, bool blocked)
+{
+    HandlePdfEditStateChanged(*static_cast<DrawViewShell*>(instance), blocked);
+}
+#endif
+}
+
+void RequestPdfPage(DrawViewShell& rShell, bool navigation)
 {
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
-    if (mpDrawView)
-        if (auto* fast = GetDoc()->GetPdfFastDocument())
-            fast->RequestCurrentPage(*mpDrawView, LINK(this, DrawViewShell, PdfEditStateChanged),
+    if (rShell.mpDrawView)
+        if (auto* fast = sd::GetPdfFastDocument(*rShell.GetDoc()))
+            fast->RequestCurrentPage(*rShell.mpDrawView,
+                                     LINK_NONMEMBER(&rShell, PdfEditStateTrampoline),
                                      navigation);
 #else
     (void)navigation;
 #endif
-    RequestOfdPage();
+    RequestOfdPage(rShell);
 }
 
-void DrawViewShell::RequestOfdPage()
+void RequestOfdPage(DrawViewShell& rShell)
 {
-    if (mpDrawView)
-        if (auto* ofd = GetDoc()->GetOfdFastDocument())
-            ofd->RequestCurrentPage(*mpDrawView, LINK(this, DrawViewShell, OfdEditStateChanged));
+    if (rShell.mpDrawView)
+        if (auto* ofd = sd::GetOfdFastDocument(*rShell.GetDoc()))
+            ofd->RequestCurrentPage(*rShell.mpDrawView,
+                                    LINK_NONMEMBER(&rShell, OfdEditStateTrampoline));
 }
 
-IMPL_LINK(DrawViewShell, OfdEditStateChanged, bool, blocked, void)
+void HandleOfdEditStateChanged(DrawViewShell& rShell, bool blocked)
 {
-    const bool preparing = blocked && mpDrawView && GetDoc()->GetOfdFastDocument()
-                           && GetDoc()->GetOfdFastDocument()->GetEditState(*mpDrawView)
+    auto& rState = fastWaitStates()[&rShell];
+    const bool preparing = blocked && rShell.mpDrawView
+                           && sd::GetOfdFastDocument(*rShell.GetDoc())
+                           && sd::GetOfdFastDocument(*rShell.GetDoc())
+                                      ->GetEditState(*rShell.mpDrawView)
                                   == sd::OfdFastDocument::EditState::Preparing;
-    if (preparing != mbOfdFastWaiting)
+    if (preparing != rState.ofdWaiting)
     {
-        if (mpContentWindow)
+        if (rShell.mpContentWindow)
         {
             if (preparing)
-                mpContentWindow->EnterWait();
+                rShell.mpContentWindow->EnterWait();
             else
-                mpContentWindow->LeaveWait();
+                rShell.mpContentWindow->LeaveWait();
         }
-        mbOfdFastWaiting = preparing;
+        rState.ofdWaiting = preparing;
     }
-    GetViewFrame()->GetDispatcher()->SetContentReadOnly(blocked);
-    GetViewFrame()->GetBindings().Invalidate(SID_CONTEXT);
-    GetViewFrame()->GetBindings().Invalidate(SID_STATUS_PAGE);
+    rShell.GetViewFrame()->GetDispatcher()->SetContentReadOnly(blocked);
+    rShell.GetViewFrame()->GetBindings().Invalidate(SID_CONTEXT);
+    rShell.GetViewFrame()->GetBindings().Invalidate(SID_STATUS_PAGE);
 }
 
-IMPL_LINK(DrawViewShell, PdfEditStateChanged, bool, blocked, void)
+void HandlePdfEditStateChanged(DrawViewShell& rShell, bool blocked)
 {
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
-    const auto state = mpDrawView && GetDoc()->GetPdfFastDocument()
-                           ? GetDoc()->GetPdfFastDocument()->GetEditState(*mpDrawView)
+    auto& rState = fastWaitStates()[&rShell];
+    const auto state = rShell.mpDrawView && sd::GetPdfFastDocument(*rShell.GetDoc())
+                           ? sd::GetPdfFastDocument(*rShell.GetDoc())
+                                 ->GetEditState(*rShell.mpDrawView)
                            : PdfFastDocument::EditState::Ready;
     const bool preparing = blocked && state == PdfFastDocument::EditState::Preparing;
-    if (preparing != mbPdfFastWaiting || preparing != mbPdfFastWaitShown)
+    if (preparing != rState.pdfWaiting || preparing != rState.pdfWaitShown)
     {
         if (preparing)
         {
             // An explicit Edit action enters Preparing immediately and shows
             // the wait cursor at once, matching OFD. Navigation uses Waiting
             // (no cursor), so fast browsing never flashes it.
-            if (!mbPdfFastWaitShown && mpContentWindow)
+            if (!rState.pdfWaitShown && rShell.mpContentWindow)
             {
-                mpContentWindow->EnterWait();
-                mbPdfFastWaitShown = true;
+                rShell.mpContentWindow->EnterWait();
+                rState.pdfWaitShown = true;
             }
         }
-        else if (mbPdfFastWaitShown)
+        else if (rState.pdfWaitShown)
         {
-            if (mpContentWindow)
-                mpContentWindow->LeaveWait();
-            mbPdfFastWaitShown = false;
+            if (rShell.mpContentWindow)
+                rShell.mpContentWindow->LeaveWait();
+            rState.pdfWaitShown = false;
         }
-        mbPdfFastWaiting = preparing;
-        SAL_INFO("pdffast", "native-wait page=" << (mpActualPage ? mpActualPage->GetPageNum() : 0)
-                                                  << " state=" << int(state)
-                                                  << " preparing=" << preparing
-                                                  << " shown=" << mbPdfFastWaitShown);
+        rState.pdfWaiting = preparing;
+        SAL_INFO("pdffast", "native-wait page="
+                                << (rShell.mpActualPage ? rShell.mpActualPage->GetPageNum() : 0)
+                                << " state=" << int(state)
+                                << " preparing=" << preparing
+                                << " shown=" << rState.pdfWaitShown);
     }
-    GetViewFrame()->GetDispatcher()->SetContentReadOnly(blocked);
-    GetViewFrame()->GetBindings().Invalidate(SID_CONTEXT);
-    GetViewFrame()->GetBindings().Invalidate(SID_STATUS_PAGE);
+    rShell.GetViewFrame()->GetDispatcher()->SetContentReadOnly(blocked);
+    rShell.GetViewFrame()->GetBindings().Invalidate(SID_CONTEXT);
+    rShell.GetViewFrame()->GetBindings().Invalidate(SID_STATUS_PAGE);
 #else
+    (void)rShell;
     (void)blocked;
 #endif
 }
 
-OUString DrawViewShell::GetPdfStatusText() const
+void ClearFastWaitState(DrawViewShell& rShell)
+{
+    auto& rStates = fastWaitStates();
+    auto it = rStates.find(&rShell);
+    if (it == rStates.end())
+        return;
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+    if (it->second.pdfWaitShown && rShell.mpContentWindow)
+        rShell.mpContentWindow->LeaveWait();
+    it->second.pdfWaitShown = false;
+    it->second.pdfWaiting = false;
+#endif
+    if (it->second.ofdWaiting && rShell.mpContentWindow)
+        rShell.mpContentWindow->LeaveWait();
+    it->second.ofdWaiting = false;
+    rStates.erase(it);
+}
+
+OUString GetPdfStatusText(const DrawViewShell& rShell)
 {
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
-    if (mpDrawView)
-        if (auto* fast = GetDoc()->GetPdfFastDocument())
-            switch (fast->GetEditState(*mpDrawView))
+    if (rShell.mpDrawView)
+        if (auto* fast = sd::GetPdfFastDocument(*rShell.GetDoc()))
+            switch (fast->GetEditState(*rShell.mpDrawView))
             {
                 case PdfFastDocument::EditState::Preparing:
                 case PdfFastDocument::EditState::Waiting:
@@ -181,9 +237,9 @@ OUString DrawViewShell::GetPdfStatusText() const
                 default: break;
             }
 #endif
-    if (mpDrawView)
-        if (auto* ofd = GetDoc()->GetOfdFastDocument())
-            switch (ofd->GetEditState(*mpDrawView))
+    if (rShell.mpDrawView)
+        if (auto* ofd = sd::GetOfdFastDocument(*rShell.GetDoc()))
+            switch (ofd->GetEditState(*rShell.mpDrawView))
             {
                 case sd::OfdFastDocument::EditState::Preparing:
                     return SdResId(STR_OFD_PREPARING);
@@ -191,7 +247,7 @@ OUString DrawViewShell::GetPdfStatusText() const
                     return SdResId(STR_OFD_PREPARE_FAILED);
                 default: break;
             }
-    return mpDrawView->GetStatusText();
+    return rShell.mpDrawView->GetStatusText();
 }
 
 void DrawViewShell::Activate(bool bIsMDIActivate)
@@ -1317,11 +1373,11 @@ bool DrawViewShell::SwitchPage(sal_uInt16 nSelectedPage, bool bAllowChangeFocus,
         if(bUpdateScrollbars)
             UpdateScrollBars();
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
-        if (auto* fast = GetDoc()->GetPdfFastDocument(); fast && fast->IsEditMode())
-            RequestPdfPage(true);
+        if (auto* fast = sd::GetPdfFastDocument(*GetDoc()); fast && fast->IsEditMode())
+            RequestPdfPage(*this, true);
 #endif
-        if (auto* ofd = GetDoc()->GetOfdFastDocument(); ofd && ofd->IsEditMode())
-            RequestOfdPage();
+        if (auto* ofd = sd::GetOfdFastDocument(*GetDoc()); ofd && ofd->IsEditMode())
+            RequestOfdPage(*this);
     }
 
     return bOK;

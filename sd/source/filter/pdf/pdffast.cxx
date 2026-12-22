@@ -75,11 +75,6 @@
 #include <stdexcept>
 #include <thread>
 
-void SdDrawDocument::SetPdfFastDocument(std::unique_ptr<sd::PdfFastDocument> document)
-{
-    mpPdfFastDocument = std::move(document);
-}
-
 namespace sd
 {
 namespace
@@ -712,7 +707,7 @@ struct PdfFastDocument::Impl : public SfxListener
                         page.removeAnnotationNoNotify(annotation);
                 page.setLinkAnnotations(links);
             });
-            SdPdfFilter::ApplyPageMetadata(page, result);
+            ApplyPdfPageMetadata(page, result);
             entry.sourceLinks = result.GetLinksInfo();
             applied = true;
             entry.metadataReady = true;
@@ -1540,7 +1535,7 @@ bool PdfFastDocument::Attach(SdDrawDocument& doc)
     if (!object || !object->GetGraphic().GetSharedGfxLink()
         || object->GetGraphic().GetSharedGfxLink()->GetType() != GfxLinkType::NativePdf)
         return false;
-    doc.SetPdfFastDocument(std::unique_ptr<PdfFastDocument>(new PdfFastDocument(doc)));
+    sd::SetPdfFastDocument(doc, std::unique_ptr<PdfFastDocument>(new PdfFastDocument(doc)));
     SAL_INFO("pdffast", "native-attach pages=" << doc.GetSdPageCount(PageKind::Standard));
     return true;
 }

@@ -22,6 +22,11 @@
 
 #include <memory>
 #include <utility>
+#include <map>
+#include <unordered_map>
+
+#include <unotools/tempfile.hxx>
+#include <com/sun/star/media/XPlayer.hpp>
 
 #include <DrawDocShell.hxx>
 #include <com/sun/star/document/PrinterIndependentLayout.hpp>
@@ -115,6 +120,11 @@ constexpr OUStringLiteral pFilterPowerPoint97Template( u"MS PowerPoint 97 Vorlag
 constexpr OUStringLiteral pFilterPowerPoint97AutoPlay( u"MS PowerPoint 97 AutoPlay" );
 
 namespace sd {
+
+namespace
+{
+bool ExecuteOfdAction(DrawDocShell& rShell, std::u16string_view name);
+}
 
 /**
  * Creates (if necessary) and returns a SfxPrinter
@@ -595,7 +605,7 @@ bool DrawDocShell::ConvertFrom( SfxMedium& rMedium )
         // The reading session only defers editing: the pages hold the reader
         // preview, and the native "Edit" command (SID_EDITDOC) converts the
         // current page. Saving as ODG converts the remaining pages first.
-        if (bRet && mpDoc->GetOfdFastDocument())
+        if (bRet && sd::GetOfdFastDocument(*mpDoc))
             SetReadOnlyUI(true);
         else if (bRet)
         {
@@ -611,7 +621,7 @@ bool DrawDocShell::ConvertFrom( SfxMedium& rMedium )
         mpDoc->StopWorkStartupDelay();
         bRet = SdPdfFilter(rMedium, *this).Import();
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
-        if (bRet && mpDoc->GetPdfFastDocument())
+        if (bRet && sd::GetPdfFastDocument(*mpDoc))
             SetReadOnlyUI(true);
 #endif
     }
@@ -643,7 +653,7 @@ bool DrawDocShell::ConvertFrom( SfxMedium& rMedium )
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
 static bool ConfirmPdfFastMaterialization(SdDrawDocument& rDocument)
 {
-    auto* pFast = rDocument.GetPdfFastDocument();
+    auto* pFast = sd::GetPdfFastDocument(rDocument);
     if (!pFast || Application::IsHeadlessModeEnabled()
         || rDocument.GetSdPageCount(PageKind::Standard) <= 100)
     {
@@ -662,7 +672,7 @@ static bool ConfirmPdfFastMaterialization(SdDrawDocument& rDocument)
 // edits and the existing target file stay untouched.
 static bool ConfirmOfdMaterialization(SdDrawDocument& rDocument)
 {
-    auto* pOfd = rDocument.GetOfdFastDocument();
+    auto* pOfd = sd::GetOfdFastDocument(rDocument);
     // Without a window there is nothing to ask a question on: headless runs,
     // scripted conversions and automated tests continue without the prompt.
     if (!pOfd || !pOfd->HasPendingPages() || Application::IsHeadlessModeEnabled()
@@ -677,7 +687,7 @@ static bool ConfirmOfdMaterialization(SdDrawDocument& rDocument)
 
 static bool PrepareOfdForNativeStorage(SdDrawDocument& rDocument, bool& rAborted)
 {
-    auto* pOfd = rDocument.GetOfdFastDocument();
+    auto* pOfd = sd::GetOfdFastDocument(rDocument);
     if (!pOfd)
         return true;
     if (!ConfirmOfdMaterialization(rDocument))
@@ -709,7 +719,7 @@ bool DrawDocShell::Save()
                 SetError(ERRCODE_ABORT);
                 return false;
             }
-            if (auto* fast = mpDoc->GetPdfFastDocument(); fast && !fast->PrepareForSave())
+            if (auto* fast = sd::GetPdfFastDocument(*mpDoc); fast && !fast->PrepareForSave())
             {
                 SetError(ERRCODE_IO_GENERAL);
                 return false;
@@ -754,7 +764,7 @@ bool DrawDocShell::SaveAs( SfxMedium& rMedium )
                 SetError(ERRCODE_ABORT);
                 return false;
             }
-            if (auto* fast = mpDoc->GetPdfFastDocument(); fast && !fast->PrepareForSave())
+            if (auto* fast = sd::GetPdfFastDocument(*mpDoc); fast && !fast->PrepareForSave())
             {
                 SetError(ERRCODE_IO_GENERAL);
                 return false;
@@ -915,7 +925,7 @@ SfxStyleSheetBasePool* DrawDocShell::GetStyleSheetPool()
 
 void DrawDocShell::GotoBookmark(std::u16string_view rBookmark)
 {
-    if (o3tl::starts_with(rBookmark, u"OFD action ") && ExecuteOfdAction(rBookmark))
+    if (o3tl::starts_with(rBookmark, u"OFD action ") && ExecuteOfdAction(*this, rBookmark))
         return;
     auto pDrawViewShell = dynamic_cast<DrawViewShell *>( mpViewShell );
     if (!pDrawViewShell)
@@ -1224,17 +1234,31 @@ OutputDevice* DrawDocShell::GetDocumentRefDev()
     return pReferenceDevice;
 }
 
+namespace
+{
+struct OfdActionState
+{
+    std::map<OUString, std::unique_ptr<utl::TempFileNamed>> Files;
+    std::map<OUString, css::uno::Reference<css::media::XPlayer>> Players;
+};
+
+std::unordered_map<const DrawDocShell*, OfdActionState>& ofdActionStates()
+{
+    static std::unordered_map<const DrawDocShell*, OfdActionState> aStates;
+    return aStates;
+}
+
 /** executes the SID_OPENDOC slot to let the framework open a document
     with the given URL and this document as a referer */
-bool DrawDocShell::ExecuteOfdAction(std::u16string_view name)
+bool ExecuteOfdAction(DrawDocShell& rShell, std::u16string_view name)
 {
-    auto* view = GetViewShell();
+    auto* view = rShell.GetViewShell();
     if (!view || !view->GetViewFrame())
         return false;
     try
     {
-        Reference<beans::XPropertySet> properties(getDocProperties()->getUserDefinedProperties(),
-                                                   UNO_QUERY);
+        Reference<beans::XPropertySet> properties(
+            rShell.getDocProperties()->getUserDefinedProperties(), UNO_QUERY);
         const OUString property = u"LoongOffice "_ustr + name;
         if (!properties || !properties->getPropertySetInfo()->hasPropertyByName(property))
             return false;
@@ -1255,8 +1279,9 @@ bool DrawDocShell::ExecuteOfdAction(std::u16string_view name)
                 && !(ch >= '0' && ch <= '9'))
                 return false;
 
-        auto file = maOfdActionFiles.find(resource);
-        if (file == maOfdActionFiles.end())
+        auto& state = ofdActionStates()[&rShell];
+        auto file = state.Files.find(resource);
+        if (file == state.Files.end())
         {
             OUString encoded;
             properties->getPropertyValue(resource) >>= encoded;
@@ -1272,7 +1297,7 @@ bool DrawDocShell::ExecuteOfdAction(std::u16string_view name)
                                != size_t(bytes.getLength()))
                 return false;
             temp->CloseStream();
-            file = maOfdActionFiles.emplace(resource, std::move(temp)).first;
+            file = state.Files.emplace(resource, std::move(temp)).first;
         }
         const auto url = file->second->GetURL();
         if (type == 1)
@@ -1286,7 +1311,7 @@ bool DrawDocShell::ExecuteOfdAction(std::u16string_view name)
 #if HAVE_FEATURE_AVMEDIA
         else if (type == 2)
         {
-            auto& player = maOfdPlayers[resource];
+            auto& player = state.Players[resource];
             if (!player.is())
                 player = avmedia::MediaWindow::createPlayer(url, u""_ustr);
             if (!player.is())
@@ -1328,6 +1353,12 @@ bool DrawDocShell::ExecuteOfdAction(std::u16string_view name)
         SAL_WARN("sd.ofd", "Unable to run embedded OFD action");
         return false;
     }
+}
+}
+
+void ClearOfdActionState(const DrawDocShell& rDocShell)
+{
+    ofdActionStates().erase(&rDocShell);
 }
 
 void DrawDocShell::OpenBookmark( const OUString& rBookmarkURL )

@@ -3408,22 +3408,17 @@ IMPL_LINK_NOARG(OfdFastDocument::Impl, DataArrived, void*, void)
 
 }
 
-void SdDrawDocument::SetOfdFastDocument(std::unique_ptr<sd::OfdFastDocument> document)
-{
-    mpOfdFastDocument = std::move(document);
-}
-
 namespace sd
 {
 
 bool OfdFastDocument::Attach(SdDrawDocument& document, SfxMedium& medium)
 {
-    if (document.GetOfdFastDocument())
+    if (sd::GetOfdFastDocument(document))
         return true;
-    document.SetOfdFastDocument(
+    sd::SetOfdFastDocument(document,
         std::unique_ptr<OfdFastDocument>(new OfdFastDocument(document, medium)));
     SAL_INFO("sd.ofd", "ofd-edit-attach pages=" << document.GetSdPageCount(PageKind::Standard));
-    return document.GetOfdFastDocument() != nullptr;
+    return sd::GetOfdFastDocument(document) != nullptr;
 }
 
 OfdFastDocument::OfdFastDocument(SdDrawDocument& document, SfxMedium& medium)

@@ -153,7 +153,7 @@ View::~View()
 {
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
     if (auto* doc = dynamic_cast<SdDrawDocument*>(&getSdrModelFromSdrView()))
-        if (auto* fast = doc->GetPdfFastDocument())
+        if (auto* fast = sd::GetPdfFastDocument(*doc))
             fast->ForgetView(*this);
 #endif
     maSmartTags.Dispose();
@@ -563,7 +563,7 @@ void View::CompleteRedraw(OutputDevice* pOutDev, const vcl::Region& rReg, sdr::c
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
     if (pOutDev && pOutDev->GetOutDevType() == OUTDEV_WINDOW)
     {
-        if (auto* pdf = mrDoc.GetPdfFastDocument(); pdf && pdf->PreparePaint(*this, *pOutDev))
+        if (auto* pdf = sd::GetPdfFastDocument(mrDoc); pdf && pdf->PreparePaint(*this, *pOutDev))
             aViewRedirector.SetPdfFast(pdf, pOutDev);
     }
 #endif

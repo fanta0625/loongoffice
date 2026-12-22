@@ -473,7 +473,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testDeferredPageConversionAndSave)
     SdDrawDocument& doc = loadOfd(u"ofd/deferred-edit.ofd"_ustr);
     auto* shell = doc.GetDocSh();
     CPPUNIT_ASSERT(shell);
-    auto* controller = doc.GetOfdFastDocument();
+    auto* controller = sd::GetOfdFastDocument(doc);
     CPPUNIT_ASSERT(controller);
 
     const sal_uInt16 count = doc.GetSdPageCount(PageKind::Standard);
@@ -562,7 +562,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testDeferredPageConversionAndSave)
     auto* reloaded = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
     CPPUNIT_ASSERT(reloaded);
     SdDrawDocument& document = *reloaded->GetDocShell()->GetDoc();
-    CPPUNIT_ASSERT(!document.GetOfdFastDocument());
+    CPPUNIT_ASSERT(!sd::GetOfdFastDocument(document));
     CPPUNIT_ASSERT_EQUAL(count, document.GetSdPageCount(PageKind::Standard));
     for (sal_uInt16 index = 0; index < count; ++index)
         CPPUNIT_ASSERT(objectCount(*document.GetSdPage(index, PageKind::Standard)) > 1);
@@ -581,7 +581,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testExportMaterializesDeferredPages)
 {
     SdDrawDocument& doc = loadOfd(u"ofd/deferred-edit.ofd"_ustr);
     auto* shell = doc.GetDocSh();
-    auto* controller = doc.GetOfdFastDocument();
+    auto* controller = sd::GetOfdFastDocument(doc);
     CPPUNIT_ASSERT(controller);
     const sal_uInt16 count = doc.GetSdPageCount(PageKind::Standard);
     CPPUNIT_ASSERT_EQUAL(count, controller->GetPendingPageCount());
@@ -637,7 +637,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testRepeatedRequestMergesAndRetries)
 {
     SdDrawDocument& doc = loadOfd(u"ofd/deferred-edit.ofd"_ustr);
     auto* shell = doc.GetDocSh();
-    auto* controller = doc.GetOfdFastDocument();
+    auto* controller = sd::GetOfdFastDocument(doc);
     CPPUNIT_ASSERT(controller);
     shell->SetReadOnlyUI(false);
     controller->SetEditMode(true);
@@ -667,7 +667,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testCloseDuringConversionKeepsDocumentUsabl
 {
     SdDrawDocument& doc = loadOfd(u"ofd/deferred-edit.ofd"_ustr);
     auto* shell = doc.GetDocSh();
-    auto* controller = doc.GetOfdFastDocument();
+    auto* controller = sd::GetOfdFastDocument(doc);
     CPPUNIT_ASSERT(controller);
     shell->SetReadOnlyUI(false);
     controller->SetEditMode(true);
@@ -693,7 +693,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testCloseDuringConversionKeepsDocumentUsabl
     // The reader and the deferred editor still work after the close.
     SdDrawDocument& reopened = loadOfd(u"ofd/deferred-edit.ofd"_ustr);
     CPPUNIT_ASSERT_EQUAL(pages, reopened.GetSdPageCount(PageKind::Standard));
-    CPPUNIT_ASSERT(reopened.GetOfdFastDocument());
+    CPPUNIT_ASSERT(sd::GetOfdFastDocument(reopened));
     for (sal_uInt16 index = 0; index < pages; ++index)
         CPPUNIT_ASSERT_EQUAL(size_t(1),
                              objectCount(*reopened.GetSdPage(index, PageKind::Standard)));
@@ -703,7 +703,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testFailedConversionRollsBackAndRetries)
 {
     SdDrawDocument& doc = loadOfd(u"ofd/deferred-edit.ofd"_ustr);
     auto* shell = doc.GetDocSh();
-    auto* controller = doc.GetOfdFastDocument();
+    auto* controller = sd::GetOfdFastDocument(doc);
     CPPUNIT_ASSERT(controller);
     shell->SetReadOnlyUI(false);
     controller->SetEditMode(true);
@@ -748,7 +748,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testLinkAnchorRollbackAndRetry)
     // destination name.
     SdDrawDocument& doc = loadOfd(u"ofd/deferred-edit-links.ofd"_ustr);
     auto* shell = doc.GetDocSh();
-    auto* controller = doc.GetOfdFastDocument();
+    auto* controller = sd::GetOfdFastDocument(doc);
     CPPUNIT_ASSERT(controller);
     shell->SetReadOnlyUI(false);
     controller->SetEditMode(true);
@@ -806,7 +806,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testSelfLinkAnchorRollbackAndRetry)
     // cross-page link does not cover.
     SdDrawDocument& doc = loadOfd(u"ofd/deferred-edit-self.ofd"_ustr);
     auto* shell = doc.GetDocSh();
-    auto* controller = doc.GetOfdFastDocument();
+    auto* controller = sd::GetOfdFastDocument(doc);
     CPPUNIT_ASSERT(controller);
     shell->SetReadOnlyUI(false);
     controller->SetEditMode(true);
@@ -867,7 +867,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testClipShapesKeepTheReaderClip)
     SdDrawDocument& doc = loadOfd(u"ofd/clip-shapes.ofd"_ustr);
     auto* shell = doc.GetDocSh();
     CPPUNIT_ASSERT(shell);
-    auto* controller = doc.GetOfdFastDocument();
+    auto* controller = sd::GetOfdFastDocument(doc);
     CPPUNIT_ASSERT(controller);
     CPPUNIT_ASSERT_EQUAL(sal_uInt16(3), doc.GetSdPageCount(PageKind::Standard));
     shell->SetReadOnlyUI(false);
@@ -999,7 +999,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testConversionTiming)
     auto* model = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
     CPPUNIT_ASSERT(model);
     SdDrawDocument& doc = *model->GetDocShell()->GetDoc();
-    auto* controller = doc.GetOfdFastDocument();
+    auto* controller = sd::GetOfdFastDocument(doc);
     CPPUNIT_ASSERT(controller);
     const sal_uInt16 count = doc.GetSdPageCount(PageKind::Standard);
     CPPUNIT_ASSERT(count > 1);
@@ -1042,7 +1042,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testSaveAfterPageStructureChanges)
     SdDrawDocument& doc = loadOfd(u"ofd/deferred-edit.ofd"_ustr);
     auto* shell = doc.GetDocSh();
     CPPUNIT_ASSERT(shell);
-    auto* controller = doc.GetOfdFastDocument();
+    auto* controller = sd::GetOfdFastDocument(doc);
     CPPUNIT_ASSERT(controller);
     CPPUNIT_ASSERT_EQUAL(sal_uInt16(4), doc.GetSdPageCount(PageKind::Standard));
 
@@ -1106,7 +1106,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testSaveAfterPageStructureChanges)
     auto* reloaded = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
     CPPUNIT_ASSERT(reloaded);
     SdDrawDocument& document = *reloaded->GetDocShell()->GetDoc();
-    CPPUNIT_ASSERT(!document.GetOfdFastDocument());
+    CPPUNIT_ASSERT(!sd::GetOfdFastDocument(document));
     CPPUNIT_ASSERT_EQUAL(sal_uInt16(4), document.GetSdPageCount(PageKind::Standard));
     CPPUNIT_ASSERT_EQUAL(signatures[1], pageSignature(*document.GetSdPage(0, PageKind::Standard)));
     CPPUNIT_ASSERT_EQUAL(u"OFD page marker 2"_ustr,
@@ -1131,7 +1131,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testSaveWithPendingPreviewsAfterReorderAndD
     std::vector<PageSignature> expected;
     {
         SdDrawDocument& control = loadOfd(u"ofd/deferred-edit-links.ofd"_ustr);
-        auto* controller = control.GetOfdFastDocument();
+        auto* controller = sd::GetOfdFastDocument(control);
         CPPUNIT_ASSERT(controller);
         CPPUNIT_ASSERT(controller->PrepareForSave());
         for (sal_uInt16 index = 0; index < 4; ++index)
@@ -1140,7 +1140,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testSaveWithPendingPreviewsAfterReorderAndD
 
     SdDrawDocument& doc = loadOfd(u"ofd/deferred-edit-links.ofd"_ustr);
     auto* shell = doc.GetDocSh();
-    auto* controller = doc.GetOfdFastDocument();
+    auto* controller = sd::GetOfdFastDocument(doc);
     CPPUNIT_ASSERT(controller);
     SdrView view(doc);
     auto* source = doc.GetSdPage(0, PageKind::Standard);
@@ -1217,7 +1217,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testDuplicatedPreviewKeepsTheOriginalNaviga
 {
     SdDrawDocument& doc = loadOfd(u"ofd/deferred-edit-nav.ofd"_ustr);
     auto* shell = doc.GetDocSh();
-    auto* controller = doc.GetOfdFastDocument();
+    auto* controller = sd::GetOfdFastDocument(doc);
     CPPUNIT_ASSERT(controller);
     CPPUNIT_ASSERT_EQUAL(sal_uInt16(4), controller->GetPendingPageCount());
     SdPage* original = doc.GetSdPage(0, PageKind::Standard);
@@ -1271,7 +1271,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testDuplicatedPreviewKeepsTheOriginalNaviga
     auto* reloaded = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
     CPPUNIT_ASSERT(reloaded);
     SdDrawDocument& document = *reloaded->GetDocShell()->GetDoc();
-    CPPUNIT_ASSERT(!document.GetOfdFastDocument());
+    CPPUNIT_ASSERT(!sd::GetOfdFastDocument(document));
     CPPUNIT_ASSERT_EQUAL(sal_uInt16(5), document.GetSdPageCount(PageKind::Standard));
     CPPUNIT_ASSERT_EQUAL(u"OFD original page"_ustr,
                          document.GetSdPage(0, PageKind::Standard)->GetObj(0)->GetTitle());
@@ -1292,7 +1292,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testDuplicatedTargetPageKeepsTheOriginalLin
 {
     SdDrawDocument& doc = loadOfd(u"ofd/deferred-edit-links.ofd"_ustr);
     auto* shell = doc.GetDocSh();
-    auto* controller = doc.GetOfdFastDocument();
+    auto* controller = sd::GetOfdFastDocument(doc);
     CPPUNIT_ASSERT(controller);
     shell->SetReadOnlyUI(false);
     controller->SetEditMode(true);
@@ -1353,7 +1353,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testDuplicatedTargetPageKeepsTheOriginalLin
     auto* reloaded = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
     CPPUNIT_ASSERT(reloaded);
     SdDrawDocument& document = *reloaded->GetDocShell()->GetDoc();
-    CPPUNIT_ASSERT(!document.GetOfdFastDocument());
+    CPPUNIT_ASSERT(!sd::GetOfdFastDocument(document));
     CPPUNIT_ASSERT_EQUAL(sal_uInt16(5), document.GetSdPageCount(PageKind::Standard));
     const LinkAction stored = linkAction(*document.GetSdPage(0, PageKind::Standard));
     CPPUNIT_ASSERT_EQUAL(size_t(1), stored.Objects);
@@ -1413,7 +1413,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testDeletedTargetPageDropsTheLinkAction)
 {
     SdDrawDocument& doc = loadOfd(u"ofd/deferred-edit-links.ofd"_ustr);
     auto* shell = doc.GetDocSh();
-    auto* controller = doc.GetOfdFastDocument();
+    auto* controller = sd::GetOfdFastDocument(doc);
     CPPUNIT_ASSERT(controller);
     shell->SetReadOnlyUI(false);
     controller->SetEditMode(true);
@@ -1472,7 +1472,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testDeletedTargetPageDropsTheLinkAction)
     auto* reloaded = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
     CPPUNIT_ASSERT(reloaded);
     SdDrawDocument& document = *reloaded->GetDocShell()->GetDoc();
-    CPPUNIT_ASSERT(!document.GetOfdFastDocument());
+    CPPUNIT_ASSERT(!sd::GetOfdFastDocument(document));
     CPPUNIT_ASSERT_EQUAL(sal_uInt16(3), document.GetSdPageCount(PageKind::Standard));
     SdPage* storedSource = document.GetSdPage(0, PageKind::Standard);
     CPPUNIT_ASSERT_EQUAL(sourceObjects, objectCount(*storedSource));
@@ -1488,7 +1488,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testRetargetedImportedLinkKeepsTheUserJump)
 {
     SdDrawDocument& doc = loadOfd(u"ofd/deferred-edit-links.ofd"_ustr);
     auto* shell = doc.GetDocSh();
-    auto* controller = doc.GetOfdFastDocument();
+    auto* controller = sd::GetOfdFastDocument(doc);
     CPPUNIT_ASSERT(controller);
     shell->SetReadOnlyUI(false);
     controller->SetEditMode(true);
@@ -1552,7 +1552,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testDeletedTargetPageWithACopyDropsTheLinkA
 {
     SdDrawDocument& doc = loadOfd(u"ofd/deferred-edit-links.ofd"_ustr);
     auto* shell = doc.GetDocSh();
-    auto* controller = doc.GetOfdFastDocument();
+    auto* controller = sd::GetOfdFastDocument(doc);
     CPPUNIT_ASSERT(controller);
     shell->SetReadOnlyUI(false);
     controller->SetEditMode(true);
@@ -1618,7 +1618,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testNavigationSurvivesRepeatedSave)
 {
     SdDrawDocument& doc = loadOfd(u"ofd/deferred-edit-nav.ofd"_ustr);
     auto* shell = doc.GetDocSh();
-    auto* controller = doc.GetOfdFastDocument();
+    auto* controller = sd::GetOfdFastDocument(doc);
     CPPUNIT_ASSERT(controller);
     CPPUNIT_ASSERT_EQUAL(sal_uInt16(4), doc.GetSdPageCount(PageKind::Standard));
     // The reader keeps the outline in the source file until the session is saved.
@@ -1689,7 +1689,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testNavigationSurvivesRepeatedSave)
     auto* reloaded = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
     CPPUNIT_ASSERT(reloaded);
     SdDrawDocument& document = *reloaded->GetDocShell()->GetDoc();
-    CPPUNIT_ASSERT(!document.GetOfdFastDocument());
+    CPPUNIT_ASSERT(!sd::GetOfdFastDocument(document));
     CPPUNIT_ASSERT_EQUAL(sal_uInt16(4), document.GetSdPageCount(PageKind::Standard));
     const std::vector<NavigationEntry> stored = readNavigation(document);
     CPPUNIT_ASSERT_EQUAL(size_t(4), stored.size());
@@ -1718,7 +1718,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testSaveBarrierRollsBackAndRetries)
 {
     SdDrawDocument& doc = loadOfd(u"ofd/deferred-edit-nav.ofd"_ustr);
     auto* shell = doc.GetDocSh();
-    auto* controller = doc.GetOfdFastDocument();
+    auto* controller = sd::GetOfdFastDocument(doc);
     CPPUNIT_ASSERT(controller);
     CPPUNIT_ASSERT_EQUAL(sal_uInt16(4), controller->GetPendingPageCount());
 
@@ -1757,7 +1757,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testExportAfterPageStructureChanges)
 {
     SdDrawDocument& doc = loadOfd(u"ofd/deferred-edit-nav.ofd"_ustr);
     auto* shell = doc.GetDocSh();
-    auto* controller = doc.GetOfdFastDocument();
+    auto* controller = sd::GetOfdFastDocument(doc);
     CPPUNIT_ASSERT(controller);
     SdrView view(doc);
     auto* first = doc.GetSdPage(0, PageKind::Standard);
@@ -1806,7 +1806,7 @@ CPPUNIT_TEST_FIXTURE(SdrOfdEditTest, testRotatedTextKeepsTheGlyphAngle)
     SdDrawDocument& doc = loadOfd(u"ofd/rotated-text.ofd"_ustr);
     auto* shell = doc.GetDocSh();
     CPPUNIT_ASSERT(shell);
-    auto* controller = doc.GetOfdFastDocument();
+    auto* controller = sd::GetOfdFastDocument(doc);
     CPPUNIT_ASSERT(controller);
     SdrPage* page = doc.GetSdPage(0, PageKind::Standard);
     CPPUNIT_ASSERT(page);

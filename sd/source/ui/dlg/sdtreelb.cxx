@@ -69,6 +69,7 @@
 #include <svl/stritem.hxx>
 
 #include <unordered_set>
+#include <unordered_map>
 
 #include <Window.hxx>
 
@@ -1307,32 +1308,33 @@ void SdPageObjsTLV::AddShapeList (
     m_xTreeView->expand_row(*xEntry);
 }
 
-/**
- * Fill TreeLB with pages and objects
- */
-bool SdPageObjsTLV::ActivateOfdNavigation(sd::DrawDocShell& rShell) const
+namespace
 {
-    const auto id = get_cursor_id();
-    if (!id.startsWith("ofd-nav:"))
-        return false;
-    const auto index = id.copy(8).toInt32();
-    if (index > 0 && size_t(index) <= m_aOfdNavigationLinks.size())
-    {
-        const auto& link = m_aOfdNavigationLinks[index - 1];
-        if (!link.Target.isEmpty())
-            rShell.GotoBookmark(link.Target);
-        else if (!link.Uri.isEmpty())
-            rShell.OpenBookmark(link.Uri);
-    }
-    return true;
+struct OfdNavigationLink
+{
+    OUString Target;
+    OUString Uri;
+};
+
+struct OfdNavigationState
+{
+    std::vector<OfdNavigationLink> Links;
+};
+
+std::unordered_map<const SdPageObjsTLV*, OfdNavigationState>& ofdNavigationStates()
+{
+    static std::unordered_map<const SdPageObjsTLV*, OfdNavigationState> aStates;
+    return aStates;
 }
 
-void SdPageObjsTLV::InsertOfdNavigation()
+void InsertOfdNavigation(const SdPageObjsTLV& rTree, const SdDrawDocument* pDoc,
+                         SdNavigatorWin* pNavigator, weld::TreeView& rTreeView)
 {
-    m_aOfdNavigationLinks.clear();
-    if (!m_pNavigator || !m_pDoc->GetDocSh())
+    auto& rLinks = ofdNavigationStates()[&rTree].Links;
+    rLinks.clear();
+    if (!pNavigator || !pDoc->GetDocSh())
         return;
-    const auto docProperties = m_pDoc->GetDocSh()->getDocProperties();
+    const auto docProperties = pDoc->GetDocSh()->getDocProperties();
     uno::Reference<beans::XPropertySet> properties(docProperties->getUserDefinedProperties(),
                                                   uno::UNO_QUERY);
     if (!properties || !properties->getPropertySetInfo()->hasPropertyByName(sd::OFD_NAVIGATION_PROPERTY))
@@ -1361,8 +1363,8 @@ void SdPageObjsTLV::InsertOfdNavigation()
         if (!row)
         {
             const OUString id(u"ofd-nav:0"_ustr);
-            row = m_xTreeView->make_iterator();
-            m_xTreeView->insert(nullptr, -1, &label, &id, nullptr, nullptr, false, row.get());
+            row = rTreeView.make_iterator();
+            rTreeView.insert(nullptr, -1, &label, &id, nullptr, nullptr, false, row.get());
         }
     };
     for (const auto& [key, entry] : *entries)
@@ -1374,13 +1376,13 @@ void SdPageObjsTLV::InsertOfdNavigation()
         auto& root = bookmark ? bookmarks : outline;
         category(root, bookmark ? SdResId(STR_NAVIGATOR_OFD_BOOKMARKS)
                                 : SdResId(STR_NAVIGATOR_OFD_OUTLINE));
-        auto row = m_xTreeView->make_iterator();
+        auto row = rTreeView.make_iterator();
         const auto title = OUString::fromUtf8(entry.get<std::string>("title", ""));
-        m_aOfdNavigationLinks.push_back({OUString::fromUtf8(entry.get<std::string>("target", "")),
-                                         OUString::fromUtf8(entry.get<std::string>("uri", ""))});
-        const OUString id = u"ofd-nav:"_ustr + OUString::number(m_aOfdNavigationLinks.size());
-        m_xTreeView->insert(bookmark || depth == 0 ? root.get() : parents[depth - 1].get(),
-                            -1, &title, &id, nullptr, nullptr, false, row.get());
+        rLinks.push_back({OUString::fromUtf8(entry.get<std::string>("target", "")),
+                          OUString::fromUtf8(entry.get<std::string>("uri", ""))});
+        const OUString id = u"ofd-nav:"_ustr + OUString::number(rLinks.size());
+        rTreeView.insert(bookmark || depth == 0 ? root.get() : parents[depth - 1].get(),
+                         -1, &title, &id, nullptr, nullptr, false, row.get());
         if (!bookmark)
         {
             parents.resize(depth);
@@ -1388,10 +1390,37 @@ void SdPageObjsTLV::InsertOfdNavigation()
         }
     }
     if (outline)
-        m_xTreeView->expand_row(*outline);
+        rTreeView.expand_row(*outline);
     if (bookmarks)
-        m_xTreeView->expand_row(*bookmarks);
+        rTreeView.expand_row(*bookmarks);
 }
+}
+
+namespace sd
+{
+bool ActivateOfdNavigation(const SdPageObjsTLV& rTree, DrawDocShell& rShell)
+{
+    const auto id = rTree.get_cursor_id();
+    if (!id.startsWith("ofd-nav:"))
+        return false;
+    const auto index = id.copy(8).toInt32();
+    auto& rStates = ofdNavigationStates();
+    auto it = rStates.find(&rTree);
+    if (index > 0 && it != rStates.end() && size_t(index) <= it->second.Links.size())
+    {
+        const auto& link = it->second.Links[index - 1];
+        if (!link.Target.isEmpty())
+            rShell.GotoBookmark(link.Target);
+        else if (!link.Uri.isEmpty())
+            rShell.OpenBookmark(link.Uri);
+    }
+    return true;
+}
+}
+
+/**
+ * Fill TreeLB with pages and objects
+ */
 
 void SdPageObjsTLV::Fill(const SdDrawDocument* pInDoc, bool bAllPages, const OUString& rDocName)
 {
@@ -1415,7 +1444,7 @@ void SdPageObjsTLV::Fill(const SdDrawDocument* pInDoc, bool bAllPages, const OUS
     m_bShowAllPages = bAllPages;
     m_pMedium = nullptr;
 
-    InsertOfdNavigation();
+    InsertOfdNavigation(*this, m_pDoc, m_pNavigator, *m_xTreeView);
 
     // insert all pages including objects
     sal_uInt16 nPage = 0;
@@ -1552,6 +1581,7 @@ void SdPageObjsTLV::SelectEntry(const SdrObject *pObj)
 
 SdPageObjsTLV::~SdPageObjsTLV()
 {
+    ofdNavigationStates().erase(this);
     if (m_nSelectEventId)
         Application::RemoveUserEvent(m_nSelectEventId);
     if (m_nRowActivateEventId)

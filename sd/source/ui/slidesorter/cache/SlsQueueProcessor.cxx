@@ -107,7 +107,7 @@ void QueueProcessor::ProcessRequests()
                     continue;
                 auto* doc = page ? dynamic_cast<SdDrawDocument*>(&page->getSdrModelFromSdrPage())
                                  : nullptr;
-                if (auto* fast = doc ? doc->GetPdfFastDocument() : nullptr)
+                if (auto* fast = doc ? sd::GetPdfFastDocument(*doc) : nullptr)
                 {
                     Bitmap preview;
                     fast->GetPagePreview(*page, maPreviewSize, preview, true);
@@ -173,7 +173,7 @@ void QueueProcessor::ProcessOneRequest (
                 Bitmap aPreview;
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
                 auto* doc = dynamic_cast<SdDrawDocument*>(&pSdPage->getSdrModelFromSdrPage());
-                auto* fast = doc ? doc->GetPdfFastDocument() : nullptr;
+                auto* fast = doc ? sd::GetPdfFastDocument(*doc) : nullptr;
                 const auto result = fast
                     ? fast->GetPagePreview(*pSdPage, maPreviewSize, aPreview,
                                           mpCacheContext->IsVisible(aKey))

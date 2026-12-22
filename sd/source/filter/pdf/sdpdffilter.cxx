@@ -72,7 +72,7 @@ SdPdfFilter::SdPdfFilter(SfxMedium& rMedium, sd::DrawDocShell& rDocShell)
 
 SdPdfFilter::~SdPdfFilter() {}
 
-void SdPdfFilter::ApplyPageMetadata(SdPage& page, const vcl::PDFGraphicResult& rPDFGraphicResult)
+void ApplyPdfPageMetadata(SdPage& page, const vcl::PDFGraphicResult& rPDFGraphicResult)
 {
     for (auto const& rPDFAnnotation : rPDFGraphicResult.GetAnnotations())
     {
@@ -266,7 +266,7 @@ static bool ImportPDF(SvStream& rStream, SdDrawDocument& rDocument,
 
         pPage->InsertObject(pSdrGrafObj.get());
 
-        SdPdfFilter::ApplyPageMetadata(*pPage, rPDFGraphicResult);
+        ApplyPdfPageMetadata(*pPage, rPDFGraphicResult);
     }
 
     if (SdPage* pPage = bAllPagesSameSize ? rDocument.GetSdPage(0, PageKind::Standard) : nullptr)
@@ -308,7 +308,7 @@ bool SdPdfFilter::Import()
     {
         if (!sd::PdfFastDocument::Attach(mrDocument))
             return false;
-        mrDocument.GetPdfFastDocument()->SetMetadataReader(std::move(metadata));
+        sd::GetPdfFastDocument(mrDocument)->SetMetadataReader(std::move(metadata));
     }
 #endif
     return imported;
@@ -385,7 +385,7 @@ bool sd::ImportPdfIntoDrawDocument(
         return false;
     }
 
-    if (!pDocument->GetPdfFastDocument())
+    if (!sd::GetPdfFastDocument(*pDocument))
     {
         // A normal PDF preview is still valid, but it will not have the
         // deferred page materialization that makes PDF Fast worthwhile.
@@ -415,7 +415,7 @@ bool sd::SetPdfFastEditMode(
     }
     SdDrawDocument* pDocument = pModel->GetDoc();
     auto* pDocShell = pModel->GetDocShell();
-    auto* pPdfFast = pDocument->GetPdfFastDocument();
+    auto* pPdfFast = sd::GetPdfFastDocument(*pDocument);
     if (!pPdfFast)
     {
         rError = u"PDF Fast is not attached to the target document"_ustr;
@@ -448,7 +448,7 @@ bool sd::IsPdfFastEditReady(
     }
     SdDrawDocument* pDocument = pModel->GetDoc();
     auto* pDocShell = pModel->GetDocShell();
-    auto* pPdfFast = pDocument->GetPdfFastDocument();
+    auto* pPdfFast = sd::GetPdfFastDocument(*pDocument);
     if (!pPdfFast)
     {
         rError = u"PDF Fast is not attached to the target document"_ustr;

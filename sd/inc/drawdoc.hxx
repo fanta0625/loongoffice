@@ -347,21 +347,11 @@ struct PageInsertionParams
 class SD_DLLPUBLIC SdDrawDocument final : public FmFormModel
 {
 public:
-#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
-    SAL_DLLPRIVATE sd::PdfFastDocument* GetPdfFastDocument() const { return mpPdfFastDocument.get(); }
-    SAL_DLLPRIVATE void SetPdfFastDocument(std::unique_ptr<sd::PdfFastDocument>);
-#endif
-    SAL_DLLPRIVATE sd::OfdFastDocument* GetOfdFastDocument() const { return mpOfdFastDocument.get(); }
-    SAL_DLLPRIVATE void SetOfdFastDocument(std::unique_ptr<sd::OfdFastDocument>);
     SAL_DLLPRIVATE void setDocAccTitle( const OUString& rTitle ) { msDocAccTitle = rTitle; }
     SAL_DLLPRIVATE const OUString& getDocAccTitle() const { return msDocAccTitle; }
     SAL_DLLPRIVATE bool getDocReadOnly() const { return m_bReadOnly; }
 private:
     OUString            msDocAccTitle;
-#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
-    std::unique_ptr<sd::PdfFastDocument> mpPdfFastDocument;
-#endif
-    std::unique_ptr<sd::OfdFastDocument> mpOfdFastDocument;
     std::unique_ptr<SdOutliner>
                         mpOutliner;          ///< local outliner for outline mode
     std::unique_ptr<SdOutliner>
@@ -1127,6 +1117,18 @@ private:
 
 namespace sd
 {
+
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+/** Access the PDF Fast controller without changing SdDrawDocument's ABI layout
+    (the controller state lives in an internal side table). */
+SD_DLLPUBLIC PdfFastDocument* GetPdfFastDocument(const SdDrawDocument& rDocument);
+SD_DLLPUBLIC void SetPdfFastDocument(SdDrawDocument& rDocument,
+                                     std::unique_ptr<PdfFastDocument> pDocument);
+#endif
+/** Access the OFD edit controller without changing SdDrawDocument's ABI layout. */
+SD_DLLPUBLIC OfdFastDocument* GetOfdFastDocument(const SdDrawDocument& rDocument);
+SD_DLLPUBLIC void SetOfdFastDocument(SdDrawDocument& rDocument,
+                                     std::unique_ptr<OfdFastDocument> pDocument);
 
 /**an instance of this guard disables modification of a document
  during its lifetime*/

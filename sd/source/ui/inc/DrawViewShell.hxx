@@ -53,6 +53,15 @@ class AbstractSvxObjectNameDialog;
 
 namespace sd {
 
+class DrawViewShell;
+
+void RequestPdfPage(DrawViewShell& rShell, bool navigation = false);
+void RequestOfdPage(DrawViewShell& rShell);
+OUString GetPdfStatusText(const DrawViewShell& rShell);
+void ClearFastWaitState(DrawViewShell& rShell);
+void HandlePdfEditStateChanged(DrawViewShell& rShell, bool blocked);
+void HandleOfdEditStateChanged(DrawViewShell& rShell, bool blocked);
+
 class DrawView;
 class LayerTabBar;
 class Ruler;
@@ -464,17 +473,15 @@ private:
 
     /// return true if "Edit Hyperlink" in context menu should be disabled
     bool ShouldDisableEditHyperlink() const;
-    // `navigation` marks page changes while flipping pages: the page keeps its
-    // read-only preview (no wait cursor) while conversion runs. Only a stale
-    // target (page switch/edit exit) cancels the UI-thread replay; ordinary
-    // mouse/scroll/zoom traffic does not.
-    void RequestPdfPage(bool navigation = false);
-    void RequestOfdPage();
-    OUString GetPdfStatusText() const;
+
+    friend void RequestPdfPage(DrawViewShell&, bool);
+    friend void RequestOfdPage(DrawViewShell&);
+    friend OUString GetPdfStatusText(const DrawViewShell&);
+    friend void ClearFastWaitState(DrawViewShell&);
+    friend void HandlePdfEditStateChanged(DrawViewShell&, bool);
+    friend void HandleOfdEditStateChanged(DrawViewShell&, bool);
 
 private:
-    DECL_LINK(PdfEditStateChanged, bool, void);
-    DECL_LINK(OfdEditStateChanged, bool, void);
     std::unique_ptr<DrawView> mpDrawView;
     SdPage*             mpActualPage;
     ::tools::Rectangle           maMarkRect;
@@ -517,15 +524,6 @@ private:
     bool                                                  mbPastePossible;
     bool                                                  mbMouseButtonDown;
     bool                                                  mbMouseSelecting;
-    // PDF Fast preparation uses the native wait cursor only while the current
-    // page is being materialized by an explicit edit request. Background
-    // prefetch and navigation previews never show it. Ordinary Draw documents
-    // never set these flags.
-    bool                                                  mbPdfFastWaiting = false;
-    // Tracks the actual EnterWait() so LeaveWait() is strictly paired.
-    bool                                                  mbPdfFastWaitShown = false;
-    // Deferred OFD editing uses the same native wait cursor contract.
-    bool                                                  mbOfdFastWaiting = false;
     std::unique_ptr<AnnotationManager> mpAnnotationManager;
     std::unique_ptr<ViewOverlayManager> mpViewOverlayManager;
     std::vector<std::unique_ptr<SdrExternalToolEdit>> m_ExternalEdits;

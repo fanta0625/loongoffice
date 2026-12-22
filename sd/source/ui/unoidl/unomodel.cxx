@@ -3087,7 +3087,7 @@ void prepareDeferredPagesForExport(SdDrawDocument& rDocument,
             rOption.Value >>= bMaterialize;
     if (!bMaterialize)
         return;
-    sd::OfdFastDocument* pFast = rDocument.GetOfdFastDocument();
+    sd::OfdFastDocument* pFast = sd::GetOfdFastDocument(rDocument);
     if (!pFast || !pFast->HasPendingPages())
         return;
     if (!pFast->PrepareForExport())
@@ -3105,7 +3105,7 @@ sal_Int32 SAL_CALL SdXImpressDocument::getRendererCount( const uno::Any& rSelect
         throw lang::DisposedException();
 
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
-    if (auto* fast = mpDoc->GetPdfFastDocument())
+    if (auto* fast = sd::GetPdfFastDocument(*mpDoc))
         if (!fast->EnsureAllMetadata())
             throw uno::RuntimeException(u"Unable to read PDF page metadata"_ustr);
 #endif
@@ -3182,7 +3182,7 @@ uno::Sequence< beans::PropertyValue > SAL_CALL SdXImpressDocument::getRenderer( 
         throw lang::DisposedException();
 
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
-    if (auto* fast = mpDoc->GetPdfFastDocument())
+    if (auto* fast = sd::GetPdfFastDocument(*mpDoc))
         if (!fast->EnsureAllMetadata())
             throw uno::RuntimeException(u"Unable to read PDF page metadata"_ustr);
 #endif
@@ -3670,7 +3670,7 @@ void SAL_CALL SdXImpressDocument::render( sal_Int32 nRenderer, const uno::Any& r
         throw lang::DisposedException();
 
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
-    if (auto* fast = mpDoc->GetPdfFastDocument())
+    if (auto* fast = sd::GetPdfFastDocument(*mpDoc))
         if (!fast->EnsureAllMetadata())
             throw uno::RuntimeException(u"Unable to read PDF page metadata"_ustr);
 #endif
@@ -3972,13 +3972,13 @@ void SAL_CALL SdXImpressDocument::render( sal_Int32 nRenderer, const uno::Any& r
         // Source registration is independent of page reuse: PDF/UA and changed pages
         // still need native painting, but must not hash the whole PDF per page.
         if (pPDFExtOutDevData)
-            if (auto* fast = mpDoc->GetPdfFastDocument())
+            if (auto* fast = sd::GetPdfFastDocument(*mpDoc))
                 pPDFExtOutDevData->RecordPdfFastSource(fast->GetSourceData());
         // Ordinary tagged output can reuse an unchanged PDF as a tagged page
         // graphic. PDF/UA, printing, selection and notes retain native Draw.
         if (pPDFExtOutDevData && pPage && pPV && !bExportNotesPages && !bPdfFastRequireNativeTags
             && !pPDFExtOutDevData->GetIsExportNotesInMargin())
-            if (auto* fast = mpDoc->GetPdfFastDocument())
+            if (auto* fast = sd::GetPdfFastDocument(*mpDoc))
                 aImplRenderPaintProc.SetPdfFastSource(fast->GetUnchangedPageGraphic(*pPage, *pPV));
 
         // An OFD reader page is a single preview object that rasterizes itself
@@ -4041,7 +4041,7 @@ void SAL_CALL SdXImpressDocument::render( sal_Int32 nRenderer, const uno::Any& r
         }
         else if (pPDFExtOutDevData && pPage && !bExportNotesPages
                  && !pPDFExtOutDevData->GetIsExportNotesInMargin())
-            if (auto* fast = mpDoc->GetPdfFastDocument())
+            if (auto* fast = sd::GetPdfFastDocument(*mpDoc))
             {
                 fast->ExportPageLinks(*pPage, *pPDFExtOutDevData);
                 // Flush trailing structure actions even if no further shape is drawn.

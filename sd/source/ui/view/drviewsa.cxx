@@ -164,21 +164,11 @@ DrawViewShell::~DrawViewShell()
 
 void DrawViewShell::ImplDestroy()
 {
-#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
-    if (mbPdfFastWaitShown && mpContentWindow)
-        mpContentWindow->LeaveWait();
-    mbPdfFastWaitShown = false;
-    mbPdfFastWaiting = false;
-#endif
-    if (mbOfdFastWaiting && mpContentWindow)
-    {
-        mpContentWindow->LeaveWait();
-        mbOfdFastWaiting = false;
-    }
-    if (auto* ofd = GetDoc()->GetOfdFastDocument(); ofd && mpDrawView)
+    ClearFastWaitState(*this);
+    if (auto* ofd = sd::GetOfdFastDocument(*GetDoc()); ofd && mpDrawView)
         ofd->ForgetView(*mpDrawView);
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
-    if (auto* controller = GetDoc()->GetPdfFastDocument())
+    if (auto* controller = sd::GetPdfFastDocument(*GetDoc()))
     {
         if (mpDrawView)
             controller->ForgetView(*mpDrawView);
@@ -798,14 +788,14 @@ void DrawViewShell::Notify (SfxBroadcaster&, const SfxHint& rHint)
         return;
 
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
-    if (auto* fast = GetDoc()->GetPdfFastDocument())
+    if (auto* fast = sd::GetPdfFastDocument(*GetDoc()))
         fast->SetEditMode(!GetDocSh()->IsReadOnlyUI());
 #endif
     // The OFD reader defers page conversion until the user enters the Draw edit
     // mode; its current page is then converted first.
-    if (auto* ofd = GetDoc()->GetOfdFastDocument())
+    if (auto* ofd = sd::GetOfdFastDocument(*GetDoc()))
         ofd->SetEditMode(!GetDocSh()->IsReadOnlyUI());
-    RequestPdfPage();
+    RequestPdfPage(*this);
 
     // Change to selection when turning on read-only mode.
     if(GetDocSh()->IsReadOnly() && dynamic_cast< FuSelection* >( GetCurrentFunction().get() ) )

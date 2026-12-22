@@ -52,6 +52,7 @@
 #include <i18nlangtag/mslangid.hxx>
 #include <i18nlangtag/languagetag.hxx>
 #include <unotools/charclass.hxx>
+#include <unordered_map>
 #include <comphelper/processfactory.hxx>
 #include <unotools/lingucfg.hxx>
 #include <unotools/localedatawrapper.hxx>
@@ -102,6 +103,76 @@ using ::com::sun::star::uno::Reference;
 
 SdDrawDocument* SdDrawDocument::s_pDocLockedInsertingLinks = nullptr;
 SdDrawDocument* SdDrawDocument::s_pLast = nullptr;
+
+namespace
+{
+struct SdDrawDocumentFastControllers
+{
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+    std::unique_ptr<sd::PdfFastDocument> mpPdfFastDocument;
+#endif
+    std::unique_ptr<sd::OfdFastDocument> mpOfdFastDocument;
+};
+
+std::unordered_map<const SdDrawDocument*, std::unique_ptr<SdDrawDocumentFastControllers>>&
+fastControllers()
+{
+    static std::unordered_map<const SdDrawDocument*, std::unique_ptr<SdDrawDocumentFastControllers>>
+        aControllers;
+    return aControllers;
+}
+}
+
+namespace sd
+{
+#if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
+PdfFastDocument* GetPdfFastDocument(const SdDrawDocument& rDocument)
+{
+    auto& rControllers = fastControllers();
+    auto it = rControllers.find(&rDocument);
+    return it == rControllers.end() ? nullptr : it->second->mpPdfFastDocument.get();
+}
+
+void SetPdfFastDocument(SdDrawDocument& rDocument, std::unique_ptr<PdfFastDocument> pDocument)
+{
+    auto& rControllers = fastControllers();
+    auto it = rControllers.find(&rDocument);
+    if (it == rControllers.end())
+    {
+        if (!pDocument)
+            return;
+        it = rControllers.emplace(&rDocument, std::make_unique<SdDrawDocumentFastControllers>())
+                 .first;
+    }
+    it->second->mpPdfFastDocument = std::move(pDocument);
+    if (!it->second->mpPdfFastDocument && !it->second->mpOfdFastDocument)
+        rControllers.erase(it);
+}
+#endif
+
+OfdFastDocument* GetOfdFastDocument(const SdDrawDocument& rDocument)
+{
+    auto& rControllers = fastControllers();
+    auto it = rControllers.find(&rDocument);
+    return it == rControllers.end() ? nullptr : it->second->mpOfdFastDocument.get();
+}
+
+void SetOfdFastDocument(SdDrawDocument& rDocument, std::unique_ptr<OfdFastDocument> pDocument)
+{
+    auto& rControllers = fastControllers();
+    auto it = rControllers.find(&rDocument);
+    if (it == rControllers.end())
+    {
+        if (!pDocument)
+            return;
+        it = rControllers.emplace(&rDocument, std::make_unique<SdDrawDocumentFastControllers>())
+                 .first;
+    }
+    it->second->mpOfdFastDocument = std::move(pDocument);
+    if (!it->second->mpPdfFastDocument && !it->second->mpOfdFastDocument)
+        rControllers.erase(it);
+}
+}
 
 PresentationSettings::PresentationSettings()
 :   mbAll( true ),
@@ -390,10 +461,10 @@ SdDrawDocument::SdDrawDocument(DocumentType eType, SfxObjectShell* pDrDocSh)
 SdDrawDocument::~SdDrawDocument()
 {
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
-    mpPdfFastDocument.reset();
+    sd::SetPdfFastDocument(*this, nullptr);
 #endif
     // Stop the OFD conversion worker before the pages and the model disappear.
-    mpOfdFastDocument.reset();
+    sd::SetOfdFastDocument(*this, nullptr);
     s_pLast = nullptr;
 
     Broadcast(SdrHint(SdrHintKind::ModelCleared));

@@ -32,6 +32,9 @@ namespace sd
 class DrawDocShell;
 }
 
+/** Applies the annotations and links of one imported PDF page. */
+void ApplyPdfPageMetadata(SdPage&, const vcl::PDFGraphicResult&);
+
 class SdPdfFilter final : public SdFilter
 {
 public:
@@ -41,7 +44,6 @@ public:
 
     bool Import();
     bool Export() override;
-    static void ApplyPageMetadata(SdPage&, const vcl::PDFGraphicResult&);
 };
 
 /* vim:set shiftwidth=4 softtabstop=4 expandtab: */

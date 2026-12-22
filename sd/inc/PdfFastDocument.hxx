@@ -37,30 +37,30 @@ namespace sd
 {
 // Owns deferred PDF state. The native document remains the authority for objects,
 // annotations, undo, serialization and export. No document mutation during paint.
-class SD_DLLPUBLIC PdfFastDocument final
+class SAL_DLLPRIVATE PdfFastDocument final
 {
     struct Impl;
     std::unique_ptr<Impl> m_impl;
     explicit PdfFastDocument(SdDrawDocument&);
 
 public:
-    ~PdfFastDocument();
-    static bool Attach(SdDrawDocument&);
-    void SetMetadataReader(std::unique_ptr<vcl::PDFMetadataReader>);
-    bool EnsureMetadata(SdrPage&);
-    bool EnsureAllMetadata();
+    SD_DLLPUBLIC ~PdfFastDocument();
+    SD_DLLPUBLIC static bool Attach(SdDrawDocument&);
+    SD_DLLPUBLIC void SetMetadataReader(std::unique_ptr<vcl::PDFMetadataReader>);
+    SD_DLLPUBLIC bool EnsureMetadata(SdrPage&);
+    SD_DLLPUBLIC bool EnsureAllMetadata();
     // False for materialized pages: keep the original Draw redirector untouched.
-    bool PreparePaint(SdrView&, OutputDevice&);
-    bool Paint(const sdr::contact::ViewObjectContact&, OutputDevice&,
-               drawinglayer::primitive2d::Primitive2DDecompositionVisitor&);
-    void PrepareCurrentPage(SdrView&);
+    SD_DLLPUBLIC bool PreparePaint(SdrView&, OutputDevice&);
+    SD_DLLPUBLIC bool Paint(const sdr::contact::ViewObjectContact&, OutputDevice&,
+                            drawinglayer::primitive2d::Primitive2DDecompositionVisitor&);
+    SD_DLLPUBLIC void PrepareCurrentPage(SdrView&);
     // Page-change notifications happen while the PDF is initially being
     // constructed. They must not start native conversion until the user has
     // explicitly entered Draw's edit mode.
-    void SetEditMode(bool);
-    bool IsEditMode() const;
-    bool HasPrefetchedPage(const SdrPage&) const;
-    void NoteScroll();
+    SD_DLLPUBLIC void SetEditMode(bool);
+    SD_DLLPUBLIC bool IsEditMode() const;
+    SD_DLLPUBLIC bool HasPrefetchedPage(const SdrPage&) const;
+    SD_DLLPUBLIC void NoteScroll();
     enum class EditState
     {
         Ready,
@@ -78,8 +78,9 @@ public:
     // for navigation, Preparing for explicit edits) and the debounce is the
     // same. The replay itself yields between short slices and abandons only
     // when its page/task target becomes stale.
-    void RequestCurrentPage(SdrView&, const Link<bool, void>& = {}, bool settle = false);
-    EditState GetEditState(const SdrView&) const;
+    SD_DLLPUBLIC void RequestCurrentPage(SdrView&, const Link<bool, void>& = {},
+                                         bool settle = false);
+    SD_DLLPUBLIC EditState GetEditState(const SdrView&) const;
     // Deterministic UI-thread checkpoints for regression tests. Production
     // leaves the hook unset; a set hook runs immediately after an event-loop
     // pump inside staging or sliced insertion, when a page transport is
@@ -92,23 +93,24 @@ public:
         PrefetchCancelled
     };
     using TestHook = void (*)(void* userData, TestPhase phase);
-    void SetTestHook(TestHook hook, void* userData = nullptr);
-    void ForgetView(const SdrView&);
-    bool PrepareForSave();
+    SD_DLLPUBLIC void SetTestHook(TestHook hook, void* userData = nullptr);
+    SD_DLLPUBLIC void ForgetView(const SdrView&);
+    SD_DLLPUBLIC bool PrepareForSave();
     // Immutable imported bytes, borrowed for the duration of PDF export.
-    const std::shared_ptr<const std::vector<sal_uInt8>>& GetSourceData() const;
+    SD_DLLPUBLIC const std::shared_ptr<const std::vector<sal_uInt8>>& GetSourceData() const;
     // PDF export and printing to PDF. The returned source graphic is borrowed;
     // the live page is never replaced or changed. Unknown/changed pages use
     // native Draw.
-    const SdrGrafObj* GetUnchangedPageGraphic(const SdrPage&, const SdrPageView&);
+    SD_DLLPUBLIC const SdrGrafObj* GetUnchangedPageGraphic(const SdrPage&, const SdrPageView&);
     // Materialized pages no longer contain a PDF graphic to carry source links.
-    void ExportPageLinks(const SdrPage&, vcl::PDFExtOutDevData&) const;
+    SD_DLLPUBLIC void ExportPageLinks(const SdrPage&, vcl::PDFExtOutDevData&) const;
     enum class PreviewResult
     {
         NotHandled,
         Pending,
         Ready
     };
-    PreviewResult GetPagePreview(const SdrPage&, const Size&, Bitmap&, bool visible = true);
+    SD_DLLPUBLIC PreviewResult GetPagePreview(const SdrPage&, const Size&, Bitmap&,
+                                              bool visible = true);
 };
 }

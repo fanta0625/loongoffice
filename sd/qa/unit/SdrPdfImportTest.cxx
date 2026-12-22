@@ -515,7 +515,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testDeferredMetadataSurvivesCloneAndExpor
         page->removeAnnotationNoNotify(annotation);
     page->setLinkAnnotations({});
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* controller = doc->GetPdfFastDocument();
+    auto* controller = sd::GetPdfFastDocument(*doc);
     controller->SetMetadataReader(std::move(reader));
     auto* original = dynamic_cast<SdrGrafObj*>(page->GetObj(0));
     CPPUNIT_ASSERT(original);
@@ -552,7 +552,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testMaterializedPageUsesLiveDrawPaint)
     auto* shell = model->GetDocShell();
     auto* doc = shell->GetDoc();
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* fast = doc->GetPdfFastDocument();
+    auto* fast = sd::GetPdfFastDocument(*doc);
     SdrView view(*doc);
     comphelper::ScopeGuard forget([&] { fast->ForgetView(view); });
     ScopedVclPtrInstance<VirtualDevice> output;
@@ -592,7 +592,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testVisiblePdfThumbnailsArriveWithoutMode
     CPPUNIT_ASSERT(model);
     auto* doc = model->GetDocShell()->GetDoc();
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* fast = doc->GetPdfFastDocument();
+    auto* fast = sd::GetPdfFastDocument(*doc);
     const auto count = doc->GetSdPageCount(PageKind::Standard);
     model->GetDocShell()->SetModified(false);
     const auto undoCount = doc->GetSdrUndoManager()->GetUndoActionCount();
@@ -699,14 +699,14 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testPdfFastUnchangedPageExport)
         return result;
     };
     // Native reference from a separate fresh model, before attaching PDF Fast.
-    CPPUNIT_ASSERT(!doc->GetPdfFastDocument());
+    CPPUNIT_ASSERT(!sd::GetPdfFastDocument(*doc));
     const auto native = exportPdf(false);
     loadFromFile(u"pdf/pdffast-native-pages.pdf");
     model = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
     CPPUNIT_ASSERT(model);
     doc = model->GetDocShell()->GetDoc();
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* controller = doc->GetPdfFastDocument();
+    auto* controller = sd::GetPdfFastDocument(*doc);
     SdrView view(*doc);
     // Exporting an untouched source must never ask PDFium to decompose it.
     std::vector<std::shared_ptr<VectorGraphicData>> sources;
@@ -796,7 +796,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testPdfFastMixedTaggedExport)
     second->GetObj(0)->SetTitle(u"Source page"_ustr);
     second->GetObj(0)->SetDescription(u"Page description"_ustr);
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* fast = doc->GetPdfFastDocument();
+    auto* fast = sd::GetPdfFastDocument(*doc);
     SdrView view(*doc);
     auto* secondView = view.ShowSdrPage(second);
     const auto* original = fast->GetUnchangedPageGraphic(*second, *secondView);
@@ -915,7 +915,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testPdfFastExportCorrectnessBarriers)
     CPPUNIT_ASSERT(model);
     auto* doc = model->GetDocShell()->GetDoc();
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* controller = doc->GetPdfFastDocument();
+    auto* controller = sd::GetPdfFastDocument(*doc);
     SdrView view(*doc);
     auto* page = doc->GetSdPage(0, PageKind::Standard);
     auto* pageView = view.ShowSdrPage(page);
@@ -1014,7 +1014,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testPdfFastUnchangedLinksExport)
     CPPUNIT_ASSERT(model);
     auto* doc = model->GetDocShell()->GetDoc();
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* fast = doc->GetPdfFastDocument();
+    auto* fast = sd::GetPdfFastDocument(*doc);
     SdrView view(*doc);
     std::vector<std::shared_ptr<VectorGraphicData>> sources;
     for (sal_uInt16 i = 0; i < 2; ++i)
@@ -1067,7 +1067,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testPdfFastAnnotatedExportFallback)
     CPPUNIT_ASSERT(model);
     auto* doc = model->GetDocShell()->GetDoc();
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* controller = doc->GetPdfFastDocument();
+    auto* controller = sd::GetPdfFastDocument(*doc);
     SdrView view(*doc);
     auto* page = doc->GetSdPage(0, PageKind::Standard);
     auto* pageView = view.ShowSdrPage(page);
@@ -1090,7 +1090,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testDeferredEditPreservesPageFormat)
     page->SetBorder(101, 202, 303, 404);
     SdrView view(*doc);
     view.ShowSdrPage(page);
-    doc->GetPdfFastDocument()->PrepareCurrentPage(view);
+    sd::GetPdfFastDocument(*doc)->PrepareCurrentPage(view);
     CPPUNIT_ASSERT_EQUAL(size, page->GetSize());
     CPPUNIT_ASSERT_EQUAL(sal_Int32(101), page->GetLeftBorder());
     CPPUNIT_ASSERT_EQUAL(sal_Int32(202), page->GetUpperBorder());
@@ -1149,7 +1149,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testDeferredRenderingMatchesNativeImport)
         rtl::Reference<SdrObject> original = page->GetObj(0);
         const Size originalSize = page->GetSize();
         view.ShowSdrPage(page);
-        doc->GetPdfFastDocument()->PrepareCurrentPage(view);
+        sd::GetPdfFastDocument(*doc)->PrepareCurrentPage(view);
         CPPUNIT_ASSERT(original->getSdrPageFromSdrObject() != page);
         CPPUNIT_ASSERT_EQUAL(originalSize, page->GetSize());
         // PDFium rounds page dimensions to 1/100 mm while Poppler truncates.
@@ -1194,7 +1194,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testFailedNativePageImportKeepsPreview)
     SdrView view(*doc);
     view.ShowSdrPage(page);
     const auto undoCount = doc->GetSdrUndoManager()->GetUndoActionCount();
-    doc->GetPdfFastDocument()->PrepareCurrentPage(view);
+    sd::GetPdfFastDocument(*doc)->PrepareCurrentPage(view);
     CPPUNIT_ASSERT_EQUAL(std::size_t(1), page->GetObjCount());
     CPPUNIT_ASSERT_EQUAL(static_cast<SdrObject*>(original.get()), page->GetObj(0));
     CPPUNIT_ASSERT(original->IsMoveProtect());
@@ -1203,7 +1203,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testFailedNativePageImportKeepsPreview)
     CPPUNIT_ASSERT_EQUAL(undoCount, doc->GetSdrUndoManager()->GetUndoActionCount());
     original->SetGraphic(valid);
     model->GetDocShell()->SetModified(false);
-    doc->GetPdfFastDocument()->PrepareCurrentPage(view);
+    sd::GetPdfFastDocument(*doc)->PrepareCurrentPage(view);
     CPPUNIT_ASSERT(original->getSdrPageFromSdrObject() != page);
     CPPUNIT_ASSERT(!model->GetDocShell()->IsModified());
     CPPUNIT_ASSERT_EQUAL(undoCount, doc->GetSdrUndoManager()->GetUndoActionCount());
@@ -1232,20 +1232,20 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testDeferredPageCopyAndCompatibleSave)
         rtl::Reference<SdrObject> firstOriginal = first->GetObj(0);
         SdrView view(*doc);
         view.ShowSdrPage(copy);
-        doc->GetPdfFastDocument()->PrepareCurrentPage(view);
+        sd::GetPdfFastDocument(*doc)->PrepareCurrentPage(view);
         CPPUNIT_ASSERT(original->getSdrPageFromSdrObject() != copy);
         CPPUNIT_ASSERT(firstOriginal->getSdrPageFromSdrObject() == first);
         // Save through the real native ODG path. Untouched PDF pages must also
         // become editable; reopening must not require the PDF-only controller.
         view.HideSdrPage();
-        doc->GetPdfFastDocument()->ForgetView(view);
+        sd::GetPdfFastDocument(*doc)->ForgetView(view);
     } // Destroy the view and retained objects before disposing the old model.
     saveAndReload(TestFilter::ODG);
     model = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
     CPPUNIT_ASSERT(model);
     doc = model->GetDocShell()->GetDoc();
     CPPUNIT_ASSERT_EQUAL(sal_uInt16(count + 1), doc->GetSdPageCount(PageKind::Standard));
-    CPPUNIT_ASSERT(!doc->GetPdfFastDocument());
+    CPPUNIT_ASSERT(!sd::GetPdfFastDocument(*doc));
     for (sal_uInt16 n = 0; n < doc->GetSdPageCount(PageKind::Standard); ++n)
         for (size_t object = 0; object < doc->GetSdPage(n, PageKind::Standard)->GetObjCount();
              ++object)
@@ -1267,7 +1267,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testDeferredEditRequestTracksViewAndReadO
     auto* shell = model->GetDocShell();
     auto* doc = shell->GetDoc();
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* controller = doc->GetPdfFastDocument();
+    auto* controller = sd::GetPdfFastDocument(*doc);
     auto* first = doc->GetSdPage(0, PageKind::Standard);
     auto* second = doc->GetSdPage(1, PageKind::Standard);
     rtl::Reference<SdrObject> firstOriginal = first->GetObj(0);
@@ -1341,7 +1341,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testNavigationConvertsWithoutExplicitEdit
     auto* shell = model->GetDocShell();
     auto* doc = shell->GetDoc();
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* fast = doc->GetPdfFastDocument();
+    auto* fast = sd::GetPdfFastDocument(*doc);
     shell->SetReadOnlyUI(false);
     fast->ForgetView(*shell->GetViewShell()->GetDrawView());
     SdrView view(*doc);
@@ -1382,7 +1382,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testAdjacentEditPrefetchDoesNotMaterializ
     auto* shell = model->GetDocShell();
     auto* doc = shell->GetDoc();
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* fast = doc->GetPdfFastDocument();
+    auto* fast = sd::GetPdfFastDocument(*doc);
     shell->SetReadOnlyUI(false);
     fast->ForgetView(*shell->GetViewShell()->GetDrawView());
     SdrView view(*doc);
@@ -1463,7 +1463,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testTwoViewPrefetchHitPreservesForeground
     auto* shell = model->GetDocShell();
     auto* doc = shell->GetDoc();
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* fast = doc->GetPdfFastDocument();
+    auto* fast = sd::GetPdfFastDocument(*doc);
     shell->SetReadOnlyUI(false);
     fast->ForgetView(*shell->GetViewShell()->GetDrawView());
     CPPUNIT_ASSERT(doc->GetSdPageCount(PageKind::Standard) >= 5);
@@ -1558,7 +1558,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testTwoViewSwitchKeepsNeededPrefetch)
     auto* shell = model->GetDocShell();
     auto* doc = shell->GetDoc();
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* fast = doc->GetPdfFastDocument();
+    auto* fast = sd::GetPdfFastDocument(*doc);
     shell->SetReadOnlyUI(false);
     fast->ForgetView(*shell->GetViewShell()->GetDrawView());
     auto* first = doc->GetSdPage(0, PageKind::Standard);
@@ -1615,7 +1615,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testRapidPageSwitchCompletesFinalPageAndR
     auto* shell = model->GetDocShell();
     auto* doc = shell->GetDoc();
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* fast = doc->GetPdfFastDocument();
+    auto* fast = sd::GetPdfFastDocument(*doc);
     shell->SetReadOnlyUI(false);
     fast->ForgetView(*shell->GetViewShell()->GetDrawView());
     SdrView view(*doc);
@@ -1674,7 +1674,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testConversionCompletesWhileScrolling)
     auto* shell = model->GetDocShell();
     auto* doc = shell->GetDoc();
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* controller = doc->GetPdfFastDocument();
+    auto* controller = sd::GetPdfFastDocument(*doc);
     shell->SetReadOnlyUI(false);
     controller->ForgetView(*shell->GetViewShell()->GetDrawView());
     auto* page = doc->GetSdPage(0, PageKind::Standard);
@@ -1705,7 +1705,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testReentrantSaveExportDuringStaging)
     auto* shell = model->GetDocShell();
     auto* doc = shell->GetDoc();
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* fast = doc->GetPdfFastDocument();
+    auto* fast = sd::GetPdfFastDocument(*doc);
     shell->SetReadOnlyUI(false);
     fast->ForgetView(*shell->GetViewShell()->GetDrawView());
     auto* page = doc->GetSdPage(0, PageKind::Standard);
@@ -1760,7 +1760,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testReentrantSaveExportDuringStaging)
     model = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
     CPPUNIT_ASSERT(model);
     doc = model->GetDocShell()->GetDoc();
-    CPPUNIT_ASSERT(!doc->GetPdfFastDocument());
+    CPPUNIT_ASSERT(!sd::GetPdfFastDocument(*doc));
     CPPUNIT_ASSERT_EQUAL(convertedCount, doc->GetSdPage(0, PageKind::Standard)->GetObjCount());
     for (sal_uInt16 n = 0; n < doc->GetSdPageCount(PageKind::Standard); ++n)
     {
@@ -1787,7 +1787,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testReentrantPdfExportDuringStagingIsComp
     auto* shell = model->GetDocShell();
     auto* doc = shell->GetDoc();
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* fast = doc->GetPdfFastDocument();
+    auto* fast = sd::GetPdfFastDocument(*doc);
     shell->SetReadOnlyUI(false);
     fast->ForgetView(*shell->GetViewShell()->GetDrawView());
     auto* page = doc->GetSdPage(0, PageKind::Standard);
@@ -1858,7 +1858,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testReentrantOdgSaveDuringStagingIsReject
     auto* shell = model->GetDocShell();
     auto* doc = shell->GetDoc();
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* fast = doc->GetPdfFastDocument();
+    auto* fast = sd::GetPdfFastDocument(*doc);
     shell->SetReadOnlyUI(false);
     fast->ForgetView(*shell->GetViewShell()->GetDrawView());
     auto* page = doc->GetSdPage(0, PageKind::Standard);
@@ -1907,7 +1907,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testMultiViewSamePageSharesConversion)
     auto* shell = model->GetDocShell();
     auto* doc = shell->GetDoc();
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* fast = doc->GetPdfFastDocument();
+    auto* fast = sd::GetPdfFastDocument(*doc);
     shell->SetReadOnlyUI(false);
     fast->ForgetView(*shell->GetViewShell()->GetDrawView());
     auto* first = doc->GetSdPage(0, PageKind::Standard);
@@ -1966,7 +1966,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testMultiViewSamePageSurvivesOneViewClosi
     auto* shell = model->GetDocShell();
     auto* doc = shell->GetDoc();
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* fast = doc->GetPdfFastDocument();
+    auto* fast = sd::GetPdfFastDocument(*doc);
     shell->SetReadOnlyUI(false);
     fast->ForgetView(*shell->GetViewShell()->GetDrawView());
     auto* first = doc->GetSdPage(0, PageKind::Standard);
@@ -2011,7 +2011,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testMultiViewSamePageSurvivesOneViewSwitc
     auto* shell = model->GetDocShell();
     auto* doc = shell->GetDoc();
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* fast = doc->GetPdfFastDocument();
+    auto* fast = sd::GetPdfFastDocument(*doc);
     shell->SetReadOnlyUI(false);
     fast->ForgetView(*shell->GetViewShell()->GetDrawView());
     auto* first = doc->GetSdPage(0, PageKind::Standard);
@@ -2064,7 +2064,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testTwoViewsDifferentPagesBothComplete)
     auto* shell = model->GetDocShell();
     auto* doc = shell->GetDoc();
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* fast = doc->GetPdfFastDocument();
+    auto* fast = sd::GetPdfFastDocument(*doc);
     shell->SetReadOnlyUI(false);
     fast->ForgetView(*shell->GetViewShell()->GetDrawView());
     auto* first = doc->GetSdPage(0, PageKind::Standard);
@@ -2121,7 +2121,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testRapidSwitchDuringStagingAbortsStaleAn
     auto* shell = model->GetDocShell();
     auto* doc = shell->GetDoc();
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* fast = doc->GetPdfFastDocument();
+    auto* fast = sd::GetPdfFastDocument(*doc);
     shell->SetReadOnlyUI(false);
     fast->ForgetView(*shell->GetViewShell()->GetDrawView());
     auto* first = doc->GetSdPage(0, PageKind::Standard);
@@ -2189,7 +2189,7 @@ CPPUNIT_TEST_FIXTURE(SdrPdfImportTest, testNativeDeferredPageEditing)
     // Production attachment is desktop-only. Explicitly attach the same adapter
     // here so this headless test exercises its real model conversion/lifetime.
     CPPUNIT_ASSERT(sd::PdfFastDocument::Attach(*doc));
-    auto* controller = doc->GetPdfFastDocument();
+    auto* controller = sd::GetPdfFastDocument(*doc);
     CPPUNIT_ASSERT(controller);
     auto* first = doc->GetSdPage(0, PageKind::Standard);
     auto* second = doc->GetSdPage(1, PageKind::Standard);

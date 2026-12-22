@@ -27,9 +27,6 @@
 #include <sfx2/docfac.hxx>
 #include <sfx2/objsh.hxx>
 #include <svl/style.hxx>
-#include <unotools/tempfile.hxx>
-#include <com/sun/star/media/XPlayer.hpp>
-#include <map>
 
 #include <glob.hxx>
 #include <pres.hxx>
@@ -60,9 +57,6 @@ public:
 private:
     /// SfxInterface initializer.
     static void InitInterface_Impl();
-    bool ExecuteOfdAction(std::u16string_view name);
-    std::map<OUString, std::unique_ptr<utl::TempFileNamed>> maOfdActionFiles;
-    std::map<OUString, css::uno::Reference<css::media::XPlayer>> maOfdPlayers;
 
 public:
     SD_DLLPUBLIC DrawDocShell (
@@ -237,6 +231,9 @@ private:
 #define SV_DECL_DRAW_DOC_SHELL_DEFINED
 typedef rtl::Reference<DrawDocShell> DrawDocShellRef;
 #endif
+
+/** Releases the internal side-table state of embedded OFD actions. */
+SAL_DLLPRIVATE void ClearOfdActionState(const DrawDocShell& rDocShell);
 
 } // end of namespace sd
 

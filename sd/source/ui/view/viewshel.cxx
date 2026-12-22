@@ -802,7 +802,7 @@ bool ViewShell::HandleScrollCommand(const CommandEvent& rCEvt, ::sd::Window* pWi
             {
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
                 if (auto* doc = GetDoc())
-                    if (auto* fast = doc->GetPdfFastDocument())
+                    if (auto* fast = sd::GetPdfFastDocument(*doc))
                         fast->NoteScroll();
 #endif
                 Reference< XSlideShowController > xSlideShowController( SlideShow::GetSlideShowController(GetViewShellBase() ) );
@@ -881,7 +881,7 @@ bool ViewShell::HandleScrollCommand(const CommandEvent& rCEvt, ::sd::Window* pWi
         {
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
             if (auto* doc = GetDoc())
-                if (auto* fast = doc->GetPdfFastDocument())
+                if (auto* fast = sd::GetPdfFastDocument(*doc))
                     fast->NoteScroll();
 #endif
             bDone = pWin->HandleScrollCommand(rCEvt, mpHorizontalScrollBar.get(),

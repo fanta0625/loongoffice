@@ -159,6 +159,8 @@ DrawDocShell::DrawDocShell(SdDrawDocument* pDoc, SfxObjectCreateMode eMode,
 
 DrawDocShell::~DrawDocShell()
 {
+    sd::ClearOfdActionState(*this);
+
     // Tell all listeners that the doc shell is about to be
     // destroyed.  This has been introduced for the PreviewRenderer to
     // free its view (that uses the item poll of the doc shell) but

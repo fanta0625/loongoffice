@@ -400,7 +400,7 @@ namespace {
         {
             if (auto* pDocument = dynamic_cast<SdDrawDocument*>(&rPage.getSdrModelFromSdrPage()))
             {
-                if (PdfFastDocument* pFast = pDocument->GetPdfFastDocument())
+                if (PdfFastDocument* pFast = sd::GetPdfFastDocument(*pDocument))
                 {
                     if (pFast->EnsureMetadata(rPage))
                         pFastSource = pFast->GetUnchangedPageGraphic(rPage, *pPageView);

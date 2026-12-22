@@ -407,7 +407,7 @@ rtl::Reference<SdrPage> SdPage::CloneSdrPage(SdrModel& rTargetModel) const
 #if HAVE_FEATURE_LOONGOFFICE_PDF_FAST
     // Clipboard, duplication and cross-document copies all pass through here.
     // Deferred annotations must be present before lateInit copies the page.
-    if (auto* fast = static_cast<SdDrawDocument&>(getSdrModelFromSdrPage()).GetPdfFastDocument())
+    if (auto* fast = sd::GetPdfFastDocument(static_cast<SdDrawDocument&>(getSdrModelFromSdrPage())))
         if (!fast->EnsureMetadata(*const_cast<SdPage*>(this)))
             throw uno::RuntimeException(u"Unable to read PDF page metadata"_ustr);
 #endif
